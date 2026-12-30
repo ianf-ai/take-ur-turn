@@ -1,8 +1,10 @@
 /** Production power and Notifier command bindings. */
 import path from "node:path";
+import { readFileSync } from "node:fs";
+import { startServer } from "../server.js";
 import { runHerdrUp } from "../../herdr/host-entry.js";
 import { runStandaloneUp, runDownCommand } from "../../standalone/host-entry.js";
-import { runUp as up } from "../../core/cli/rig-handlers.js";
+import { runServe as serve, runUp as up } from "../../core/cli/rig-handlers.js";
 import { upCliSelf, printActivationHint } from "../../core/cli/rig-support.js";
 import { readPowerModeForSwitch, type PowerMode } from "../../core/common/config.js";
 import { runNotify } from "../notifier/notifier.js";
@@ -10,7 +12,7 @@ import { setProcessTitle } from "../../core/common/process-title.js";
 import { clampPollInterval, type Handler } from "../../core/cli/shared.js";
 import type { PowerPort } from "../../core/cli/host-ports.js";
 import type { ParsedArgs } from "../../core/cli/args.js";
-export { runServe, runMode, runConfig, notifyHealthy } from "../../core/cli/rig-handlers.js";
+export { runMode, runConfig, notifyHealthy } from "../../core/cli/rig-handlers.js";
 export { herdrPaneList } from "../../herdr/host-entry.js";
 export { runDownCommand as runDown };
 
@@ -43,6 +45,8 @@ const power: PowerPort = {
 };
 
 export function runUp(parsed: Extract<ParsedArgs, { command: "up" }>): Promise<number> {
+  const manifest = JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf8')) as { version: string };
+  process.stdout.write(`tut ${manifest.version}\n`);
   return up(parsed, power);
 }
 
@@ -63,3 +67,7 @@ export const runNotifyCommand = (async (parsed) => {
     }
     return 0;
   }) as Handler<Extract<ParsedArgs, { command: "notify" }>>;
+
+export function runServe(parsed: Extract<ParsedArgs, { command: "serve" }>): Promise<number> {
+  return serve(parsed, startServer);
+}

@@ -1,3 +1,4 @@
+import { withFrozenPlanTask } from '../../helpers/frozen-workflow.js';
 import { writeNodeExecutable } from '../../helpers/executable.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -163,23 +164,23 @@ describe('launch advisories', () => {
     const executable = writeNodeExecutable(path.join(f.root, 'bin', 'codex'), '');
     const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
     const before = snapshot(f.root);
-    const plan = await buildHeadlessPlan({
+    const plan = await buildHeadlessPlan(await withFrozenPlanTask({
       task: { task_id: 'unit', title: 'unit', version: 0, checkout: { kind: 'worktree', path: f.wt, ref: 'topic' }, cast: { executor: executable } },
       role: 'executor', records: [], hubRoot: f.main, hubUrl: 'http://127.0.0.1:3001', eventUrl: 'http://127.0.0.1:3002/agent-event', launchCheckout: 'rig',
-    });
+    }));
     expect(plan.checkoutRoot).toBe(f.wt);
     expect(stderr.mock.calls.flat().join('')).toContain('detached HEAD');
     expect(stderr.mock.calls.flat().join('')).toContain("switch -- 'topic'");
-    expect(snapshot(f.root)).toEqual(before);
+    expect(Object.fromEntries(Object.entries(snapshot(f.root)).filter(([file])=>!file.includes(".context-hub/runtime/skills/")))).toEqual(before);
   });
 
   it('anchored existing branch gate stays strict and includes advisory guidance', async () => {
     const f = fixture(); write(path.join(f.gitdir, 'HEAD'), oldOid);
     const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
-    await expect(buildHeadlessPlan({
+    await expect(buildHeadlessPlan(await withFrozenPlanTask({
       task: { task_id: 'unit', title: 'unit', version: 0, description: `工作区：${process.platform === 'win32' ? f.wt.replace(/^[A-Za-z]:/, '').replaceAll('\\', '/') : f.wt}（分支 topic）` },
       role: 'executor', records: [], hubRoot: f.main, hubUrl: 'http://127.0.0.1:3001', eventUrl: 'http://127.0.0.1:3002/agent-event', launchCheckout: 'anchored',
-    })).rejects.toThrow('branch mismatch');
+    }))).rejects.toThrow('branch mismatch');
     expect(stderr.mock.calls.flat().join('')).toContain('declared branch');
     expect(stderr.mock.calls.flat().join('')).toContain("switch -- 'topic'");
   });

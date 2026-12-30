@@ -1,6 +1,7 @@
+import { hostSkillFile } from '../../../src/hub/builtin-machine.js';
 import vm from 'node:vm';
 import { parseUsageSession } from '../../../src/agents/usage-session.js';
-import { BOARD_UI_SCRIPT } from '../../../src/hub/board-client.js';
+import { BOARD_UI_SCRIPT } from '../../../src/core/board/board-client.js';
 import { describe, expect, it, vi } from 'vitest';
 import { agentProfiles, ProfileRegistry } from '../../../src/agents/registry.js';
 import { invoke, captureSession, renderInvocation } from '../../../src/agents/interpreter.js';
@@ -443,7 +444,7 @@ describe('minimal invocation declaration schema',()=>{
   const {validateInvocationBinding,renderAgentOnboarding,authoringSchemas}=await import('../../../src/agents/public/configuration.js');
   expect(validateInvocationBinding(binding,'worker-x')).toEqual(binding);
   const {readFileSync}=await import('node:fs');
-  expect(readFileSync('skills/agent-onboarding.md','utf8')).toBe(renderAgentOnboarding());
+  expect(readFileSync(hostSkillFile('agent-onboarding.md'),'utf8')).toBe(renderAgentOnboarding((await import('../../../src/hub/role-catalog.js')).formRole('implementation-initial').id));
   expect(authoringSchemas().binding).toHaveProperty('properties.command');
  });
  it.each([

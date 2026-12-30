@@ -1,6 +1,6 @@
 // This suite isolates doctor rendering; endpoint identity is covered separately.
-vi.mock("../../../src/hub/rig-discovery.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../../src/hub/rig-discovery.js")>()),
+vi.mock("../../../src/core/rig/discovery.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../src/core/rig/discovery.js")>()),
   resolveCliHubUrl: vi.fn(async (url: string) => url),
   resolveRigRoot: vi.fn(() => "/owning/rig"),
 }));
@@ -22,7 +22,7 @@ vi.mock("../../../src/app/doctor/index.js", async (importOriginal) => ({
   runDoctor: vi.fn(),
 }));
 
-import { resolveCliHubUrl } from "../../../src/hub/rig-discovery.js";
+import { resolveCliHubUrl } from "../../../src/core/rig/discovery.js";
 import { DEFAULT_HUB_URL, USAGE, main, parseArgs } from "../../../src/cli.js";
 import { renderDoctorReport, runDoctor, type DoctorReport } from "../../../src/app/doctor/index.js";
 

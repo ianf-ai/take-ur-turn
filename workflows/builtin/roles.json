@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "unknown_role_route": "codex",
+  "skill_order": ["host", "architect", "executor", "reviewer"],
+  "probe_order": ["executor", "architect", "reviewer"],
+  "rule_refs": {"withdrawal": "executor-note-reclaim"},
+  "roles": {
+    "architect": {
+      "kind": "worker",
+      "host_label": "设计者",
+      "skill": {"protocol_cards": false},
+      "forms": {
+        "proposal-initial": "architect.design",
+        "proposal-response": "architect.design",
+        "proposal-reference": "architect.design"
+      },
+      "continuity": {"tui": false, "detached": false, "detached_override": false},
+      "legacy_delivery_types": ["design"]
+    },
+    "executor": {
+      "kind": "worker",
+      "host_label": "执行者",
+      "skill": {"protocol_cards": false},
+      "forms": {
+        "implementation-initial": "executor.code_changes",
+        "implementation-response": "executor.revision",
+        "withdrawal": "common.note"
+      },
+      "continuity": {"tui": true, "detached": true, "detached_override": true},
+      "legacy_delivery_types": ["code_changes", "revision"]
+    },
+    "reviewer": {
+      "kind": "worker",
+      "host_label": "评审者",
+      "skill": {"protocol_cards": false},
+      "forms": {"assessment": "reviewer.review"},
+      "continuity": {"tui": true, "detached": true, "detached_override": true},
+      "legacy_delivery_types": ["review"]
+    },
+    "host": {
+      "kind": "coordinator",
+      "skill": {"path": "host-skills/host.md", "protocol_cards": true},
+      "forms": {}, "legacy_delivery_types": []
+    }
+  }
+}

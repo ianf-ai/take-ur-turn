@@ -1,6 +1,19 @@
+vi.mock('../../../src/herdr/launcher/process.js', async original => {
+  const actual=await original<typeof import('../../../src/herdr/launcher/process.js')>();
+  return {...actual,runInternalLaunchInvocation:(invocation:import('../../../src/protocol/launch-types.js').LaunchInvocation,options?:any)=>fixtureInvocationChild(invocation,actual.runInternalLaunchInvocation,options)};
+});
+vi.mock('../../../src/core/launcher/frozen-workflow.js', async original => {
+  const actual=await original<typeof import('../../../src/core/launcher/frozen-workflow.js')>();
+  return {...actual,verifyWorkflowLaunch:async()=>{},prepareWorkflowLaunch:async(...args:Parameters<typeof actual.prepareWorkflowLaunch>)=>{
+    const {mkdtemp}=await import('node:fs/promises');const {tmpdir}=await import('node:os');
+    return actual.prepareWorkflowLaunch(args[0],args[1],await mkdtemp(path.join(tmpdir(),'tut-parent-skill-')));
+  }};
+});
+import { fixtureInvocationChild } from '../../helpers/launch-hub.js';
+import { frozenTask } from '../../helpers/frozen-workflow.js';
 // Endpoint ownership/discovery is exercised with real HTTP in rig-discovery.test.ts.
-vi.mock("../../../src/hub/rig-discovery.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../../src/hub/rig-discovery.js")>()),
+vi.mock("../../../src/core/rig/discovery.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../src/core/rig/discovery.js")>()),
   resolveCliHubUrl: async (url: string) => url,
 }));
 
@@ -20,8 +33,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // that combination. The launch-log seam (readLaunchLog/markLaunched) goes
 // through hub-client, mocked the same way as test/integration/cli/cli.test.ts; the launcher
 // itself is the REAL scripts/launch.sh run under TUT_DRY_RUN=1.
-vi.mock("../../../src/hub/hub-client.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../../src/hub/hub-client.js")>()),
+vi.mock("../../../src/core/hub-client.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../src/core/hub-client.js")>()),
   hubCreate: vi.fn(),
   hubPublish: vi.fn(),
   hubRead: vi.fn(),
@@ -42,7 +55,7 @@ vi.mock("../../../src/core/common/config.js", async (importOriginal) => ({
 
 import { main, parseArgs } from "../../../src/cli.js";
 import { ensureNotifierEventUrl } from "../../../src/core/cli/task.js";
-import { hubDecide, hubPublish, hubRead } from "../../../src/hub/hub-client.js";
+import { hubDecide, hubPublish, hubRead } from "../../../src/core/hub-client.js";
 import type { AgentRoute } from "../../../src/protocol/types.js";
 
 // --- parse -----------------------------------------------------------------------
@@ -126,9 +139,10 @@ interface StateTask {
 
 /** Stub global fetch to serve this /state body for every call. */
 function stubState(tasks: StateTask[]): void {
+  if (!vi.mocked(hubRead).getMockImplementation()) vi.mocked(hubRead).mockImplementation(async (_url,id)=>frozenTask({...tasks.find(task=>task.task_id===id)!,task_id:id,title:id,versions:[]}));
   vi.stubGlobal(
     "fetch",
-    vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ flow_mode: "manual", tasks }) })),
+    vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ workflow_protocol_version:1, flow_mode: "manual", tasks:tasks.map(frozenTask) }) })),
   );
 }
 
@@ -190,12 +204,12 @@ describe("start-next no-arg default (handler, /state stubbed)", () => {
       { task_id: "t-human", status: "pending_approval", waiting_for: "human" },
       { task_id: "t-unique", status: "implementing", waiting_for: "agent:executor" },
     ]);
-    vi.mocked(hubRead).mockResolvedValue({
+    vi.mocked(hubRead).mockResolvedValue(frozenTask({
       task_id: "t-unique",
       title: "Unique",
       status: "implementing",
       versions: [],
-    });
+    }));
     vi.mocked(hubPublish).mockResolvedValue({ task_id: "t-unique", version: 1, status: "implementing", needs_attention: false });
 
     // Hermetic chain for the pre-check's agent resolution: clean L1 (temp
@@ -219,7 +233,7 @@ describe("start-next no-arg default (handler, /state stubbed)", () => {
     expect(code).toBe(0);
     const out = io.out();
     expect(out).toContain("DRY-RUN"); // real launch.sh honored the passthrough env
-    expect(out).toContain(scopedFixture("(agent 'pi', label 't-unique.executor')", "<hub-root>")); // fresh round pane
+    expect(out).toContain(scopedFixture("(agent 'pi', label 't-unique.executor')", /TUT_HUB_ROOT=([^']+)/.exec(out)![1]!)); // fresh round pane
     expect(out).toContain("t-unique");
     expect(out).toContain("launch attempt completed; delivery confirmation is not implied (executor for t-unique via tut launch");
     expect(out).not.toContain("[!!]"); // clean task: no attention marker
@@ -237,7 +251,7 @@ describe("start-next no-arg default (handler, /state stubbed)", () => {
 
   it("withholds launch when the selected task needs attention", async () => {
     stubState([{ task_id: "t-att", status: "implementing", waiting_for: "agent:executor", needs_attention: true }]);
-    vi.mocked(hubRead).mockResolvedValue({ task_id: "t-att", title: "Att", status: "implementing", versions: [] });
+    vi.mocked(hubRead).mockResolvedValue(frozenTask({ task_id: "t-att", title: "Att", status: "implementing", versions: [] }));
     vi.mocked(hubPublish).mockResolvedValue({ task_id: "t-att", version: 1, status: "implementing", needs_attention: true });
 
     const code = await withDryRun(() => main(["start-next"]));
@@ -250,7 +264,7 @@ describe("start-next no-arg default (handler, /state stubbed)", () => {
 
   it("no-arg selection still honors the duplicate-launch guard (no spawn, no marker append)", async () => {
     stubState([{ task_id: "t-dup", status: "implementing", waiting_for: "agent:executor" }]);
-    vi.mocked(hubRead).mockResolvedValue({
+    vi.mocked(hubRead).mockResolvedValue(frozenTask({
       task_id: "t-dup",
       title: "Dup",
       status: "implementing",
@@ -276,7 +290,7 @@ describe("start-next no-arg default (handler, /state stubbed)", () => {
           },
         },
       ],
-    });
+    }));
 
     const code = await main(["start-next", "--url", "http://hub.test"]);
 
@@ -292,7 +306,7 @@ describe("start-next no-arg default (handler, /state stubbed)", () => {
     // solo table. Replayed under the full default the boundary would jump to
     // v6, clear the marker, and the manual door would spawn a duplicate.
     stubState([{ task_id: "t-solo", status: "implementing", waiting_for: "agent:executor", version: 6, flow: "solo" }]);
-    vi.mocked(hubRead).mockResolvedValue({
+    vi.mocked(hubRead).mockResolvedValue(frozenTask({flow:"solo",
       task_id: "t-solo",
       title: "Solo",
       status: "implementing",
@@ -304,7 +318,7 @@ describe("start-next no-arg default (handler, /state stubbed)", () => {
         { version: 5, task_id: "t-solo", role: "human", content_type: "note", timestamp: "2026-08-17T00:04:00.000Z", payload: { summary: "launch", body: "launch", launch: { role: "executor", base_version: 4, via: "start-next" } } },
         { version: 6, task_id: "t-solo", role: "executor", content_type: "note", timestamp: "2026-08-17T00:05:00.000Z", payload: { summary: "progress", body: "mid-work note" } },
       ],
-    });
+    }));
 
     const code = await main(["start-next", "--url", "http://hub.test"]);
 
@@ -385,12 +399,12 @@ describe("first round after tut create (doorbell, real launch.sh under TUT_DRY_R
     stubState([
       { task_id: "kick-one", status: "designing", waiting_for: "agent:architect", cast: { architect: "pi" } },
     ]);
-    vi.mocked(hubRead).mockResolvedValue({
+    vi.mocked(hubRead).mockResolvedValue(frozenTask({
       task_id: "kick-one",
       title: "Doorbell First Round",
       status: "designing",
       versions: [],
-    });
+    }));
     vi.mocked(hubPublish).mockResolvedValue({ task_id: "kick-one", version: 1, status: "designing", needs_attention: false });
 
     // Hermetic chain: a temp L1 carrying a task-bearing tab template (the
@@ -426,15 +440,16 @@ describe("first round after tut create (doorbell, real launch.sh under TUT_DRY_R
     const out = io.out();
     expect(out).toContain("DRY-RUN"); // real launch.sh honored the passthrough env
     // Round hand-off form from round one: launch.sh receives <task_id> architect
-    expect(out).toContain(scopedFixture("(agent 'pi', label 'kick-one.architect')", "<hub-root>")); // pane label = <task_id>.<role>
+    expect(out).toContain(scopedFixture("(agent 'pi', label 'kick-one.architect')", /TUT_HUB_ROOT=([^']+)/.exec(out)![1]!)); // pane label = <task_id>.<role>
     // The tab label renders the REAL task_id (no kickoff "new" literal anywhere).
     expect(out).toContain("--label TUT kick-one architect --no-focus");
     expect(out).not.toContain("TUT new");
     // The prompt is the ordinary round doorbell: task_id + role + the
-    // INSTALLED architect skill (absolute path, reachable from any cwd).
-    expect(out).toContain("轮到你了（role: architect）");
+    // frozen architect skill (absolute path, reachable from any cwd).
+    expect(out).toContain("轮到你了（role: architect，position: designing）");
     expect(out).toContain("kick-one");
-    const skillAbs = path.resolve(import.meta.dirname, "../../../skills/architect.md");
+    const skillAbs = /按你的 role skill（([^）]+)）/u.exec(out)![1]!;
+    expect(skillAbs).toContain(path.join(".context-hub","runtime","skills"));
     expect(out).toContain(skillAbs);
     expect(existsSync(skillAbs)).toBe(true);
     expect(readFileSync(skillAbs, "utf8").length).toBeGreaterThan(0);
@@ -457,7 +472,7 @@ describe("first round after tut create (doorbell, real launch.sh under TUT_DRY_R
     stubState([
       { task_id: "kick-fail", status: "designing", waiting_for: "agent:architect", cast: { architect: "pi" } },
     ]);
-    vi.mocked(hubRead).mockResolvedValue({ task_id: "kick-fail", title: "F", status: "designing", versions: [] });
+    vi.mocked(hubRead).mockResolvedValue(frozenTask({ task_id: "kick-fail", title: "F", status: "designing", versions: [] }));
     vi.mocked(hubPublish).mockResolvedValue({ task_id: "kick-fail", version: 1, status: "designing", needs_attention: false });
 
     // Live launcher against the fixture herdr whose pane list fails — the
@@ -502,7 +517,7 @@ describe("start-next --fresh: parsed and passed to the launcher (orthogonal to -
     stubState([
       { task_id: "t-fresh", status: "revising", waiting_for: "agent:executor", cast: { executor: "pi" } },
     ]);
-    vi.mocked(hubRead).mockResolvedValue({ task_id: "t-fresh", title: "F", status: "revising", versions: [] });
+    vi.mocked(hubRead).mockResolvedValue(frozenTask({ task_id: "t-fresh", title: "F", status: "revising", versions: [] }));
     vi.mocked(hubPublish).mockResolvedValue({ task_id: "t-fresh", version: 1, status: "revising", needs_attention: false });
 
     // LIVE launcher against the fixture herdr: a live idle same-role seat
@@ -535,7 +550,7 @@ describe("start-next --fresh: parsed and passed to the launcher (orthogonal to -
         "pi ready",
         "pi ready",
         "pi ready",
-        "pi ready ▎轮到你了（role: architect）：请用 轮到你了（role: executor）：请用 轮到你了（role: reviewer）：请用 开始本轮工作，完成后发布相应记录（context.publish）。 （tut delivery A1B2C3D4）",
+        "pi ready ▎轮到你了（role: architect，position: designing）：请用 轮到你了（role: executor，position: implementing）：请用 轮到你了（role: reviewer，position: reviewing）：请用 开始本轮工作，完成后发布相应记录（context.publish）。 （tut delivery A1B2C3D4）",
         "working",
       ]);
       process.env.TUT_DELIVERY_NONCE = "A1B2C3D4";
@@ -575,7 +590,7 @@ describe("start-next --fresh: parsed and passed to the launcher (orthogonal to -
 
 // --- decide close → pane cleanup hook (fresh-session lifecycle) -----------------
 
-describe("tut decide (close spawns launch.sh --cleanup; approve does not)", () => {
+describe("tut decide cleanup follows the causal absorbing transition", () => {
   let io: ReturnType<typeof captureIo>;
 
   beforeEach(() => {
@@ -588,7 +603,8 @@ describe("tut decide (close spawns launch.sh --cleanup; approve does not)", () =
   });
 
   it("decide close → launcher --cleanup runs (dry-run passthrough) and the decide still exits 0", async () => {
-    vi.mocked(hubDecide).mockResolvedValue({ task_id: "t-gone", status: "closed" });
+    vi.mocked(hubDecide).mockResolvedValue({ task_id: "t-gone", status: "closed", version:1 });
+    vi.mocked(hubRead).mockReset().mockResolvedValueOnce(frozenTask({task_id:"t-gone", title:"cleanup",status:"implementing", versions:[]})).mockResolvedValue(frozenTask({task_id:"t-gone",title:"cleanup",status:"closed",versions:[{version:1,task_id:"t-gone",role:"human",content_type:"decision",timestamp:"t",payload:{summary:"close",body:"close",decision:"close",by:"host"}}]}));
 
     const code = await withFixtureHerdr(() =>
       withDryRun(async () => {
@@ -606,7 +622,7 @@ describe("tut decide (close spawns launch.sh --cleanup; approve does not)", () =
     expect(io.out()).toContain(scopedFixture("DRY-RUN: cleanup: herdr pane close w1:p1 (label 't-gone.executor')", process.cwd()));
   });
 
-  it("decide approve → no cleanup spawn (the task may still be consulted)", async () => {
+  it("an approve result without a confirmed absorbing edge cannot trigger cleanup", async () => {
     vi.mocked(hubDecide).mockResolvedValue({ task_id: "t-ok", status: "approved" });
 
     const code = await withFixtureHerdr(() =>
@@ -619,7 +635,8 @@ describe("tut decide (close spawns launch.sh --cleanup; approve does not)", () =
   });
 
   it("cleanup failure never fails the decide (best-effort: warning only)", async () => {
-    vi.mocked(hubDecide).mockResolvedValue({ task_id: "t-gone2", status: "closed" });
+    vi.mocked(hubDecide).mockResolvedValue({ task_id: "t-gone2", status: "closed", version:1 });
+    vi.mocked(hubRead).mockReset().mockResolvedValueOnce(frozenTask({task_id:"t-gone2", title:"cleanup",status:"implementing", versions:[]})).mockResolvedValue(frozenTask({task_id:"t-gone2",title:"cleanup",status:"closed",versions:[{version:1,task_id:"t-gone2",role:"human",content_type:"decision",timestamp:"t",payload:{summary:"close",body:"close",decision:"close",by:"host"}}]}));
 
     const code = await withFixtureHerdr(() => {
       const prev = process.env.TUT_DRY_RUN;
@@ -663,7 +680,7 @@ describe("start-next pre-check (resolve + PATH, BEFORE the launch marker)", () =
     // The stubbed /state carries a cast routing executor to a command that
     // cannot exist on PATH — the pre-check must fail before markLaunched.
     stubState([{ task_id: "t-pre", status: "implementing", waiting_for: "agent:executor", cast: { executor: "no-such-cli-x" } }]);
-    vi.mocked(hubRead).mockResolvedValue({ task_id: "t-pre", title: "Pre", status: "implementing", versions: [] });
+    vi.mocked(hubRead).mockResolvedValue(frozenTask({ task_id: "t-pre", title: "Pre", status: "implementing", versions: [] }));
     vi.mocked(hubPublish).mockResolvedValue({ task_id: "t-pre", version: 1, status: "implementing", needs_attention: false });
 
     const code = await withDryRun(() => main(["start-next", "t-pre", "--url", "http://hub.test"]));
@@ -681,7 +698,7 @@ describe("start-next pre-check (resolve + PATH, BEFORE the launch marker)", () =
     stubState([
       { task_id: "t-race", status: "implementing", waiting_for: "agent:executor", version: 1, cast: { executor: "pi" } },
     ]);
-    vi.mocked(hubRead).mockResolvedValue({
+    vi.mocked(hubRead).mockResolvedValue(frozenTask({
       task_id: "t-race",
       title: "Race",
       status: "reviewing",
@@ -703,7 +720,7 @@ describe("start-next pre-check (resolve + PATH, BEFORE the launch marker)", () =
           payload: { summary: "newer state", body: "newer state" },
         },
       ],
-    });
+    }));
 
     const code = await main(["start-next", "t-race", "--url", "http://hub.test"]);
 
@@ -717,7 +734,7 @@ describe("start-next pre-check (resolve + PATH, BEFORE the launch marker)", () =
     stubState([
       { task_id: "t-snapshot", status: "implementing", waiting_for: "agent:executor", version: 2, cast: { executor: "pi" } },
     ]);
-    vi.mocked(hubRead).mockResolvedValue({
+    vi.mocked(hubRead).mockResolvedValue(frozenTask({
       task_id: "t-snapshot",
       title: "Snapshot",
       status: "implementing",
@@ -739,13 +756,13 @@ describe("start-next pre-check (resolve + PATH, BEFORE the launch marker)", () =
           payload: { summary: "handoff", body: "handoff" },
         },
       ],
-    });
+    }));
     vi.mocked(hubPublish).mockResolvedValue({ task_id: "t-snapshot", version: 3, status: "implementing", needs_attention: false });
 
     const code = await withFixtureHerdr(() => withDryRun(() => main(["start-next", "t-snapshot", "--url", "http://hub.test"])));
 
     expect(code).toBe(0);
-    expect(io.out()).toContain(agentFixture("pane run <root> cd -- '<cwd>' && env 'PI_SKIP_VERSION_CHECK=1' 'pi'", "<hub-root>", "http://hub.test"));
+    expect(io.out().replace(/TUT_HUB_URL=http:\/\/127\.0\.0\.1:\d+/g, "TUT_HUB_URL=http://hub.test")).toContain(agentFixture("pane run <root> cd -- '<cwd>' && env 'PI_SKIP_VERSION_CHECK=1' 'pi'", /TUT_HUB_ROOT=([^']+)/.exec(io.out())![1]!, "http://hub.test"));
     expect(vi.mocked(hubPublish)).toHaveBeenCalledWith("http://hub.test", {
       task_id: "t-snapshot",
       role: "human",
@@ -763,21 +780,21 @@ describe("start-next pre-check (resolve + PATH, BEFORE the launch marker)", () =
       args: ["--model", "gpt-5.6", "--sandbox", "workspace-write", "--search", "-c", "check_for_update_on_startup=true"],
     };
     stubState([{ task_id: "t-args", status: "implementing", waiting_for: "agent:executor", cast: { executor: route } }]);
-    vi.mocked(hubRead).mockResolvedValue({ task_id: "t-args", title: "Args", status: "implementing", versions: [] });
+    vi.mocked(hubRead).mockResolvedValue(frozenTask({ task_id: "t-args", title: "Args", status: "implementing", versions: [] }));
     vi.mocked(hubPublish).mockResolvedValue({ task_id: "t-args", version: 1, status: "implementing", needs_attention: false });
 
     const code = await withFixtureHerdr(() => withDryRun(() => main(["start-next", "t-args", "--url", "http://hub.test"])));
 
     expect(code).toBe(0);
-    expect(io.out()).toContain(
-      agentFixture("pane run <root> cd -- '<cwd>' && 'codex' '--model' 'gpt-5.6' '--sandbox' 'workspace-write' '--search' '-c' 'check_for_update_on_startup=true' '-c' 'check_for_update_on_startup=false'", "<hub-root>", "http://hub.test"),
+    expect(io.out().replace(/TUT_HUB_URL=http:\/\/127\.0\.0\.1:\d+/g, "TUT_HUB_URL=http://hub.test")).toContain(
+      agentFixture("pane run <root> cd -- '<cwd>' && 'codex' '--model' 'gpt-5.6' '--sandbox' 'workspace-write' '--search' '-c' 'check_for_update_on_startup=true' '-c' 'check_for_update_on_startup=false'", /TUT_HUB_ROOT=([^']+)/.exec(io.out())![1]!, "http://hub.test"),
     );
     expect(vi.mocked(hubPublish)).toHaveBeenCalledTimes(1);
   });
 
   it("invalid parameterized cast fails before marker, pane birth, or run", async () => {
     stubState([{ task_id: "t-invalid", status: "implementing", waiting_for: "agent:executor", cast: { executor: { agent: "codex", args: [""] } } }]);
-    vi.mocked(hubRead).mockResolvedValue({ task_id: "t-invalid", title: "Invalid", status: "implementing", versions: [] });
+    vi.mocked(hubRead).mockResolvedValue(frozenTask({ task_id: "t-invalid", title: "Invalid", status: "implementing", versions: [] }));
 
     const code = await withFixtureHerdr(() => withDryRun(() => main(["start-next", "t-invalid", "--url", "http://hub.test"])));
 
@@ -806,11 +823,12 @@ describe("manual launch notifier endpoint selection", () => {
     delete process.env.TUT_EVENT_PORT_URL;
     const taskId = "t-own-event";
     stubState([{ task_id: taskId, status: "implementing", waiting_for: "agent:executor" }]);
-    vi.mocked(hubRead).mockResolvedValue({ task_id: taskId, title: "Own event", status: "implementing", versions: [] });
+    vi.mocked(hubRead).mockResolvedValue(frozenTask({ task_id: taskId, title: "Own event", status: "implementing", versions: [] }));
     vi.mocked(hubPublish).mockResolvedValue({ task_id: taskId, version: 1, status: "implementing", needs_attention: false });
     vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(input instanceof Request ? input.url : String(input));
-      if (url.pathname === "/state") return new Response(JSON.stringify({ flow_mode: "manual", tasks: [{ task_id: taskId, status: "implementing", waiting_for: "agent:executor" }] }));
+      if (url.pathname === "/identity") return new Response(JSON.stringify({ workflow_protocol_version:1, hub_root: tmp }));
+      if (url.pathname === "/state") return new Response(JSON.stringify({ workflow_protocol_version:1, flow_mode: "manual", tasks: [frozenTask({ task_id: taskId, status: "implementing", waiting_for: "agent:executor" })] }));
       if (url.pathname === "/agent-event" && init?.method === "GET" && url.port === "3104") {
         return new Response(JSON.stringify({ hub_root: tmp, hub_url: "http://hub.test:3103" }), { status: 405, headers: { Allow: "POST" } });
       }
@@ -857,7 +875,7 @@ describe("manual launch notifier endpoint selection", () => {
     const previousEventUrl = process.env.TUT_EVENT_PORT_URL;
     process.env.TUT_EVENT_PORT_URL = explicit;
     stubState([{ task_id: taskId, status: "implementing", waiting_for: "agent:executor" }]);
-    vi.mocked(hubRead).mockResolvedValue({ task_id: taskId, title: "Explicit event", status: "implementing", versions: [] });
+    vi.mocked(hubRead).mockResolvedValue(frozenTask({ task_id: taskId, title: "Explicit event", status: "implementing", versions: [] }));
     vi.mocked(hubPublish).mockResolvedValue({ task_id: taskId, version: 1, status: "implementing", needs_attention: false });
     try {
       const code = await withFixtureHerdr(() => withDryRun(() => main(["start-next", taskId, "--url", "http://hub.test"])));
@@ -890,13 +908,15 @@ describe("manual launch notifier endpoint selection", () => {
     delete process.env.TUT_EVENT_PORT_URL;
     vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(input instanceof Request ? input.url : String(input));
-      if (url.pathname === "/state") return new Response(JSON.stringify({ hub_root: tmp, tasks: [{ task_id: "t-legacy-event", flow: "direct", checkout: { kind: "current" } }] }));
+      if (url.pathname === "/identity") return new Response(JSON.stringify({ workflow_protocol_version:1, hub_root: tmp }));
+      if (url.pathname === "/state") return new Response(JSON.stringify({ workflow_protocol_version:1, hub_root: tmp, tasks: [frozenTask({ task_id: "t-legacy-event", status:"implementing", waiting_for:"agent:executor", flow: "direct", checkout: { kind: "current" } })] }));
       if (url.pathname === "/agent-event" && init?.method === "GET" && url.port === "3104") {
         return new Response(JSON.stringify({ hub_root: tmp, hub_url: "http://hub.test" }), { status: 405, headers: { Allow: "POST" } });
       }
       if (url.pathname === "/agent-event") return new Response("not a notifier", { status: 404 });
       throw new Error(`unexpected request ${url.href}`);
     }));
+    vi.mocked(hubRead).mockResolvedValue(frozenTask({task_id:"t-legacy-event",title:"event",flow:"direct",status:"implementing",versions:[]}));
     try {
       const code = await withDryRun(() => main(["launch", "t-legacy-event", "executor", "pi"]));
       expect(code).toBe(0);

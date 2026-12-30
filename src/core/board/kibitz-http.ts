@@ -1,9 +1,11 @@
 /** Read-only data routes for Kibitz. The caller must apply the global Host guard. */
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { ErrorCode } from "../protocol/types.js";
-import { validateId } from "../core/run/store.js";
-import { LEGACY_TASK_ID_PATTERN, StoreError, type Store } from "./store.js";
-import { LOG_RANGE_LIMIT, RunLogRangeError, type RunReadStore } from "./run-store.js";
+import { ErrorCode } from "../../protocol/types.js";
+import { validateId } from "../run/store.js";
+import { LEGACY_TASK_ID_PATTERN, StoreError, type Store } from "../../hub/store.js";
+import { LOG_RANGE_LIMIT, RunLogRangeError, type RunReadStore } from "../run/read-store.js";
+import { ReadViewError } from '../../hub/read-request.js';
+import type { ReadViewRequest } from '../../protocol/read-view.js';
 
 export interface KibitzReadDeps { store: Store; runStore: RunReadStore }
 
@@ -79,10 +81,38 @@ export async function handleKibitzRead(req: IncomingMessage, res: ServerResponse
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(req.method === "HEAD" ? undefined : bytes);
     } else {
-      send(200, task ? await deps.store.readTask(id) : await deps.runStore.readLogRange(id, from, limit));
+      if (task) {
+        const params = new URLSearchParams(query);
+        // This endpoint historically ignored query parameters. Leave that
+        // byte contract intact for callers that have not opted into a view.
+        if (!params.has('view')) {
+          send(200, await deps.store.readTask(id));
+          return true;
+        }
+        let view: ReadViewRequest | undefined;
+        let since: number | undefined;
+        for (const key of ['view', 'since_version']) if (params.getAll(key).length > 1) {
+          throw new ReadViewError('VALIDATION_ERROR', 'DUPLICATE_PARAMETER', `duplicate ${key}`);
+        }
+        if (params.has('view')) {
+          try { view = JSON.parse(params.get('view')!) as ReadViewRequest; }
+          catch { throw new ReadViewError('VALIDATION_ERROR', 'INVALID_VIEW', 'view must be a JSON object'); }
+        }
+        if (params.has('since_version')) {
+          const raw = params.get('since_version')!;
+          if (!/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw))) {
+            throw new ReadViewError('VALIDATION_ERROR', 'INVALID_SINCE_VERSION', 'since_version must be a non-negative integer');
+          }
+          since = Number(raw);
+        }
+        send(200, view !== undefined ? await deps.store.readTask(id, since, view) : await deps.store.readTask(id, since));
+      } else send(200, await deps.runStore.readLogRange(id, from, limit));
     }
   } catch (error) {
-    if (task && error instanceof StoreError && error.code === ErrorCode.TASK_NOT_FOUND) {
+    if (error instanceof ReadViewError) {
+      send(error.code === 'READ_VIEW_NOT_FOUND' ? 404 : error.code === 'READ_VIEW_AMBIGUOUS' ? 409 : error.code === 'READ_VIEW_UNAVAILABLE' ? 422 : 400,
+        { code: error.code, reason: error.reason, error: error.message });
+    } else if (task && error instanceof StoreError && error.code === ErrorCode.TASK_NOT_FOUND) {
       send(404, { error: "task not found" });
     } else if (task?.[2] === "usage" && (error as NodeJS.ErrnoException).code === "ENOENT") {
       send(404, { error: "usage not found" });

@@ -1,3 +1,10 @@
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+import { assertWorkflowProtocol, checkedWorkflow, WorkflowProtocolError } from '../protocol/workflow-consumption.js';
+import type { PublicationOptions } from "../protocol/types.js";
+import type { IntentFailure, PublishIntentInput, ResolvedIntent } from '../protocol/publish-intent.js';
+import type { OnlineReadViewResult, ReadViewRequest } from '../protocol/read-view.js';
+export type { OnlineReadViewResult, ReadViewRequest } from '../protocol/read-view.js';
 /**
  * tut CLI → Hub HTTP thin client.
  * Input/result types mirror the MCP tool schemas in src/mcp.ts (same source
@@ -55,13 +62,14 @@ export const HUB_FETCH_TIMEOUT_MS = 10_000;
 
 export class HubError extends Error {
   readonly code: string;
-  constructor(code: string, message: string) {
+  constructor(code: string, message: string, readonly details?: IntentFailure) {
     super(message);
     this.code = code;
   }
 }
 
 export interface HubCreateInput {
+  workflow?: { path: string };
   title: string;
   description: string;
   creator: string;
@@ -74,6 +82,8 @@ export interface HubCreateInput {
   checkout?: CheckoutRoute;
 }
 export interface HubCreateResult {
+  workflow_digest?: string;
+  state_properties?: import("../protocol/workflow.js").StateProperties;
   warning?: string;
   task_id: string;
   status: string;
@@ -97,6 +107,8 @@ export interface HubPublishInput {
   expected_version?: number;
 }
 export interface HubPublishResult {
+  workflow_digest?: string;
+  state_properties?: import("../protocol/workflow.js").StateProperties;
   task_id: string;
   version: number;
   status?: string;
@@ -105,6 +117,12 @@ export interface HubPublishResult {
 }
 
 export interface HubReadResult {
+  needs_attention?: boolean;
+  workflow_snapshot?: import("../protocol/workflow.js").WorkflowSnapshot;
+  workflow_digest?: string;
+  state_properties?: import("../protocol/workflow.js").StateProperties;
+  /** Optional capability: absence/unknown schema does not prohibit explicit append. */
+  publication_guidance?: import('../protocol/publication-guidance.js').PublicationGuidance;
   task_id: string;
   title: string;
   /** Task requirement text from creation; absent for project scope. */
@@ -116,10 +134,14 @@ export interface HubReadResult {
   /** Task-frozen checkout route; absent keeps the current checkout. */
   checkout?: CheckoutRoute;
   status?: string;
+  /** Absent for project scope and old Hub versions; empty role arrays are supported results. */
+  publication_options?: PublicationOptions;
   versions: ContextRecord[];
 }
 
 export interface HubListEntry {
+  workflow_digest?: string;
+  state_properties?: import("../protocol/workflow.js").StateProperties;
   task_id: string;
   title: string;
   updated_at: string;
@@ -156,6 +178,14 @@ export async function hubCreate(url: string, input: HubCreateInput): Promise<Hub
   // Exact mirror of context.create's input schema (title/description/creator/
   // role + optional flow); flow is omitted when absent so default creates stay
   // byte-identical on the wire.
+  if (input.workflow) {
+    const response = await timeoutFetch(HUB_FETCH_TIMEOUT_MS)(new URL('/state', url), {redirect: 'error'});
+    const identity = await response.json() as {workflow_protocol_version?: unknown;hub_root?: string};
+    assertWorkflowProtocol(identity);
+    if (!identity.hub_root) throw new WorkflowProtocolError('Hub root missing before reading workflow declaration');
+    const declaration = JSON.parse(await readFile(path.resolve(identity.hub_root, input.workflow.path), 'utf8')) as {protocol_version?:unknown};
+    if (declaration.protocol_version !== 1) throw new WorkflowProtocolError(`declaration has version ${String(declaration.protocol_version)}; required 1`);
+  }
   const args: Record<string, unknown> = { ...input };
   return (await callHubTool(url, "context.create", args)) as HubCreateResult;
 }
@@ -176,11 +206,34 @@ export async function hubPublish(url: string, input: HubPublishInput): Promise<H
   return (await callHubTool(url, "context.publish", args)) as HubPublishResult;
 }
 
+export async function hubPublishIntent(url: string, input: PublishIntentInput): Promise<HubPublishResult & { resolved: ResolvedIntent }> {
+  return await callHubTool(url, 'context.publish_intent', { ...input }, true) as HubPublishResult & { resolved: ResolvedIntent };
+}
+
 export async function hubRead(url: string, taskId: string, sinceVersion?: number): Promise<HubReadResult> {
   return (await callHubTool(url, "context.read", {
     task_id: taskId,
     ...(sinceVersion !== undefined ? { since_version: sinceVersion } : {}),
   })) as HubReadResult;
+}
+
+/** Explicit view reads must never mistake an old Hub's full response for a view. */
+export async function hubReadView(url: string, taskId: string, view: ReadViewRequest): Promise<OnlineReadViewResult> {
+  const result = await callHubTool(url, 'context.read', { task_id: taskId, view }) as OnlineReadViewResult;
+  assertWorkflowProtocol(result);
+  if (result.read_view?.schema_version !== 1 || result.read_view.kind !== view.kind ||
+    result.task_id !== taskId || !Array.isArray(result.record_index) || !result.publication_guidance_view ||
+    result.read_view.basis_version !== result.publication_guidance_view.basis_version) {
+    throw new HubError('READ_VIEW_UNAVAILABLE', 'Hub did not return the requested read view');
+  }
+  if (taskId !== 'project') {
+    const workflow = checkedWorkflow(result);
+    if (!('workflow_digest' in result.read_view) || result.read_view.workflow_digest !== workflow.digest ||
+      view.kind === 'turn' && (!('requested_position' in result.read_view) || result.read_view.requested_position !== view.position)) {
+      throw new HubError('READ_VIEW_UNAVAILABLE', 'read view position or digest mismatch');
+    }
+  }
+  return result;
 }
 
 export async function hubList(url: string, status?: string): Promise<HubListResult> {
@@ -225,6 +278,7 @@ export function timeoutFetch(timeoutMs: number): HubFetch {
  * and never reach this function.
  */
 function diagnoseTransportFailure(e: unknown, url: string, timeoutMs: number): HubError {
+  if (e instanceof WorkflowProtocolError) return new HubError(e.code, e.message.replace(/^WORKFLOW_PROTOCOL_MISMATCH: /u, ""));
   const name = e instanceof Error ? e.name : "";
   if (name === "TimeoutError" || name === "AbortError") {
     return new HubError(
@@ -250,10 +304,10 @@ function diagnoseTransportFailure(e: unknown, url: string, timeoutMs: number): H
  * never manage client lifecycle or leak sessions. Every request (handshake
  * included) is bounded by the per-request timeout fetch.
  */
-async function callHubTool(url: string, name: string, args: Record<string, unknown>): Promise<unknown> {
+async function callHubTool(url: string, name: string, args: Record<string, unknown>, requireSupport = false): Promise<unknown> {
   const transport = new StreamableHTTPClientTransport(mcpEndpoint(url), {
     requestInit: CLOSE_CONNECTION_REQUEST_INIT,
-    fetch: timeoutFetch(HUB_FETCH_TIMEOUT_MS),
+    fetch: managedFetch(url, HUB_FETCH_TIMEOUT_MS),
   });
   const client = new Client({ name: "tut-cli", version: "0.1.0" });
   try {
@@ -261,6 +315,9 @@ async function callHubTool(url: string, name: string, args: Record<string, unkno
     // the SDK's optional `sessionId` getter includes undefined, the Transport
     // interface doesn't — cast rather than weaken the tsconfig.
     await client.connect(transport as unknown as Parameters<typeof client.connect>[0]);
+    if (requireSupport && !(await client.listTools()).tools.some(t => t.name === name))
+      throw new HubError('INTENT_UNSUPPORTED', '此 Hub 不支持意图发布；请更新 Hub 或使用原显式发布。不会自动降级。');
+    await checkTaskBeforeCall(client, name, args, url);
     const result = await client.callTool({ name, arguments: args });
     return unwrapToolResult(result);
   } catch (e) {
@@ -308,6 +365,7 @@ export class HubSession {
   async call(name: string, args: Record<string, unknown>): Promise<unknown> {
     const client = await this.ensureClient();
     try {
+      await checkTaskBeforeCall(client, name, args, this.url);
       const result = await client.callTool({ name, arguments: args });
       return unwrapToolResult(result);
     } catch (e) {
@@ -343,7 +401,7 @@ export class HubSession {
     }
     if (this.connecting !== null) return this.connecting;
     const transport = new StreamableHTTPClientTransport(mcpEndpoint(this.url), {
-      fetch: timeoutFetch(this.timeoutMs), // NO Connection: close — keep-alive is the point
+      fetch: managedFetch(this.url, this.timeoutMs), // NO Connection: close — keep-alive is the point
     });
     const client = new Client({ name: this.clientName, version: "0.1.0" });
     // Definite-assignment: the async body runs only after `connected` is
@@ -418,7 +476,33 @@ function unwrapToolResult(result: ToolResultLike): unknown {
     const colon = firstLine.indexOf(":");
     const code = colon === -1 ? firstLine : firstLine.slice(0, colon).trim();
     const message = colon === -1 ? firstLine : firstLine.slice(colon + 1).trim();
-    throw new HubError(code.length > 0 ? code : "UNKNOWN_ERROR", message.length > 0 ? message : firstLine);
+    let details: IntentFailure | undefined;
+    try { details = JSON.parse(text.slice(text.lastIndexOf('\n') + 1)) as IntentFailure; } catch { /* legacy code-first error */ }
+    throw new HubError(code.length > 0 ? code : "UNKNOWN_ERROR", message.length > 0 ? message : firstLine, details);
   }
-  return JSON.parse(text); // success payloads are always JSON.stringify(storeResult)
+  const value = JSON.parse(text);
+  if (value.versions) assertWorkflowProtocol(value);
+  if (value.task_id !== 'project' && value.workflow_snapshot) checkedWorkflow(value);
+  return value; // success payloads are always JSON.stringify(storeResult)
+}
+
+/** Rechecked for every HTTP leg, so a restarted Hub cannot inherit a fence. */
+export function managedFetch(url: string, timeoutMs = HUB_FETCH_TIMEOUT_MS): HubFetch {
+  const bounded = timeoutFetch(timeoutMs);
+  return async (target, init) => {
+    const response = await bounded(new URL('/state', url), { redirect: 'error' });
+    if (!response.ok) throw new Error(`Hub protocol identity HTTP ${response.status}`);
+    assertWorkflowProtocol(await response.json() as { workflow_protocol_version?: unknown });
+    return bounded(target, init);
+  };
+}
+async function checkTaskBeforeCall(client: Client, name: string, args: Record<string, unknown>, url: string): Promise<void> {
+  if (!['context.publish', 'context.publish_intent', 'context.decide'].includes(name) || args.task_id === 'project') return;
+  const value = unwrapToolResult(await client.callTool({ name: 'context.read', arguments: { task_id: args.task_id } })) as HubReadResult;
+  const snapshot = checkedWorkflow(value);
+  const response = await timeoutFetch(HUB_FETCH_TIMEOUT_MS)(new URL('/state?include=closed', url), {redirect:'error'});
+  if (!response.ok) throw new Error(`Hub task identity HTTP ${response.status}`);
+  const state = await response.json() as {workflow_protocol_version?:unknown;tasks:{task_id:string;workflow_digest?:string}[]};
+  assertWorkflowProtocol(state);
+  if (state.tasks.find(task=>task.task_id===args.task_id)?.workflow_digest !== snapshot.digest) throw new WorkflowProtocolError('task state/read digest mismatch before request');
 }

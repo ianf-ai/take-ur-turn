@@ -1,3 +1,4 @@
+import { withFrozenPlanTask } from '../../helpers/frozen-workflow.js';
 import { writeNodeExecutable } from '../../helpers/executable.js';
 /** Anchored headless checkout.
  *  Covers checkout isolation and validation:
@@ -20,8 +21,8 @@ import { buildHeadlessPlan } from '../../../src/standalone/launcher-detached/pla
 import { HeadlessRuntime, complete } from '../../../src/standalone/launcher-detached/runtime.js';
 import { RunStore, delay, validateMeta, type RunMeta } from '../../../src/core/run/store.js';
 import { stopRun } from '../../../src/core/run/control.js';
-import { startServer, type RunningServer } from '../../../src/hub/server.js';
-import { hubCreate, hubRead } from '../../../src/hub/hub-client.js';
+import { startServer, type RunningServer } from '../../../src/app/server.js';
+import { hubCreate, hubRead } from '../../../src/core/hub-client.js';
 import { Notifier } from '../../../src/core/notifier/notifier.js';
 import type { ContextRecord } from '../../../src/protocol/types.js';
 
@@ -212,9 +213,9 @@ describe('workspace anchor validation (git layouts, no git execution)', () => {
     await expect(validateWorkspaceAnchor({ path: checkout, branch: 'main' })).resolves.toBe(checkout);
     // The same declaration anchors a real plan (cwd/checkout = declared path).
     const hub = root(); fixture(hub, ''); config(hub, { flow_mode: 'manual', launch: { checkout: 'anchored' } });
-    const plan = await buildHeadlessPlan({ task: { task_id: 't', title: 't', version: 1 }, role: 'executor',
+    const plan = await buildHeadlessPlan(await withFrozenPlanTask({ task: { task_id: 't', title: 't', version: 1 }, role: 'executor',
       records: [record(1, 'design', 'architect')], hubRoot: hub, hubUrl: 'http://127.0.0.1:1', eventUrl: 'http://127.0.0.1:2', env: planEnv(hub),
-      description: `## 授权与工作区\n工作区：${declaredPath(checkout)}（分支 main），合入由驱动 approve 后执行。` });
+      description: `## 授权与工作区\n工作区：${declaredPath(checkout)}（分支 main），合入由驱动 approve 后执行。` }));
     expect(plan.checkoutRoot).toBe(checkout); expect(plan.checkout).toBe(checkout);
   });
 });
@@ -226,7 +227,7 @@ describe('anchored plan resolution', () => {
     const hub = root(); fixture(hub, ''); const r2 = root();
     const a = fakeWorktree(r2, 'unit-a', 'owner/a'), b = fakeWorktree(r2, 'unit-b', 'owner/b');
     config(hub, { flow_mode: 'manual', launch: { checkout: 'anchored' } });
-    const make = (taskId: string, wt: string, branch: string) => buildHeadlessPlan({ ...base(hub, taskId), description: declaration(wt, branch) });
+    const make = async (taskId: string, wt: string, branch: string) => buildHeadlessPlan(await withFrozenPlanTask({ ...base(hub, taskId), description: declaration(wt, branch) }));
     const [pa, pb] = await Promise.all([make('a', a, 'owner/a'), make('b', b, 'owner/b')]);
     expect(pa.checkoutRoot).toBe(a); expect(pa.checkout).toBe(a); expect(pa.checkout_fallback).toBeUndefined();
     expect(pb.checkoutRoot).toBe(b); expect(pb.checkout).toBe(b);
@@ -244,7 +245,7 @@ describe('anchored plan resolution', () => {
     writeFileSync(path.join(gitdir, 'commondir'), '../..\n');
     writeFileSync(path.join(gitdir, 'gitdir'), `${path.join(target, '.git')}\n`);
     config(hub, { flow_mode: 'manual', launch: { checkout: 'anchored' } });
-    const plan = await buildHeadlessPlan({ ...base(hub, 't'), description: declaration(target, 'feature/intended') });
+    const plan = await buildHeadlessPlan(await withFrozenPlanTask({ ...base(hub, 't'), description: declaration(target, 'feature/intended') }));
     expect(plan.checkoutRoot).toBe(target); expect(plan.checkout).toBe(target);
     expect(plan.checkoutRoot).not.toBe(prefix);
   });
@@ -253,12 +254,12 @@ describe('anchored plan resolution', () => {
     const missing = path.join(r2, 'gone'); const plain = path.join(r2, 'plain'); mkdirSync(plain);
     const wrong = fakeWorktree(r2, 'wrong', 'owner/other');
     config(hub, { flow_mode: 'manual', launch: { checkout: 'anchored' } });
-    const attempt = (wt: string, branch: string) => buildHeadlessPlan({ ...base(hub, 't'), description: declaration(wt, branch) });
+    const attempt = async (wt: string, branch: string) => buildHeadlessPlan(await withFrozenPlanTask({ ...base(hub, 't'), description: declaration(wt, branch) }));
     await expect(attempt(missing, 'x')).rejects.toThrow('does not exist');
     await expect(attempt(plain, 'x')).rejects.toThrow('not a git worktree');
     await expect(attempt(wrong, 'owner/declared')).rejects.toThrow('branch mismatch: declared owner/declared, actual owner/other');
     await expect(attempt('relative/path', 'x')).rejects.toThrow('malformed');
-    await expect(buildHeadlessPlan({ ...base(hub, 't') })).rejects.toThrow('description unavailable');
+    await expect(buildHeadlessPlan(await withFrozenPlanTask({ ...base(hub, 't') }))).rejects.toThrow('description unavailable');
   });
   it('applies the declaration checks to TaskMeta worktree tasks with the same path', async () => {
     const hub = root(); fixture(hub, ''); const r2 = root();
@@ -266,30 +267,30 @@ describe('anchored plan resolution', () => {
     config(hub, { flow_mode: 'manual', launch: { checkout: 'anchored' } });
     const withMeta = { task: { task_id: 't', title: 't', version: 1, checkout: { kind: 'worktree' as const, path: main } } };
     // Same path, declared branch does not match the actual branch → refuse.
-    await expect(buildHeadlessPlan({ ...base(hub, 't'), ...withMeta, description: declaration(main, 'feature/required') }))
+    await expect(buildHeadlessPlan(await withFrozenPlanTask({ ...base(hub, 't'), ...withMeta, description: declaration(main, 'feature/required') })))
       .rejects.toThrow('branch mismatch: declared feature/required, actual main');
     // Same path, non-worktree sibling → refuse via the declaration's checks.
     const plain = path.join(r2, 'plain2'); mkdirSync(plain);
-    await expect(buildHeadlessPlan({ ...base(hub, 't'), task: { task_id: 't', title: 't', version: 1, checkout: { kind: 'worktree', path: plain } }, description: declaration(plain, 'x') }))
+    await expect(buildHeadlessPlan(await withFrozenPlanTask({ ...base(hub, 't'), task: { task_id: 't', title: 't', version: 1, checkout: { kind: 'worktree', path: plain } }, description: declaration(plain, 'x') })))
       .rejects.toThrow('not a git worktree');
     // Same path, correct declaration → lands there with checkout registered.
-    const plan = await buildHeadlessPlan({ ...base(hub, 't'), ...withMeta, description: declaration(main, 'main') });
+    const plan = await buildHeadlessPlan(await withFrozenPlanTask({ ...base(hub, 't'), ...withMeta, description: declaration(main, 'main') }));
     expect(plan.checkoutRoot).toBe(main); expect(plan.checkout).toBe(main); expect(plan.checkout_fallback).toBeUndefined();
   });
   it('refuses differing TaskMeta and declaration paths instead of silently substituting', async () => {
     const hub = root(); fixture(hub, ''); const r2 = root();
     const meta = fakeWorktree(r2, 'meta-wt', 'owner/meta'), other = fakeWorktree(r2, 'other-wt', 'owner/other');
     config(hub, { flow_mode: 'manual', launch: { checkout: 'anchored' } });
-    await expect(buildHeadlessPlan({ ...base(hub, 't'), description: declaration(other, 'owner/other'), task: { task_id: 't', title: 't', version: 1, checkout: { kind: 'worktree', path: meta } } }))
+    await expect(buildHeadlessPlan(await withFrozenPlanTask({ ...base(hub, 't'), description: declaration(other, 'owner/other'), task: { task_id: 't', title: 't', version: 1, checkout: { kind: 'worktree', path: meta } } })))
       .rejects.toThrow('conflicts with the task\'s frozen checkout route');
   });
   it('falls back to the rig root with an audit line when no declaration exists (TaskMeta included)', async () => {
     const hub = root(); fixture(hub, ''); const r2 = root();
     const meta = fakeWorktree(r2, 'meta-wt2', 'owner/meta');
     config(hub, { flow_mode: 'manual', launch: { checkout: 'anchored' } });
-    const plan = await buildHeadlessPlan({ ...base(hub, 't'), description: '## 要改变的行为\n无声明。' });
+    const plan = await buildHeadlessPlan(await withFrozenPlanTask({ ...base(hub, 't'), description: '## 要改变的行为\n无声明。' }));
     expect(plan.checkoutRoot).toBe(hub); expect(plan.checkout).toBeUndefined(); expect(plan.checkout_fallback).toBe(true);
-    const taskMetaPlan = await buildHeadlessPlan({ ...base(hub, 't'), description: '## 要改变的行为\n无声明。', task: { task_id: 't', title: 't', version: 1, checkout: { kind: 'worktree', path: meta } } });
+    const taskMetaPlan = await buildHeadlessPlan(await withFrozenPlanTask({ ...base(hub, 't'), description: '## 要改变的行为\n无声明。', task: { task_id: 't', title: 't', version: 1, checkout: { kind: 'worktree', path: meta } } }));
     expect(taskMetaPlan.checkoutRoot).toBe(hub); expect(taskMetaPlan.checkout_fallback).toBe(true);
     const logs: string[] = [];
     const runtime = new HeadlessRuntime(hub, { send: async () => {}, log: line => logs.push(line), read: async () => [], start: async () => '20261018T000000000Z-00000000' });
@@ -298,15 +299,15 @@ describe('anchored plan resolution', () => {
   });
   it('keeps the rig default byte-identical: no new fields, no config dependency', async () => {
     const hub = root(); fixture(hub, '');
-    const plan = await buildHeadlessPlan({ ...base(hub, 't'), description: declaration('/w/ignored', 'x') });
+    const plan = await buildHeadlessPlan(await withFrozenPlanTask({ ...base(hub, 't'), description: declaration('/w/ignored', 'x') }));
     expect(plan.checkoutRoot).toBe(hub); expect('checkout' in plan).toBe(false); expect('checkout_fallback' in plan).toBe(false);
     config(hub, { flow_mode: 'auto' }); // unrelated keys must not flip the policy
-    const again = await buildHeadlessPlan({ ...base(hub, 't'), description: declaration('/w/ignored', 'x') });
+    const again = await buildHeadlessPlan(await withFrozenPlanTask({ ...base(hub, 't'), description: declaration('/w/ignored', 'x') }));
     expect(again.checkoutRoot).toBe(hub); expect('checkout' in again).toBe(false);
   });
   it('refuses the launch when the config value is illegal (self-read path)', async () => {
     const hub = root(); fixture(hub, ''); config(hub, { flow_mode: 'manual', launch: { checkout: 'everywhere' } });
-    await expect(buildHeadlessPlan({ ...base(hub, 't'), description: '工作区：/w/a' })).rejects.toThrow('launch.checkout');
+    await expect(buildHeadlessPlan(await withFrozenPlanTask({ ...base(hub, 't'), description: '工作区：/w/a' }))).rejects.toThrow('launch.checkout');
   });
 });
 
@@ -339,7 +340,7 @@ describe('OpenCode native directory selection', () => {
     const observations: { spawnCwd: string; cwd: string; pwd: string; session: string; memory: string }[] = [];
     const completed: RunMeta[] = [];
     for (let round = 0; round < 2; round++) {
-      const plan = await buildHeadlessPlan({ ...input, runs: completed });
+      const plan = await buildHeadlessPlan(await withFrozenPlanTask({ ...input, runs: completed }));
       expect(plan.checkoutRoot).toBe(checkout); expect(plan.env.PWD).toBe(checkout);
       if (round === 0) expect(plan.argv).not.toContain('--session');
       else {
@@ -365,9 +366,9 @@ describe('OpenCode native directory selection', () => {
   it.skipIf(process.platform === 'win32').each(['pi', 'codex'])('preserves the inherited PWD for the existing %s route', async name => {
     const hub = realpathSync(root()), checkout = fakeWorktree(hub, 'existing-agent', 'owner/existing');
     const agent = fixture(hub, '', name);
-    const plan = await buildHeadlessPlan({ task: { task_id: 'existing', title: 'existing', version: 0,
+    const plan = await buildHeadlessPlan(await withFrozenPlanTask({ task: { task_id: 'existing', title: 'existing', version: 0,
       cast: { executor: agent }, checkout: { kind: 'worktree', path: checkout } }, role: 'executor', records: [],
-      hubRoot: hub, hubUrl: 'http://127.0.0.1:1', eventUrl: 'http://127.0.0.1:2/agent-event', launchCheckout: 'rig', env: { ...planEnv(hub), PWD: hub } });
+      hubRoot: hub, hubUrl: 'http://127.0.0.1:1', eventUrl: 'http://127.0.0.1:2/agent-event', launchCheckout: 'rig', env: { ...planEnv(hub), PWD: hub } }));
     expect(plan.checkoutRoot).toBe(checkout); expect(plan.env.PWD).toBe(hub);
   });
 });

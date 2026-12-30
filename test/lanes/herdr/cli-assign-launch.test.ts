@@ -1,3 +1,5 @@
+import { roleSkillPath } from '../../../src/hub/role-catalog.js';
+import { fixtureExecFile, fixtureHubUrl } from '../../helpers/launch-hub.js';
 import { fixtureExecutable } from "../../helpers/executable.js";
 import { scopedFixture, agentFixture } from "../../rig-fixtures.js";
 import { execFile } from "node:child_process";
@@ -30,8 +32,9 @@ describe("tut assign (parse)", () => {
     });
   });
 
-  it("role must be one of the three; agent non-empty", () => {
-    expect(parseArgs(["assign", "boss", "pi"]).command).toBe("usage");
+  it("accepts workflow role identifiers; requires an agent", () => {
+    expect(parseArgs(["assign", "builder", "pi"])).toEqual({command:"assign",role:"builder",agent:"pi"});
+    expect(parseArgs(["assign", "bad.role", "pi"]).command).toBe("usage");
     expect(parseArgs(["assign", "architect"]).command).toBe("usage");
     expect(parseArgs(["assign"]).command).toBe("usage");
   });
@@ -218,7 +221,7 @@ describe("tut assign handler (temp project root, project-level .context-hub/conf
 // anchor regardless of whether the developer has a live Herdr rig.
 
 const LAUNCH_ARGS = [path.resolve(import.meta.dirname, "../../../dist/cli.js"), "launch"];
-const execLaunch = promisify(execFile);
+const execLaunch = fixtureExecFile;
 const runLaunch=(file:string,args:readonly string[],options:import('node:child_process').ExecFileOptions={})=>execLaunch(file,args,{cwd:CHAIN_L2,...options,encoding:'utf8'});
 // Dry-run env with a hermetic chain: no TUT_PROJECT_ROOT (L1 skipped — the
 // anchor is a dry-run placeholder), empty L2 — naming/roles fall to defaults.
@@ -266,8 +269,8 @@ describe("launch.sh agent resolution (cast → three-level chain: TUT_PROJECT_RO
     // caller cwd or TUT_PROJECT_ROOT (which only selects routing config).
     expect(stdout).toContain("--workspace <workspace> --cwd <cwd>");
     expect(stdout).toContain("--label TUT executor --no-focus");
-    expect(stdout).toContain(scopedFixture("DRY-RUN: birth: herdr pane rename <root> t1.executor", "<hub-root>")); // pane label fixed
-    expect(stdout).toContain(scopedFixture("(agent 'pi', label 't1.executor')", "<hub-root>"));
+    expect(stdout).toContain(scopedFixture("DRY-RUN: birth: herdr pane rename <root> t1.executor", CHAIN_L2)); // pane label fixed
+    expect(stdout).toContain(scopedFixture("(agent 'pi', label 't1.executor')", CHAIN_L2));
     expect(stdout).toContain("t1");
     expect(stdout).toContain("context.read");
   });
@@ -302,13 +305,12 @@ describe("launch.sh agent resolution (cast → three-level chain: TUT_PROJECT_RO
     }
   });
 
-  it("role in no level: unknown roles use the chain's final codex fallback", async () => {
-    const { stdout } = await runLaunch(process.execPath, [...LAUNCH_ARGS, "t1", "boss"], {
+  it("unknown routes retain the final fallback, while undeclared skills refuse launch", async () => {
+    const { resolveAgent } = await import("../../../src/core/common/workspace.js");
+    expect(await resolveAgent("boss", undefined, { projectRoot: EMPTY_L2, userConfigDir: EMPTY_L2 })).toBe("codex");
+    await expect(runLaunch(process.execPath, [...LAUNCH_ARGS, "t1", "boss"], {
       cwd: CHAIN_L2, env: chainEnv({ TUT_PROJECT_ROOT: EMPTY_L2, TUT_USER_CONFIG_DIR: EMPTY_L2 }),
-    });
-
-    expect(stdout).toContain("DRY-RUN");
-    expect(stdout).toContain("(agent 'codex',"); // the chain always yields an agent
+    })).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining("unknown task workflow role: boss") });
   });
 
   it("custom naming.tab_label fixture: tab label renders the template, pane label keeps its task/role key and Hub-root suffix", async () => {
@@ -327,8 +329,8 @@ describe("launch.sh agent resolution (cast → three-level chain: TUT_PROJECT_RO
       expect(stdout).toContain("DRY-RUN");
       expect(stdout).toContain("--label [t1] pi --no-focus"); // template rendered ({task}/{agent})
       expect(stdout).not.toContain("--label TUT executor"); // default template NOT in play
-      expect(stdout).toContain(scopedFixture("DRY-RUN: birth: herdr pane rename <root> t1.executor", "<hub-root>")); // pane label fixed, byte-exact
-      expect(stdout).toContain(scopedFixture("(agent 'pi', label 't1.executor')", "<hub-root>"));
+      expect(stdout).toContain(scopedFixture("DRY-RUN: birth: herdr pane rename <root> t1.executor", CHAIN_L2)); // pane label fixed, byte-exact
+      expect(stdout).toContain(scopedFixture("(agent 'pi', label 't1.executor')", CHAIN_L2));
     } finally {
       rmSync(tplL1, { recursive: true, force: true });
     }
@@ -336,12 +338,12 @@ describe("launch.sh agent resolution (cast → three-level chain: TUT_PROJECT_RO
 });
 
 describe("launch.sh round entry (prompt delivery regression guard)", () => {
-  it("delivers the round prompt with a placeholder Hub-root label when no anchor exists", async () => {
+  it("delivers the round prompt with the explicit fixture Hub root when no anchor exists", async () => {
     const { stdout } = await runLaunch(process.execPath, [...LAUNCH_ARGS, "t1", "architect", "pi"], { cwd: CHAIN_L2, env: dryRunEnv });
 
     expect(stdout).toContain("DRY-RUN");
-    expect(stdout).toContain(scopedFixture("(agent 'pi', label 't1.architect')", "<hub-root>"));
-    expect(stdout).toContain("轮到你了（role: architect）");
+    expect(stdout).toContain(scopedFixture("(agent 'pi', label 't1.architect')", CHAIN_L2));
+    expect(stdout).toContain("轮到你了（role: architect，position: designing）");
     expect(stdout).toContain("t1");
   });
 });
@@ -352,7 +354,7 @@ describe("launch.sh round entry (prompt delivery regression guard)", () => {
 // own location (SCRIPT_DIR/.. = TUT root) — proven here by running the REAL
 // launcher from a temp cwd outside the repo, parameterized over all three
 // conventional roles.
-describe("launch.sh round prompt embeds the absolute installed skill path", () => {
+describe("launch.sh round prompt embeds the absolute frozen skill path", () => {
   const TUT_ROOT = path.resolve(SCRIPTS_DIR, "..");
   const TRASH: string[] = [];
 
@@ -361,7 +363,7 @@ describe("launch.sh round prompt embeds the absolute installed skill path", () =
   });
 
   it.each(["architect", "executor", "reviewer"])(
-    "role %s: prompt names TUT's installed skills/<role>.md from a non-TUT cwd",
+    "role %s: prompt names the task's frozen runtime role file from a non-TUT cwd",
     async (role) => {
       const tmp = mkdtempSync(path.join(os.tmpdir(), "tut-assign-cwd-"));
       TRASH.push(tmp);
@@ -371,18 +373,21 @@ describe("launch.sh round prompt embeds the absolute installed skill path", () =
       expect(stdout).toContain("DRY-RUN");
       // The existing round-prompt contract stays intact: task id, role, and
       // the context.read / context.publish wording.
-      expect(stdout).toContain(`轮到你了（role: ${role}）`);
+      expect(stdout).toContain(`轮到你了（role: ${role}，position: ${{ architect: "designing", executor: "implementing", reviewer: "reviewing" }[role]}）`);
       expect(stdout).toContain("t9");
       expect(stdout).toContain("context.read");
       expect(stdout).toContain("context.publish");
+      const position = { architect: "designing", executor: "implementing", reviewer: "reviewing" }[role];
+      expect(stdout).toContain(`view:{kind:"turn",position:"${position}"}`);
+      expect(stdout).toContain('project 传 view:{kind:"turn"}');
+      expect(stdout).toContain("未展开不表示无效");
       // The skill reference is the absolute installed path, reachable from
       // the caller's cwd — not a cwd-relative accident.
-      const skillAbs = path.join(TUT_ROOT, "skills", `${role}.md`);
+      const skillAbs = /按你的 role skill（([^）]+)）/u.exec(stdout)?.[1]!;
       expect(path.isAbsolute(skillAbs)).toBe(true);
-      expect(stdout).toContain(skillAbs);
-      expect(stdout).not.toContain(path.join(tmp, "skills"));
-      expect(existsSync(skillAbs)).toBe(true);
-      expect(readFileSync(skillAbs, "utf8").length).toBeGreaterThan(0);
+      expect(skillAbs).toContain(path.join('.context-hub', 'runtime', 'skills'));
+      expect(skillAbs.endsWith(`${role}.md`)).toBe(true);
+      expect(readFileSync(skillAbs, 'utf8')).toBe(readFileSync(roleSkillPath(role), 'utf8'));
     },
   );
 });
@@ -413,24 +418,25 @@ describe("launch.sh fresh-session round hand-off (cleanup + birth preview)", () 
 
     expect(stdout).not.toContain("send-text w2:p1"); // the existing pane receives NOTHING
     expect(stdout).toContain("DRY-RUN: birth: herdr tab create --workspace w11 --cwd /repo --label TUT executor --no-focus");
-    expect(stdout).toContain(scopedFixture("DRY-RUN: birth: herdr pane rename <root> t1.executor", "/repo"));
-    expect(stdout).toContain(agentFixture("DRY-RUN: birth: herdr pane run <root> cd -- '/repo' && env 'PI_SKIP_VERSION_CHECK=1' 'pi'", "/repo", "http://127.0.0.1:1"));
-    expect(stdout).toContain(scopedFixture("DRY-RUN: status-before <label:t1.executor> via herdr pane list", "/repo"));
-    expect(stdout).toContain(scopedFixture("(agent 'pi', label 't1.executor')", "/repo"));
+    expect(stdout).toContain(scopedFixture("DRY-RUN: birth: herdr pane rename <root> t1.executor", CHAIN_L2));
+    expect(stdout).toContain("cd -- '/repo' && env 'PI_SKIP_VERSION_CHECK=1'");
+    expect(stdout).toContain(`'TUT_HUB_ROOT=${CHAIN_L2}' 'TUT_HUB_URL=${fixtureHubUrl(CHAIN_L2)}'`);
+    expect(stdout).toContain(scopedFixture("DRY-RUN: status-before <label:t1.executor> via herdr pane list", CHAIN_L2));
+    expect(stdout).toContain(scopedFixture("(agent 'pi', label 't1.executor')", CHAIN_L2));
   });
 
   it("cleanup preview: non-continuity idle panes close; a live continuity seat is KEPT; working ones are skipped with a warning", async () => {
     const { stdout, stderr } = await runLaunch(process.execPath, [...LAUNCH_ARGS, "t1", "reviewer", "pi"], {
       cwd: CHAIN_L2, env: fixtureEnv([
         HUB_PANE,
-        { pane_id: "w11:p5", label: scopedFixture("t1.architect", "/repo"), workspace_id: "w11", cwd: "/repo", agent_status: "idle" },
-        { pane_id: "w11:p6", label: scopedFixture("t1.executor", "/repo"), workspace_id: "w11", cwd: "/repo", agent_status: "working" },
+        { pane_id: "w11:p5", label: scopedFixture("t1.architect", CHAIN_L2), workspace_id: "w11", cwd: "/repo", agent_status: "idle" },
+        { pane_id: "w11:p6", label: scopedFixture("t1.executor", CHAIN_L2), workspace_id: "w11", cwd: "/repo", agent_status: "working" },
       ]),
     });
 
-    expect(stdout).toContain(scopedFixture("DRY-RUN: cleanup: herdr pane close w11:p5 (label 't1.architect')", "/repo")); // idle, non-continuity → closed (the original shape)
+    expect(stdout).toContain(scopedFixture("DRY-RUN: cleanup: herdr pane close w11:p5 (label 't1.architect')", CHAIN_L2)); // idle, non-continuity → closed (the original shape)
     expect(stdout).not.toContain("w11:p6"); // working → NOT closed (warning on stderr instead)
-    expect(stderr).toContain(scopedFixture("pane 't1.executor' (w11:p6) still working — left open for the next lifecycle hook", "/repo"));
+    expect(stderr).toContain(scopedFixture("pane 't1.executor' (w11:p6) still working — left open for the next lifecycle hook", CHAIN_L2));
   });
 
   it("legacy labels (arch/exec/review) are no longer lookup keys — no rename hint, no hit", async () => {
@@ -462,7 +468,7 @@ describe("launch.sh fresh-session round hand-off (cleanup + birth preview)", () 
  *  text-match landing criterion only accepts a screen that
  *  actually shows the sent text. */
 const PROMPT_MARK =
-  "轮到你了（role: architect）：请用 轮到你了（role: executor）：请用 轮到你了（role: reviewer）：请用 开始本轮工作，完成后发布相应记录（context.publish）。 （tut delivery A1B2C3D4）";
+  "轮到你了（role: architect，position: designing）：请用 轮到你了（role: executor，position: implementing）：请用 轮到你了（role: reviewer，position: reviewing）：请用 开始本轮工作，完成后发布相应记录（context.publish）。 （tut delivery A1B2C3D4）";
 
 // --- single delivery attempt with bounded status observation ------------
 
@@ -523,7 +529,7 @@ it('delivery confirmation v2 producer sends the exact frozen evidence to stderr,
     expect(received).toHaveLength(1);
     const event = received[0]!;
     expect(Object.keys(event).sort()).toEqual(['agent', 'delivery_v2', 'event', 'pane']);
-    expect(event).toMatchObject({ event: 'delivery_giveup', agent: 'pi', pane: scopedFixture('t1.architect', '/x') });
+    expect(event).toMatchObject({ event: 'delivery_giveup', agent: 'pi', pane: scopedFixture('t1.architect', CHAIN_L2) });
     const serialized = JSON.stringify(event.delivery_v2);
     expect(stderr).toContain(`delivery_v2=${serialized}`);
     expect(readFileSync(path.join(root, '.context-hub/logs/delivery/delivery.log'), 'utf8')).toContain(`delivery_v2=${serialized}`);

@@ -2,8 +2,8 @@ import '../agents.js';
 /** Stable Notifier API; compose one engine/cache and the two host lanes. */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { readLaunchMode, readLaunchCatchup } from '../../core/common/config.js';
-import { canonicalRoot, resolveRigRoot } from '../../hub/rig-discovery.js';
-import { hubRead } from '../../hub/hub-client.js';
+import { canonicalRoot, resolveRigRoot } from '../../core/rig/discovery.js';
+import { hubRead } from '../../core/hub-client.js';
 import { createChannels } from '../../core/common/channels.js';
 import { markLaunched as appendLaunchMarker } from '../../core/launcher/launch.js';
 import { HeadlessRuntime, DetachedLane } from '../../standalone/host-entry.js';
@@ -13,6 +13,7 @@ import { NotifierLogCache } from '../../core/notifier/log-cache.js';
 import { NotifierNotifications } from '../../core/notifier/notifications.js';
 import { createHeadlessRevalidate } from '../../core/notifier/launch-revalidate.js';
 import type { NotifyOptions, NotifierLaneContext, AgentEventEndpoint, InteractiveLanePort } from '../../core/notifier/shared-contracts.js';
+import { DEFAULT_NOTIFIER_ELIGIBILITY, type NotifierEligibilityPort } from '../../core/notifier/eligibility.js';
 import type { AgentEvent, HerdrLaneContext, HerdrNotifierDeps } from '../../herdr/notifier/contracts.js';
 import type { StandaloneLaneContext, StandaloneNotifierDeps } from '../../standalone/notifier/contracts.js';
 import type { LegacyNotifierDeps } from './compat-contracts.js';
@@ -22,7 +23,10 @@ export type { NotifyOptions, StateTask, StateAuto, StateResponse } from '../../c
 export type { AgentEvent, PaneSnapshot, RoutingMaps } from '../../herdr/notifier/contracts.js';
 export { createHeadlessRevalidate } from '../../core/notifier/launch-revalidate.js';
 export { spawnLaunch, spawnLaunchInvocation, spawnCleanupPanes, defaultLoadRouting } from '../../herdr/host-entry.js';
-export interface NotifierDeps extends LegacyNotifierDeps<HeadlessRuntime, Remediator, DeliveryDiagnostics> { }
+export interface NotifierDeps extends LegacyNotifierDeps<HeadlessRuntime, Remediator, DeliveryDiagnostics> {
+  /** Optional pure launch policy; omitted selects the existing behavior. */
+  eligibility?: NotifierEligibilityPort;
+}
 
 function defaultLog(line: string): void {
   process.stderr.write(line.endsWith("\n") ? line : `${line}\n`);
@@ -99,6 +103,7 @@ export class Notifier {
     const fetchState = deps.fetchState ?? defaultFetchState;
     const now = deps.now ?? (() => Date.now());
     const log = deps.log ?? defaultLog;
+    const eligibility = deps.eligibility ?? DEFAULT_NOTIFIER_ELIGIBILITY;
     this.logs = new NotifierLogCache(options.url, deps);
     this.notifications = new NotifierNotifications(Math.max(0, options.stallTimeoutMin) * 60_000,
       { now, log: line => log(`tut: notify: ${line}`), channelsFor: deps.channelsFor ?? createChannels });
@@ -161,8 +166,8 @@ export class Notifier {
     });
     this.detached = new DetachedLane(options, this.rigRoot, standaloneContext, { now, readLog: resolvedReadLog }, runtime, launchModeReader,
       standaloneDeps.readLaunchCatchup ?? readLaunchCatchup,
-      standaloneDeps.readTaskDescription ?? (async taskId => (await hubRead(options.url, taskId)).description));
-    this.engine = new NotifierEngine(options, this.rigRoot, { fetchState, now, log }, launchModeReader, this.logs, this.notifications, this.interactive, this.detached);
+      standaloneDeps.readTaskDescription ?? (async taskId => (await hubRead(options.url, taskId)).description), eligibility);
+    this.engine = new NotifierEngine(options, this.rigRoot, { fetchState, now, log }, launchModeReader, this.logs, this.notifications, this.interactive, this.detached, eligibility);
   }
   private log(line: string): void { this.engine.log(line); }
   requestCompare(): Promise<void> { return this.engine.requestCompare(); }

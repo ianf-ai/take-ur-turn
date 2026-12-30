@@ -1,3 +1,4 @@
+import { withFrozenPlanTask, frozenTask } from '../../helpers/frozen-workflow.js';
 import * as sessionServices from '../../../src/core/run/session-services.js';
 import {nativeReads} from '../../../src/core/agents/native-reads.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -9,8 +10,8 @@ import type { Stats } from 'node:fs';
 // Host facts are already injected below; metadata carries fake PIDs. Keep
 // these routing tests at that boundary instead of recompiling a native reader
 // for each fake run. Native safe reads have their own Windows test suite.
-vi.mock('../../../src/hub/windows-run-file.js', async original => ({
-  ...await original<typeof import('../../../src/hub/windows-run-file.js')>(),
+vi.mock('../../../src/core/run/windows-run-file.js', async original => ({
+  ...await original<typeof import('../../../src/core/run/windows-run-file.js')>(),
   readWindowsRunMeta: (file: string) => readFileSync(file),
 }));
 const seams = vi.hoisted(() => ({ support: vi.fn(), start: vi.fn(), headers: new Map<string, {id:string;cwd:string}>() }));
@@ -31,8 +32,8 @@ vi.mock('../../../src/standalone/launcher-detached/plan.js', async original => {
   }) };
 });
 
-import { startServer, type RunningServer } from '../../../src/hub/server.js';
-import { hubCreate, hubPublish, hubRead } from '../../../src/hub/hub-client.js';
+import { startServer, type RunningServer } from '../../../src/app/server.js';
+import { hubCreate, hubPublish, hubRead } from '../../../src/core/hub-client.js';
 import { runStartNextHeadless } from '../../../src/standalone/launcher-detached/start-next.js';
 import { Notifier } from '../../../src/core/notifier/notifier.js';
 import { HeadlessRuntime } from '../../../src/standalone/launcher-detached/runtime.js';
@@ -132,7 +133,7 @@ describe('Windows routing across real Hub / shared manual and auto doors',()=>{
     const meta=h.store.read(h.store.list()[0]!);const win=(meta.headless as WindowsOwnership).windows!;
     expect(meta.argv.slice(0,2)).toEqual(['C:\\node22\\node.exe','C:\\node22\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\cli.js']);
     expect(meta.headless?.route).toEqual({agent:'pi',args:['--model','glm-5.3']});
-    expect(meta.argv).toContain('glm-5.3');expect(meta.argv.at(-1)).toContain('完整上下文');
+    expect(meta.argv).toContain('glm-5.3');expect(meta.argv.at(-1)).toContain('view:{kind:"turn",position:"implementing"}');
     expect(win.logical_argv[0]).toBe('pi');expect(win.pi_session?.session_directory).toBe('C:\\sessions');
     const markers=await h.markers();expect(markers).toHaveLength(1);
     expect(markers[0]!.payload.launch).toMatchObject({target_kind:'headless-windows',launch_mode:'headless',via:'start-next',route:{agent:'pi'}});
@@ -160,17 +161,20 @@ describe('Windows routing across real Hub / shared manual and auto doors',()=>{
   });
   it.each(['executor,reviewer','','executor reviewer'])('keeps the detached comma-separated continuity semantics: %j',async value=>{
     const route={agent:'pi',args:[]};const m={run_id:'old',task_id:'t',cwd:'C:\\repo',started_at:'2026-01-01',ended_at:'2026-01-02',headless:{role:'executor',route,designated_session_id:'12345678-1234-1234-1234-123456789abc'}} as unknown as RunMeta;
-    expect(previousSession([m],{task_id:'t',title:'t'},'executor',route,m.cwd,value).id).toBe(value==='executor,reviewer'?'12345678-1234-1234-1234-123456789abc':undefined);
-    expect(previousSession([m],{task_id:'t',title:'t'},'architect',route,m.cwd,value).id).toBeUndefined();
+    expect(previousSession([m],frozenTask({task_id:'t',title:'t',status:'implementing'}),'executor',route,m.cwd,value).id).toBe(value==='executor,reviewer'?'12345678-1234-1234-1234-123456789abc':undefined);
+    expect(previousSession([m],frozenTask({task_id:'t',title:'t',status:'designing'}),'architect',route,m.cwd,value).id).toBeUndefined();
   });
   it('managed manual resume uses the frozen Windows target/storage despite environment changes, and emits Windows evidence',async()=>{
     const h=await rig();await h.manual();const from=h.store.list()[0]!;
+    const sourceArgv=[...h.store.read(from).argv];
     vi.stubEnv('PI_CODING_AGENT_SESSION_DIR','C:\\changed');
     const plan=await planResume(h.store,from,{platform:'win32',hubUrl:h.server.url});
     expect(plan.argv[0]).toBe('C:\\node22\\node.exe');expect(plan.argv).toContain('C:\\sessions');expect(plan.argv).not.toContain('C:\\changed');
-    expect(plan.from.argv.at(-1)).not.toBe(plan.prompt); // source evidence was not mutated
+    expect(plan.from.argv).toEqual(sourceArgv);
+    expect(plan.prompt).toContain(plan.workflow!.skill_path);
     const result=await executeManagedResume(h.store,plan,{hubUrl:h.server.url,hubRoot:h.root});
     expect(result.run_id).not.toBe(from);
+    expect(h.store.read(from).argv).toEqual(sourceArgv);
     expect((await h.markers()).at(-1)!.payload.launch).toMatchObject({target_kind:'headless-windows',via:'manual',resume_from_run_id:from});
     expect((await h.markers()).at(-1)!.payload.launch).toHaveProperty('target_digest');
   });
@@ -184,7 +188,7 @@ describe('Windows routing across real Hub / shared manual and auto doors',()=>{
   it('auto/manual launch admission releases a candidate if its session disappears before spawn',async()=>{
     const h=await rig();await h.manual();await h.publish('executor','code_changes');await h.publish('reviewer','review',{verdict:'fail_code'});
     const records=(await hubRead(h.server.url,h.task.task_id)).versions;
-    const plan=await buildHeadlessPlan({task:await h.taskView(),role:'executor',records,hubRoot:h.root,hubUrl:h.server.url,eventUrl:'http://127.0.0.1:1',runs:h.store.list().map(id=>h.store.read(id))});
+    const plan=await buildHeadlessPlan(await withFrozenPlanTask({task:await h.taskView(),role:'executor',records,hubRoot:h.root,hubUrl:h.server.url,eventUrl:'http://127.0.0.1:1',runs:h.store.list().map(id=>h.store.read(id))}));
     const runtime=new HeadlessRuntime(h.root,{send:async()=>{},log:()=>{},read:async()=>records});
     await runtime.mark(plan);seams.headers.clear();
     expect(await runtime.launchAndSettle(plan)).toMatchObject({kind:'skipped'});
@@ -219,7 +223,7 @@ describe('Windows routing across real Hub / shared manual and auto doors',()=>{
   });
   it('a target-resolution failure cannot leave a launch marker',async()=>{
     const h=await rig();
-    await expect(buildHeadlessPlan({task:{...await h.taskView(),cast:{executor:'bash'}},role:'executor',records:[],hubRoot:h.root,hubUrl:h.server.url,eventUrl:'http://127.0.0.1:1'})).rejects.toThrow('unsupported-headless-agent');
+    await expect(buildHeadlessPlan(await withFrozenPlanTask({task:{...await h.taskView(),cast:{executor:'bash'}},role:'executor',records:[],hubRoot:h.root,hubUrl:h.server.url,eventUrl:'http://127.0.0.1:1'}))).rejects.toThrow('unsupported-headless-agent');
     expect(await h.markers()).toHaveLength(0);expect(seams.start).not.toHaveBeenCalled();
   });
 });

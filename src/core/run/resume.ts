@@ -1,3 +1,7 @@
+import { assertWorkflowProtocol, checkedWorkflow } from '../../protocol/workflow-consumption.js';
+import { prepareWorkflowLaunch, workflowPrompt, bindWorkflowRead, assertFrozenWorkflowTask, verifyWorkflowSkill } from '../launcher/frozen-workflow.js';
+import type { FrozenWorkflowLaunch } from '../../protocol/launch-types.js';
+import { hubRead } from '../hub-client.js';
 /** Explicit continuation of a completed run. Authorization, completion and
  * verify→reserve→spawn admission remain here; native identity policy is agents'. */
 import {realpathSync} from 'node:fs';
@@ -12,6 +16,7 @@ import path from 'node:path';
 import { userInfo } from 'node:os';
 import { RunStore, complete, validateHeadlessOwnership, type HeadlessOwnership, type ResumeSource, type RunMeta } from './store.js';
 import { startRun, StartRunError } from './control.js';
+import { reevaluateStop } from './stop-reevaluation.js';
 import { requireHeadlessPlatform } from './platform.js';
 import type { WindowsOwnership } from './windows-launch.js';
 import { sessionOccupants, taskOccupants, withAdmissionLock, type SessionIdentity } from './admission.js';
@@ -25,6 +30,9 @@ export interface SessionHandle {
 }
 
 export interface ResumePlan {
+  workflow?: FrozenWorkflowLaunch;
+  /** Preserve authored instructions when a draft is bound to its task later. */
+  instruction?: string;
   profile?: ContractHandle;
   sessionRef?: ExactSessionRef;
   sessionReads?: SessionReadServices;
@@ -74,6 +82,7 @@ export async function planResume(store: RunStore, fromRunId: string, opts: PlanR
   } catch (e) {
     throw new ResumeError(`source run ${fromRunId} is unreadable: ${(e as Error).message}`, 'source-unreadable');
   }
+  if (platform !== 'win32') from = await reevaluateStop(store, from);
   if (!complete(from)) {
     const reason = from.status === 'running' ? 'source-run-active'
       : from.stop_request && !from.stop_request.result ? 'source-stop-incomplete'
@@ -97,8 +106,14 @@ export async function planResume(store: RunStore, fromRunId: string, opts: PlanR
   const sessionRef=verified.session;
   const session:SessionHandle={agent:profile.identity,session_id:sessionRef.session_id,source:sessionRef.identity_source};
 
+  const workflow = managed && opts.hubUrl
+    ? await prepareWorkflowLaunch(await hubRead(opts.hubUrl, from.task_id!), from.headless!.role, store.hubRoot)
+    : undefined;
+  // Offline managed drafts are rebound by bindResumeWorkflow before spawn;
+  // only the freshly checked position can supply their default turn prompt.
   const prompt = opts.instruction !== undefined ? opts.instruction
-    : managed ? `轮到你了（role: ${from.headless!.role}）：请用 Context Hub 读取任务 ${from.task_id} 的完整上下文（context.read），按你的 role skill 开始本轮工作，完成后发布相应记录（context.publish）。`
+    : workflow ? workflowPrompt(from.task_id!, from.headless!.role, workflow)
+    : managed ? `续跑任务 ${from.task_id}：执行前绑定当前工作位置与冻结岗位，生成 turn 视图提示词。`
     : CONTINUATION_PROMPT;
 
   const result=await prepareInvocation(profile,{mode:'resume',route:sessionRef.route,checkoutRoot:from.cwd,prompt,entry:'manual',
@@ -143,6 +158,8 @@ export async function planResume(store: RunStore, fromRunId: string, opts: PlanR
   }
 
   return {
+    ...(workflow ? { workflow } : {}),
+    ...(opts.instruction !== undefined ? { instruction: opts.instruction } : {}),
     profile,sessionRef,sessionReads:reads,
     sessionPlan:invocation.sessionPlan,
     from,
@@ -162,7 +179,7 @@ export async function planResume(store: RunStore, fromRunId: string, opts: PlanR
 
 // --- managed gate + execution (one admission critical section) ----------------
 
-export interface GateTaskLog {
+export interface GateTaskLog extends WorkflowView {
   status?: string;
   waiting_for?: string;
   needs_attention?: boolean;
@@ -180,7 +197,10 @@ export interface ManagedResumeDeps {
   start?: typeof startRun;
 }
 
+type WorkflowView = import("../../protocol/workflow-consumption.js").WorkflowTaskView;
 export interface StateTaskEntry {
+  workflow_digest?: string;
+  state_properties?: import("../../protocol/workflow.js").StateProperties;
   task_id?: unknown;
   status?: unknown;
   waiting_for?: unknown;
@@ -190,7 +210,7 @@ export interface StateTaskEntry {
   version?: unknown;
 }
 
-export type StateSnapshot = { hub_root?: unknown; tasks?: StateTaskEntry[] };
+export type StateSnapshot = { workflow_protocol_version?: unknown; hub_root?: unknown; tasks?: StateTaskEntry[] };
 
 async function fetchStateDefault(url: string): Promise<StateSnapshot> {
   const stateUrl = `${url.replace(/\/+$/u, '')}/state?include=closed`;
@@ -216,15 +236,53 @@ function verifyManagedGate(plan: ResumePlan, input: { hubUrl: string; hubRoot: s
   }
   const entry = state.tasks?.find(t => t.task_id === plan.task_id);
   if (entry === undefined) throw new ResumeError(`task ${plan.task_id} not visible on the Hub (degraded or foreign rig)`, 'task-unavailable');
-  const refuseStatus = (where: string, status: string): ResumeError =>
-    new ResumeError(`task ${plan.task_id} is ${status} (${where}); managed resume refused`, 'task-not-waiting');
-  for (const [where, status] of [['/state', entry.status], ['task log', log.status]] as const) {
-    if (typeof status === 'string' && ['pending_approval', 'approved', 'closed'].includes(status)) throw refuseStatus(where, status);
+  assertWorkflowProtocol(state);
+  const snapshot = checkedWorkflow(log, entry.workflow_digest);
+  if (!snapshot.roles.some(role => role.id === plan.headless!.role)) throw new ResumeError('unknown task workflow role', 'task-not-waiting');
+  for (const properties of [entry.state_properties, log.state_properties]) {
+    if (!properties || properties.terminal || properties.human_gate || properties.waiting_for !== `agent:${plan.headless.role}`) throw new ResumeError('task workflow position is not launchable', 'task-not-waiting');
   }
   if (entry.needs_attention === true || log.needs_attention === true) throw new ResumeError(`task ${plan.task_id} has needs_attention set`, 'task-needs-attention');
   if (entry.waiting_for !== `agent:${plan.headless.role}`) {
     throw new ResumeError(`task ${plan.task_id} waits for '${String(entry.waiting_for)}', not agent:${plan.headless.role}; the run's round is no longer current`, 'task-not-waiting');
   }
+}
+
+async function bindResumeWorkflow(store: RunStore, plan: ResumePlan, log: GateTaskLog): Promise<void> {
+  if (plan.workflow) return;
+  plan.workflow = await prepareWorkflowLaunch(log, plan.headless!.role, store.hubRoot);
+  if (plan.instruction !== undefined) return;
+  const prompt = workflowPrompt(plan.task_id!, plan.headless!.role, plan.workflow);
+  if (!plan.profile || !plan.sessionRef) throw new ResumeError('managed resume has no frozen native invocation', 'session-unavailable');
+  const windows = plan.headless!.windows;
+  const result = await prepareInvocation(plan.profile, { mode: 'resume', route: plan.sessionRef.route,
+    checkoutRoot: plan.cwd, prompt, entry: 'manual', sessionRef: plan.sessionRef, origin: 'managed',
+    environmentFacts: { home: os.homedir(), env: plan.env, ...(windows ? { windows_target: windows.target } : {}) } });
+  if (result.status !== 'ready') throw new ResumeError(result.reason, result.status === 'invalid' ? result.code : 'RESUME_UNAVAILABLE');
+  plan.prompt = prompt;
+  plan.argv = [result.invocation.executable, ...result.invocation.argv];
+  Object.assign(plan.env, result.invocation.envPatch);
+  plan.sessionPlan = result.invocation.sessionPlan;
+  if (windows) {
+    windows.logical_argv = result.invocation.logicalArgv;
+    const { windowsLaunchDigest } = await import('./windows-launch.js');
+    plan.target_digest = windowsLaunchDigest(store.hubRoot, plan.cwd, plan.argv);
+  }
+}
+
+async function verifyResumeWorkflow(plan: ResumePlan, state: StateSnapshot, log: GateTaskLog): Promise<void> {
+  const entry = state.tasks?.find(task => task.task_id === plan.task_id);
+  if (!entry || !plan.workflow) throw new ResumeError('managed workflow evidence unavailable', 'state-inconsistent');
+  const task = bindWorkflowRead({ task_id: plan.task_id!,
+    ...(typeof entry.status === 'string' ? { status: entry.status } : {}),
+    ...(typeof entry.version === 'number' ? { version: entry.version } : {}),
+    ...(typeof entry.waiting_for === 'string' ? { waiting_for: entry.waiting_for } : {}),
+    ...(typeof entry.needs_attention === 'boolean' ? { needs_attention: entry.needs_attention } : {}),
+    ...(entry.workflow_digest ? { workflow_digest: entry.workflow_digest } : {}),
+    ...(entry.state_properties ? { state_properties: entry.state_properties } : {}),
+  }, log, plan.workflow.digest);
+  assertFrozenWorkflowTask(task, plan.headless!.role, plan.workflow);
+  await verifyWorkflowSkill(plan.workflow);
 }
 
 async function publishManualMarker(
@@ -236,7 +294,7 @@ async function publishManualMarker(
   },
   expectedVersion?: number,
 ): Promise<{ version: number }> {
-  const { hubPublish } = await import('../../hub/hub-client.js');
+  const { hubPublish } = await import('../hub-client.js');
   const result = await hubPublish(hubUrl, {
     task_id: marker.task_id,
     role: 'human',
@@ -280,7 +338,7 @@ export async function executeManagedResume(
   if (!plan.managed || plan.headless === undefined || plan.task_id === undefined) throw new Error('executeManagedResume requires a managed plan');
   const fetchState = deps.fetchState ?? fetchStateDefault;
   const readLog = deps.readLog ?? (async (taskId: string) => {
-    const { hubRead } = await import('../../hub/hub-client.js');
+    const { hubRead } = await import('../hub-client.js');
     return await hubRead(input.hubUrl, taskId);
   });
   const publishMarker = deps.publishMarker ?? publishManualMarker;
@@ -308,6 +366,7 @@ export async function executeManagedResume(
       if (typeof hubRootValue !== 'string' || !path.isAbsolute(hubRootValue) || canonical(hubRootValue) !== canonical(input.hubRoot)) {
         throw new ResumeError(`Hub at ${input.hubUrl} serves a different root (${String(hubRootValue)}); refusing cross-root managed resume`, 'hub-root-mismatch');
       }
+      assertWorkflowProtocol(state);
       const entry = state.tasks?.find(t => t.task_id === plan.task_id);
       if (entry === undefined) throw new ResumeError(`task ${plan.task_id} not visible on the Hub (degraded or foreign rig)`, 'task-unavailable');
       let log: GateTaskLog;
@@ -316,7 +375,6 @@ export async function executeManagedResume(
       } catch (e) {
         throw new ResumeError(`cannot read task ${plan.task_id}: ${(e as Error).message}`, 'task-unreadable');
       }
-      verifyManagedGate(plan, input, state, log);
       let base = 0;
       for (const record of log.versions) base = Math.max(base, record.version);
       const stateVersion = entry.version;
@@ -324,6 +382,9 @@ export async function executeManagedResume(
         if (attempt < 2) continue; // the log is newer than the fold snapshot — refresh once, bounded
         throw new ResumeError(`cannot establish a version-consistent gate for ${plan.task_id}: the task log (v${base}) kept advancing past /state (v${stateVersion}); re-observe and retry`, 'state-inconsistent');
       }
+      verifyManagedGate(plan, input, state, log);
+      await bindResumeWorkflow(store, plan, log);
+      await verifyResumeWorkflow(plan, state, log);
       const sessionBusy = sessionOccupants(store, identity);
       if (sessionBusy.length > 0) {
         throw new ResumeError(`session ${plan.session.agent}/${plan.session.session_id} is held by: ${sessionBusy.map(o => `${o.run_id} (${o.detail})`).join(', ')}`, 'session-busy');
@@ -333,8 +394,9 @@ export async function executeManagedResume(
         throw new ResumeError(`task ${plan.task_id} still has incomplete runs: ${taskBusy.map(o => `${o.run_id} (${o.detail})`).join(', ')}`, 'task-busy');
       }
       await reverifyResume(store,plan);
+      let markerVersion: number;
       try {
-        await publishMarker(input.hubUrl, {
+        const marker = await publishMarker(input.hubUrl, {
           task_id: plan.task_id!,
           role: plan.headless!.role,
           attempt_id: plan.headless!.attempt_id,
@@ -346,6 +408,7 @@ export async function executeManagedResume(
           ...(plan.target_kind ? { target_kind: plan.target_kind } : {}),
           ...(plan.target_digest ? { target_digest: plan.target_digest } : {}),
         }, base);
+        markerVersion = marker.version;
       } catch (e) {
         const message = (e as Error).message;
         if ((e as { code?: string }).code === 'VERSION_CONFLICT' || message.includes('VERSION_CONFLICT')) {
@@ -353,6 +416,20 @@ export async function executeManagedResume(
           throw new ResumeError(`launch marker version conflict on ${plan.task_id}: the log kept advancing (another writer won); re-observe and retry`, 'marker-conflict');
         }
         throw new ResumeError(`launch marker publish failed: ${message}`, 'marker-failed');
+      }
+      // This reservation has landed. Revalidation failures retain it and
+      // escape the publication retry loop without spawning or reposting.
+      const afterState = await fetchState(input.hubUrl);
+      assertWorkflowProtocol(afterState);
+      const afterLog = await readLog(plan.task_id!);
+      verifyManagedGate(plan, input, afterState, afterLog);
+      await verifyResumeWorkflow(plan, afterState, afterLog);
+      if (!afterLog.versions.some(record => {
+        const launch = record.payload.launch;
+        return record.version === markerVersion && launch !== null && typeof launch === 'object' &&
+          'attempt_id' in launch && launch.attempt_id === plan.headless!.attempt_id;
+      })) {
+        throw new ResumeError('landed resume marker is not visible in the validation log', 'state-inconsistent');
       }
       const ownership: HeadlessOwnership = { ...plan.headless!, base_version: base, trigger_version: base } as HeadlessOwnership;
       validateHeadlessOwnership(ownership);

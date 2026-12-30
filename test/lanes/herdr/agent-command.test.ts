@@ -1,3 +1,6 @@
+vi.mock('../../../src/core/hub-client.js',async original=>({...await original<typeof import('../../../src/core/hub-client.js')>(),hubRead:async()=>frozenTask({task_id:'route-task',status:'implementing',versions:[]})}));
+import { frozenTask } from '../../helpers/frozen-workflow.js';
+import { fixtureExecFile, fixtureHubUrl } from '../../helpers/launch-hub.js';
 import { agentFixture } from "../../rig-fixtures.js";
 import { execFile } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -18,7 +21,7 @@ import { resolveAgent, resolveAgentRoute } from "../../../src/core/common/worksp
 import { Store } from "../../../src/hub/store.js";
 import { resolveLaunchTarget } from "../../../src/core/launcher/launch.js";
 
-const run = promisify(execFile);
+const run = fixtureExecFile;
 const ROOT = path.resolve(import.meta.dirname, "../../..");
 const LAUNCH_ARGS = [path.resolve(import.meta.dirname, "../../../dist/cli.js"), "launch"];
 const FIXTURE_BIN = path.join(ROOT, "test", "bin");
@@ -116,7 +119,7 @@ describe("route propagation through workspace and Store", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async () =>
-        new Response(JSON.stringify({ tasks: [{ task_id: "route-task", cast: { executor: route } }] }), {
+        new Response(JSON.stringify({ workflow_protocol_version:1, tasks: [frozenTask({ task_id: "route-task", status:"implementing", cast: { executor: route } })] }), {
           status: 200,
           headers: { "content-type": "application/json" },
         }),
@@ -192,12 +195,12 @@ describe("launcher argv boundary", () => {
 
   it("passes ordered args and appends codex suppression after user -c", async () => {
     const result = await run(process.execPath, [...LAUNCH_ARGS, "route-launch", "executor", "codex", "--model", "gpt-5.6", "--sandbox", "workspace-write", "--search", "-c", "check_for_update_on_startup=true"], { cwd, env: env() });
-    expect(result.stdout).toContain(agentFixture("pane run <root> cd -- '<cwd>' && 'codex' '--model' 'gpt-5.6' '--sandbox' 'workspace-write' '--search' '-c' 'check_for_update_on_startup=true' '-c' 'check_for_update_on_startup=false'", "<hub-root>", "http://127.0.0.1:1"));
+    expect(result.stdout).toContain(agentFixture("pane run <root> cd -- '<cwd>' && 'codex' '--model' 'gpt-5.6' '--sandbox' 'workspace-write' '--search' '-c' 'check_for_update_on_startup=true' '-c' 'check_for_update_on_startup=false'", cwd, fixtureHubUrl(cwd)));
   });
 
   it("supports a legacy raw command string and pi suppression", async () => {
     const result = await run(process.execPath, [...LAUNCH_ARGS, "route-launch", "executor", "pi --model fast --search"], { cwd, env: env() });
-    expect(result.stdout).toContain(agentFixture("pane run <root> cd -- '<cwd>' && env 'PI_SKIP_VERSION_CHECK=1' 'pi' '--model' 'fast' '--search'", "<hub-root>", "http://127.0.0.1:1"));
+    expect(result.stdout).toContain(agentFixture("pane run <root> cd -- '<cwd>' && env 'PI_SKIP_VERSION_CHECK=1' 'pi' '--model' 'fast' '--search'", cwd, fixtureHubUrl(cwd)));
   });
 
   it("rejects injection tokens before pane birth", async () => {

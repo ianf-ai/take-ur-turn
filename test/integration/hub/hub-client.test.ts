@@ -12,8 +12,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { startServer, type RunningServer } from "../../../src/hub/server.js";
-import { hubCreate, hubDecide, hubList, hubPublish, hubRead, HubError, HubSession, hubReadVia } from "../../../src/hub/hub-client.js";
+import { startServer, type RunningServer } from "../../../src/app/server.js";
+import { hubCreate, hubDecide, hubList, hubPublish, hubRead, HubError, HubSession, hubReadVia } from "../../../src/core/hub-client.js";
 
 let tmp: string;
 let running: RunningServer;
@@ -39,7 +39,7 @@ describe("hub-client happy path (mirrors the MCP tool schemas)", () => {
       creator: "tester",
       role: "architect",
     });
-    expect(created).toEqual({ task_id: "hub-client-task", status: "designing", version: 0, warning: "warning: 缺少验收场景节" });
+    expect(created).toMatchObject({ task_id: "hub-client-task", status: "designing", version: 0, warning: "warning: 缺少验收场景节" });
 
     const published = await hubPublish(baseUrl, {
       task_id: created.task_id,
@@ -47,7 +47,7 @@ describe("hub-client happy path (mirrors the MCP tool schemas)", () => {
       content_type: "design",
       payload: { summary: "the design", body: "do the thing", ref_version: 0 },
     });
-    expect(published).toEqual({
+    expect(published).toMatchObject({
       task_id: created.task_id,
       version: 1,
       status: "implementing",
@@ -67,7 +67,7 @@ describe("hub-client happy path (mirrors the MCP tool schemas)", () => {
     expect(entry).toMatchObject({ status: "implementing", waiting_for: "agent:executor", needs_attention: false });
 
     const decided = await hubDecide(baseUrl, { task_id: created.task_id, decision: "close", by: "alice" });
-    expect(decided).toEqual({ task_id: created.task_id, status: "closed" });
+    expect(decided).toMatchObject({ task_id: created.task_id, status: "closed" });
   });
 
   it("bootstrap: create → read exposes the full requirement — description verbatim, flow normalized, cast intact", async () => {
@@ -84,7 +84,7 @@ describe("hub-client happy path (mirrors the MCP tool schemas)", () => {
       flow: "full",
       cast: { architect: "pi", executor: "pi", reviewer: "pi" },
     });
-    expect(created).toEqual({ task_id: "bootstrap-task", status: "designing", version: 0, warning: "warning: 缺少验收场景节" });
+    expect(created).toMatchObject({ task_id: "bootstrap-task", status: "designing", version: 0, warning: "warning: 缺少验收场景节" });
 
     const read = await hubRead(baseUrl, created.task_id);
     expect(read.description).toBe(description); // verbatim, multi-line acceptance text included
@@ -278,6 +278,7 @@ describe("HubSession — resident connection reuse", () => {
       releaseInitialize = resolve;
     });
     const stub = createServer((req, res) => {
+      if (req.url === "/state") {res.writeHead(200,{"content-type":"application/json"});res.end(JSON.stringify({workflow_protocol_version:1}));return;}
       let body = "";
       req.on("data", (c: string) => (body += c));
       req.on("end", () => {
@@ -446,4 +447,26 @@ describe("fetch timeout + diagnosable transport errors", () => {
       await second.close();
     }
   });
+});
+
+it('preserves publication_options through one-shot/resident reads and accepts old-Hub missing fields', async () => {
+  const { Store } = await import('../../../src/hub/store.js');
+  const store = new Store(path.join(tmp, '.context-hub'));
+  const { task_id } = await store.createTask({ title: 'options-client', description: 'd', creator: 't', role: 'human', flow: 'direct' });
+  const expected = await store.readTask(task_id);
+  const session = new HubSession(baseUrl);
+  try {
+    expect(await hubRead(baseUrl, task_id)).toEqual(expected);
+    expect(await hubReadVia(session, task_id)).toEqual(expected);
+    expect((await hubReadVia(session, task_id, 999)).publication_options).toEqual(expected.publication_options);
+    const original = Store.prototype.readTask;
+    const old = vi.spyOn(Store.prototype, 'readTask').mockImplementation(async function(this: InstanceType<typeof Store>, ...args) {
+      const { publication_options: _newField, ...result } = await original.apply(this, args);
+      return result;
+    });
+    try {
+      expect(await hubRead(baseUrl, task_id)).not.toHaveProperty('publication_options');
+      expect(await hubReadVia(session, task_id)).not.toHaveProperty('publication_options');
+    } finally { old.mockRestore(); }
+  } finally { await session.close(); }
 });

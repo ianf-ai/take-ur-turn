@@ -1,4 +1,4 @@
-import { DEFAULT_NOTIFIER_EVENT_URL, resolveNotifierEventEndpoint } from "../../hub/rig-discovery.js";
+import { DEFAULT_NOTIFIER_EVENT_URL, resolveNotifierEventEndpoint } from "../rig/discovery.js";
 
 /** Prefer explicit producer configuration. Otherwise bind a manual launch to
  *  its verified workspace Notifier. Only the default local deployment keeps

@@ -1,11 +1,13 @@
+import { ROLE_DATA, WORKER_ROLES, getRole, roleSkillPath } from '../../hub/role-catalog.js';
 import { readFileSync } from "node:fs";
 import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { hubList, type HubListEntry, type HubListResult } from "../../hub/hub-client.js";
+import { hubRead, hubList, type HubListEntry, type HubListResult } from "../hub-client.js";
 import { DEFAULT_HUB_URL, cliFetchInit, isHubUnreachable, hubUnreachableLine, printJson, ATTENTION_MARKER, colWidth, padRow, failWith } from "./shared.js";
 import { type ParsedArgs } from "./args.js";
 import { readRepairSnapshot } from "./repair-snapshot.js";
+import { checkedWorkflow } from '../../protocol/workflow-consumption.js';
+import { renderBuiltinHostSkill, renderWorkflowHostSkill } from "./builtin-host-skill.js";
 
 // --- tut repair-meta / recover-record (storage repair clients) ----------------
 
@@ -36,6 +38,7 @@ async function runRepairPost(pathname: string, url: string, body: unknown, comma
   }
   const out = (await res.json().catch(() => null)) as Record<string, unknown> | null;
   if (!res.ok || out === null) {
+    if (command === 'workflow relocate-snapshots' && out && Array.isArray(out.failed)) printJson(out);
     const error = typeof out?.error === "string" ? out.error : "unexpected response";
     process.stderr.write(`tut: ${command} failed: HTTP ${res.status}: ${error}\n`);
     return 1;
@@ -114,7 +117,7 @@ function renderStatus(result: HubListResult): string {
   const tasks = statusSnapshot(result);
   if (tasks.length === 0) return "no tasks\n";
   const attention = tasks.filter((t) => t.needs_attention === true).length;
-  const closed = tasks.filter((t) => t.status === "closed").length;
+  const closed = tasks.filter((t) => t.state_properties?.absorbing === true).length;
   const rows = tasks.map((t) => [
     t.needs_attention === true ? ATTENTION_MARKER : "",
     t.task_id,
@@ -152,13 +155,6 @@ async function runStatus(parsed: Extract<ParsedArgs, { command: "status" }>): Pr
 
 // --- tut skill / tut init -----------------------------------------------------
 
-/**
- * The skills directory shipped in the package, resolved module-relative
- * (../skills — one directory up from src/cli.ts and dist/cli.js alike;
- * identical for npm install, git clone, and npm link layouts).
- */
-const SKILLS_DIR = fileURLToPath(new URL("../../../skills/", import.meta.url));
-
 /** The marked block `tut init` maintains in a project's AGENTS.md. */
 function agentsBlock(): string {
   return [
@@ -169,8 +165,8 @@ function agentsBlock(): string {
     "",
     "本仓库使用 TUT（Take Ur Turn）多 Agent 协作：本地 Context Hub——append-only 记录、",
     "派生任务状态、人工审批门。收到「担任 TUT Host／全程驱动」类指令的 Agent：运行",
-    "`tut skill host` 读取并遵守 Host 角色规则（工具面 MCP-first，`tut` CLI 为等价通道）。",
-    "工人角色（architect / executor / reviewer）的 skill 由启动器在投递时自动供给，",
+    `\`tut skill ${ROLE_DATA.roles.find(role => role.kind === 'coordinator')!.id}\` 读取并遵守 Host 角色规则（工具面 MCP-first，\`tut\` CLI 为等价通道）。`,
+    `工人角色（${WORKER_ROLES.join(' / ')}）的 skill 由启动器在投递时自动供给，`,
     "无需人工配置。",
     "",
     "<!-- TUT:END -->",
@@ -200,16 +196,34 @@ async function atomicReplace(file: string, content: string): Promise<void> {
 }
 
 async function runSkill(parsed: Extract<ParsedArgs, { command: "skill" }>): Promise<number> {
-  const file = path.join(SKILLS_DIR, `${parsed.role}.md`);
+  if (parsed.task_id) {
+    try {
+      const task = await hubRead(parsed.url ?? DEFAULT_HUB_URL, parsed.task_id);
+      const snapshot = checkedWorkflow(task);
+      const role = snapshot.roles.find(role => role.id === parsed.role);
+      if (role) {
+        process.stdout.write(role.skill_body);
+        return 0;
+      }
+      if (getRole(parsed.role)?.skill.protocol_cards) {
+        const text = readFileSync(roleSkillPath(parsed.role), 'utf8');
+        process.stdout.write(renderWorkflowHostSkill(text, snapshot));
+        return 0;
+      }
+      throw new Error(`role ${parsed.role} is absent from task's frozen workflow`);
+    } catch (error) { return failWith(error, parsed.url ?? DEFAULT_HUB_URL); }
+  }
+  const file = roleSkillPath(parsed.role, false);
   let text: string;
   try {
     text = readFileSync(file, "utf8");
   } catch {
     process.stderr.write(
-      `tut: cannot read the ${parsed.role} skill (${file}) — the skills/ directory must sit next to the installed CLI (npm package content)\n`,
+      `tut: cannot read the ${parsed.role} skill (${file}) — the declared skill file must be included with the installed CLI (npm package content)\n`,
     );
     return 1;
   }
+  if (getRole(parsed.role)!.skill.protocol_cards) text = renderBuiltinHostSkill(text);
   process.stdout.write(text.endsWith("\n") ? text : `${text}\n`);
   return 0;
 }
@@ -290,3 +304,10 @@ async function runInit(): Promise<number> {
 }
 
 export { runStatus, runRepairMeta, runRecoverRecord, runPrune, runSkill, runInit };
+
+export async function runFreezeExisting(parsed: Extract<ParsedArgs, { command: 'workflow' }>): Promise<number> {
+  if (parsed.action === 'freeze-existing') return runRepairPost('/workflow/freeze-existing', parsed.url, {}, 'workflow freeze-existing');
+  return runRepairPost('/workflow/relocate-snapshots', parsed.url, {
+    to: parsed.to, dry_run: parsed.dry_run, ...(parsed.task_id !== undefined ? { task_id: parsed.task_id } : {}),
+  }, 'workflow relocate-snapshots');
+}

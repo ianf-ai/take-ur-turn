@@ -1,13 +1,13 @@
 /** Optional declaration import/enhancement helper. Saving never runs a model. */
-import {fileURLToPath} from 'node:url';
-import {resolveRigRoot} from '../../hub/rig-discovery.js';
+import {hostSkillFile} from '../../hub/builtin-machine.js';
+import {resolveRigRoot} from '../../core/rig/discovery.js';
 import {validateProfile} from '../../agents/public/configuration.js';
 import {agentSetupStore} from '../agent-setup-store.js';
 import {readDeclaration} from './agent-declaration.js';
 import {runAgentAdd} from './agent.js';
 export async function runAgentSetup(id:string,from?:string):Promise<number> {
  if(from===undefined) {
-  process.stdout.write(`Optional import: tut agent setup ${id} --from <file|->\nMinimal invocation: tut agent add ${id} --from <file|->\nAuthor a declaration from local CLI --help / installation instructions, or fill it by hand.\nInstructions: ${fileURLToPath(new URL('../../../skills/agent-onboarding.md',import.meta.url))}\nNative session/resume/usage enhancement: import a complete profile declaration with --from.\nDiagnostic only (executes the CLI/model): tut agent probe ${id}\n`);
+  process.stdout.write(`Optional import: tut agent setup ${id} --from <file|->\nMinimal invocation: tut agent add ${id} --from <file|->\nAuthor a declaration from local CLI --help / installation instructions, or fill it by hand.\nInstructions: ${hostSkillFile('agent-onboarding.md')}\nNative session/resume/usage enhancement: import a complete profile declaration with --from.\nDiagnostic only (executes the CLI/model): tut agent probe ${id}\n`);
   return 0;
  }
  try {

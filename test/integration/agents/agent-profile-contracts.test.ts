@@ -1,3 +1,4 @@
+import { withFrozenPlanTask, frozenTask } from '../../helpers/frozen-workflow.js';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -151,17 +152,17 @@ describe.skipIf(process.platform==='win32')('host profile continuity',()=>{
     const profile=registry.match(bin)!,isDesignated=profile.id==='custom-designated';
     const task={task_id:executable,title:'continuity',version:0,flow:'direct' as const,cast:{executor:{agent:bin,args:isDesignated?[]:['--auto']}}};
     const input={task,role:'executor',records:[],hubRoot:root,hubUrl:'http://127.0.0.1:1',eventUrl:'http://127.0.0.1:1',env:{PI_CODING_AGENT_SESSION_DIR:base},launchCheckout:'rig' as const};
-    const fresh=await buildHeadlessPlan(input),id=isDesignated?fresh.ownership.designated_session_id!:'ses_ALIAS123';
+    const fresh=await buildHeadlessPlan(await withFrozenPlanTask(input)),id=isDesignated?fresh.ownership.designated_session_id!:'ses_ALIAS123';
     expect(fresh.profile?.id).toBe(profile.id);expect(fresh.argv[0]).toBe(bin);
     if(isDesignated)expect(fresh.argv[fresh.argv.indexOf('--conversation-id')+1]).toBe(id);
     const runId=store.create();
     const meta:RunMeta={run_id:runId,task_id:task.task_id,pid:2147483000,pgid:2147483000,supervisor_pid:2147482999,argv:fresh.argv,cwd:root,started_at:at(0),ended_at:at(1),status:'exited',exit_code:0,...(!isDesignated?{agent_session_id:id}:{}),headless:fresh.ownership};
     await store.initialize(runId,meta);
-    expect(previousSession([store.read(runId)],task,'executor',fresh.route,root).id).toBe(id);
+    expect(previousSession([store.read(runId)],frozenTask({...task,status:'implementing'}),'executor',fresh.route,root).id).toBe(id);
     if(isDesignated) {
      const dir=piSessionDirFor(root,base);await mkdir(dir,{recursive:true});await writeFile(path.join(dir,id+'.jsonl'),JSON.stringify({type:'session',id,cwd:root})+'\n');
     }
-    const auto=await buildHeadlessPlan({...input,runs:[store.read(runId)]});
+    const auto=await buildHeadlessPlan(await withFrozenPlanTask({...input,runs:[store.read(runId)]}));
     expect(auto.sessionPlan?.expected_id).toBe(id);expect(auto.ownership.resume_from_run_id).toBe(runId);expect(auto.checkoutRoot).toBe(root);
     const managed=await planResume(store,runId,{instruction:'managed',env:{},piSessionsBase:base});
     expect(managed.profile?.id).toBe(profile.id);expect(managed.session.session_id).toBe(id);expect(managed.argv[0]).toBe(bin);expect(managed.cwd).toBe(root);

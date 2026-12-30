@@ -2,7 +2,7 @@
 import { lstat, readdir, realpath } from "node:fs/promises";
 import path from "node:path";
 import { openRunFile, withRunFileSession, type RunFile, type RunFileOpener } from "./run-file.js";
-import { QUARANTINE_BASE, validateId } from "../core/run/store.js";
+import { QUARANTINE_BASE, validateId } from "./store.js";
 
 export const LOG_RANGE_LIMIT = 64 * 1024;
 

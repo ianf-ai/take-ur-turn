@@ -1,12 +1,18 @@
+import { WORKER_ROLES, SKILL_ORDER, formRole } from '../../hub/role-catalog.js';
+import type { RecordCatalog } from "../../protocol/record-catalog.js";
+import { RECORD_CATALOG } from "../../hub/intent-catalog-data.js";
+import { describeProtocol, describeIntentProtocol } from "../../hub/catalog-protocol.js";
+import { REVIEW_VERDICTS } from "../../protocol/record-vocabulary.js";
 import { DEFAULT_HUB_URL, DEFAULT_EVENT_PORT } from "./shared.js";
 
-export const USAGE = `tut — Take Ur Turn Context Hub
+export function usageFor(catalog: RecordCatalog = RECORD_CATALOG, readViews = true): string {
+return `tut — Take Ur Turn Context Hub
 
 Usage:
   tut agent add <id> --from <file|->
       Import a minimal JSON invocation declaration (stdin: --from -), with
       static field diagnostics; saves config without TTY, samples or probe.
-      Then: tut assign executor binding:<id>; tut start-next <task-id>.
+      Then: tut assign ${formRole('implementation-initial').id} binding:<id>; tut start-next <task-id>.
       binding: is reserved for explicit config.agent_bindings references;
       missing or invalid bindings fail without executable/profile fallback.
       Legacy: --prompt stdin|argv:<index> -- <executable> [args...].
@@ -96,12 +102,12 @@ Usage:
       the Hub down, same discipline as
       tut assign). Keys: flow_mode ("manual"|"auto" — the offline equivalent
       of tut mode), usage_audit (off | on; when on, tut up starts the shipped usage watcher), auto.remediate (off | enter-repress), auto.launch_roles (comma-separated bare role names —
-      e.g. architect,executor,reviewer; "" clears the whitelist), review_standards
+      e.g. ${WORKER_ROLES.join(',')}; "" clears the whitelist), review_standards
       (comma-separated non-empty file paths, e.g. standards/review.md,/shared/team.txt;
       missing or "" = disabled; item edges trimmed; no ASCII control characters
-      or empty items; filenames containing commas unsupported). Reviewer loads
-      configured files only at the first full review of a task; Hub does not
-      load their contents.
+      or empty items; filenames containing commas unsupported). The reviewing agent
+      loads configured files only at the first full review of a task; Hub does
+      not load their contents.
       Relative paths resolve from the reviewed checkout's project root (the
       worktree root for worktree tasks); absolute paths are literal local paths,
       with no shell/glob/variable/tilde expansion. get also
@@ -116,8 +122,10 @@ Usage:
       Human-confirmed launch of the next agent. Without task_id: pick the single
       task waiting on an agent (none → list human-waiting tasks; ambiguous →
       list candidates and ask to specify). Duplicate launches are blocked;
-      --force permits a manual retry after inspecting the agent session/logs
-      and outstanding calls. --fresh (orthogonal to --force) requests a new
+      --force permits a manual retry only in tui mode, after inspecting the
+      agent session/logs and outstanding calls. Detached mode rejects --force;
+      use tut resume <run-id> for the original run or report to a human for a decision.
+      --fresh (orthogonal to --force) requests a new
       same-role session for an outside perspective; the Notifier never passes it.
       In tui mode, --fresh closes the task's same-role pane and creates a new one.
   tut launch [--fresh] <task_id> <role> [<agent> [<arg>...]]
@@ -137,14 +145,15 @@ Usage:
       task waiting for an agent (same default selection as start-next).
       Default interval 5s; transient fetch failures are retried with a
       throttled warning.
-  tut create --title <t> --description <d> --creator <c> --role <r> [--flow <full|direct|solo>] [--cast <role=command>]... [--checkout <current|worktree:path>] [--checkout-path <p>] [--checkout-ref <ref>] [--url <u>]
+  tut create --title <t> --description <d> --creator <c> --role <r> [--flow <full|direct|solo|design>] [--cast <role=command>]... [--checkout <current|worktree:path>] [--checkout-path <p>] [--checkout-ref <ref>] [--url <u>]
       Create a task; prints task_id, status, version. flow picks the workflow
       (immutable after creation, default full): full = design → implement →
       review → approval; direct = design already exists, starts implementing;
+      design = plan only: design → review → human adoption, no ${formRole('implementation-initial').id};
       solo = small change, starts implementing, no design round (design =
       reference note), review skipped (code_changes → approval directly).
       cast routes individual roles of THIS task to other agents (e.g.
-      --cast executor=pi --cast 'reviewer=codex --model gpt-5.6'); routing
+      --cast ${formRole('implementation-initial').id}=${formRole('implementation-initial').default_route} --cast '${formRole('assessment').id}=${formRole('assessment').default_route} --model gpt-5.6'); routing
       only, immutable like flow. The legacy comma form remains supported;
       command values are shell-neutral argv words.
       checkout optionally freezes this task's execution directory: use
@@ -162,23 +171,45 @@ Usage:
       auto-launch it (per its whitelist).
   tut publish <task_id> --role <r> --content-type <t> --summary <s>
              (--body <text> | --payload-file <md>)
-             [--verdict <pass|blocked_external|fail_code|fail_design>] [--commits <a,b>]
+             [--verdict <${REVIEW_VERDICTS.join("|")}>] [--commits <a,b>]
              [--exit-conditions-file <json>] [--ref-version <n>] [--expected-version <n>] [--agent <a>] [--model <m>] [--url <u>]
       Append a context record. --summary required; body via --body or --payload-file.
-      --exit-conditions-file parses its JSON file into the optional
-      payload.exit_conditions per-item exit-condition verdict array (canonical
-      items: id, verdict, evidence). Unreadable file or JSON syntax error
+      --exit-conditions-file parses its JSON file into payload.exit_conditions.
+      Unreadable file or JSON syntax error
       fails before any request; a legal-JSON wrong shape is submitted verbatim
       and diagnosed by the record lint.
+      Shared payload field and outcome definitions:
+${describeProtocol(catalog).text.split("\n").map(line => `      ${line}`).join("\n")}
+  tut publish <task_id> --role <r> --intent <id> --summary <s>
+             (--body <text> | --payload-file <md>) --expected-version <n> --catalog-version <hash>
+             [--outcome <value>] [--targets <id,...>] [--primary-target <id>]
+             [--code-changed <true|false>] [--no-code-reason <text>] [--commits <a,b>]
+             [--fields-file <json>] [--exit-conditions-file <json>] [--agent <a>] [--model <m>] [--url <u>]
+      Mutually exclusive with --content-type, --verdict and --ref-version.
+      --fields-file supplies additional author fields; duplicate keys are errors.
+      Construction errors include code, location and current candidates; no automatic retry or fallback.
+${describeIntentProtocol(catalog).text.split("\n").map(line => `      ${line}`).join("\n")}
   tut read <task_id> [--since-version <n>] [--json] [--url <u>]
-      Read a task's records + derived status. --since-version returns records
+      Read a task's records + derived status and a short guide for each role. --since-version returns records
       with version >= n (n itself included). --json for machine output.
-  tut list [--status <s>] [--json] [--url <u>]
+${readViews ? `  tut read <task_id> --view turn --position <node> [--json] [--url <u>]
+  tut read project --view turn [--json] [--url <u>]
+  tut read <task_id|project> --versions <n,n,...> [--json] [--url <u>]
+      Read turn materials at a frozen workflow position, a project index, or exact original records.
+      View flags are mutually exclusive with --since-version. Text views show the full description, index and selected bodies.
+` : ""}  tut list [--status <s>] [--json] [--url <u>]
       List tasks (optionally filtered by derived status).
   tut decide <task_id> --decision <approve|reject|close> --by <b> [--reason <text>] [--url <u>]
       Record a human decision. decide close also cleans up task execution resources
       (best-effort; the decision itself never depends on resource cleanup).
       The Herdr launcher reaps the task's round panes.
+  tut workflow freeze-existing [--url <u>]
+      Explicitly freeze pre-snapshot tasks using the fixed legacy baseline.
+  tut workflow relocate-snapshots --to refs|inline [--task <id>] [--dry-run] [--url <u>]
+      Convert frozen snapshot carriers through the running Hub; records and
+      task versions stay unchanged. Repeated runs skip converted tasks.
+      Partial failures return nonzero and retain successful conversions.
+      Before installing an old reader, convert all tasks to inline and verify.
   tut prune <task_id> --by <name> --reason <text> [--archive <dir>] [--url <u>]
       Human-authorized disposal of one closed task through the running Hub.
       Appends and syncs .context-hub/tasks/.pruned.jsonl before removing the
@@ -289,7 +320,7 @@ Usage:
       reviews = null/n/a. Pi and Codex token totals use different native
       accounting. --json includes metric definitions and coverage.
   tut repair-meta <task_id> [--title <t>] [--description <d>] [--creator <c>] [--created-at <iso>]
-                  [--flow <full|direct|solo>] [--cast <role=command>]... [--checkout <current|worktree:path>] [--url <u>]
+                  [--flow <full|direct|solo|design>] [--cast <role=command>]... [--checkout <current|worktree:path>] [--url <u>]
                   [--from-snapshot <file>]
       meta-rebuild storage repair: rebuild a corrupt/missing
       meta.json through the RUNNING hub (POST /repair-meta, its single-writer
@@ -317,7 +348,7 @@ Usage:
       disk byte-for-byte (pinned evidence); the recovered copy lands as
       <record_file>.recovered and the fold substitutes it deterministically.
       Diagnosis of which file is corrupt: tut doctor (report-only).
-  tut skill <host|architect|executor|reviewer>
+  tut skill <${SKILL_ORDER.join('|')}>
       Print a role skill's full text. The skills directory is resolved
       module-relative (../skills — npm install, git clone, and npm link
       shapes all work), read locally, zero network: runs inside
@@ -339,3 +370,85 @@ workspace's hub on local ports 3001–3199. Run tut up to start a missing rig;
 up automatically selects a free hub/notifier pair. An explicit foreign
 --url is rejected; use the matching workspace or correct the URL.
 `;
+}
+
+export const USAGE = usageFor();
+
+const HUMAN_COMMANDS = ['up', 'down', 'status', 'decide', 'doctor'];
+const WORKER_COMMANDS = ['publish', 'read', 'list', 'watch', 'skill'];
+
+/** The first-class help command is separate from the frozen legacy diagnostics. */
+export function helpFor(all = false): string {
+  const overview = `tut — Take Ur Turn Context Hub
+
+Human commands:
+  tut up [options]                     Start workspace services.
+  tut down [--root <dir>]              Stop workspace services.
+  tut status [options]                 Inspect tasks and runs.
+  tut decide <task_id> [options]       Record a human decision.
+  tut doctor [options]                 Check workspace health.
+`;
+  if (!all) return `${overview}\nRun 'tut help --all' for every command, option and permanent alias.\n`;
+
+  // Reuse the authoritative full syntax and descriptions without changing
+  // legacy usage bytes. Each top-level synopsis starts a reference block.
+  const footerAt = USAGE.indexOf('\n--url selects');
+  const blocks = USAGE.slice(0, footerAt).split(/(?=^  tut )/m).slice(1);
+  const groups = [
+    { title: 'Human (人的手)', commands: HUMAN_COMMANDS, note: 'Use the Kibitz /board page for human reading and review.' },
+    { title: 'Host (Host 的手)', commands: ['create', 'start-next', 'resume', 'stop', 'run', 'config', 'assign', 'launch', 'mode'], note: 'The Host asks before each task creation, drives launches, and diagnoses resumes.\nlaunch is a permanent start-next alias; explicit role/agent and internal forms remain supported.\nmode is the permanent online alias of config set flow_mode; its --url and JSON output remain supported.\nFor config set flow_mode, select the owning Hub storage directory explicitly with --root.' },
+    { title: 'Worker (worker 的手)', commands: [...WORKER_COMMANDS, 'mcp'], note: 'The worker namespace is the primary record API. Bare publish/read/list/watch/skill paths are permanent aliases.\nlist and worker list are also available as status --tasks.' },
+    { title: 'Maintenance, observation and setup (维修·观察·一次性)', commands: ['help', 'version', 'repair-run', 'repair-meta', 'recover-record', 'agent', 'attach', 'stats', 'ps', 'ack', 'workflow', 'prune', 'serve', 'notify', 'init'], note: 'Permanent aliases: repair-run -> repair run; repair-meta -> repair meta; recover-record -> repair record.\nps is the permanent status --runs alias.\nlive-view is deprecated; use the Kibitz /board page. The legacy entry remains available for compatibility.' },
+  ];
+  const extra: Record<string, string> = {
+    help: `
+  tut help [--all]
+      Show the five human commands; --all includes all four command groups.
+`,
+    version: `
+  tut --version
+  tut -v
+      Print the installed package version without contacting a Hub.
+`,
+    status: `
+  tut status --tasks [--status <s>] [--json] [--url <u>]
+      Task listing, including project scope; same output and flags as list.
+  tut status --runs [--json]
+      Offline run snapshots; same output and flags as ps.
+      --tasks and --runs are mutually exclusive.
+`,
+    create: `
+  tut create --title <t> --description <d> --creator <c> --role <r> --flow <flow_id> --workflow-file <path> [options]
+      Load a custom workflow declaration; --flow is required and selects a flow in that file.
+`,
+    config: `
+  tut config set flow_mode <manual|auto> --root <hub-storage-dir>
+      Set the owning Hub's flow mode using its actual storage directory (the serve --root directory).
+      Default storage layout only (Hub storage is <project-root>/.context-hub):
+      from the Hub project root, use --root .context-hub; from a task worktree or subdirectory
+      with TUT_HUB_ROOT bound to that Hub (POSIX shell), use:
+        tut config set flow_mode auto --root "$TUT_HUB_ROOT/.context-hub"
+      Custom storage layout, even with TUT_HUB_ROOT set: pass the actual serve --root
+      storage directory as an absolute path, replacing the example path below:
+        tut config set flow_mode auto --root "/absolute/path/to/hub-storage"
+      TUT_HUB_ROOT alone does not establish the default storage layout. If it is unset,
+      also pass the actual storage directory as an absolute path.
+      config defaults to the calling directory's .context-hub; it does not infer --root
+      from TUT_HUB_ROOT or TUT_HUB_URL. A bare call can edit another config.
+`,
+    skill: `
+  tut skill <role> --task <task_id> [--url <u>]
+  tut worker skill <role> --task <task_id> [--url <u>]
+      Print the role skill from the task's frozen workflow, including custom roles.
+`,
+  };
+  const repairs: Record<string, string> = { 'repair-run': 'repair run', 'repair-meta': 'repair meta', 'recover-record': 'repair record' };
+  return 'tut — Take Ur Turn Context Hub\n' + groups.map(group => {
+    const selected = group.commands.map(command => {
+      const name = repairs[command] ?? (WORKER_COMMANDS.includes(command) ? `worker ${command}` : command);
+      return blocks.filter(block => block.startsWith(`  tut ${command}\n`) || block.startsWith(`  tut ${command} `))
+        .join('').replace(new RegExp(`^  tut ${command}(?= |$)`, 'gm'), `  tut ${name}`) + (extra[command] ?? '');
+    });
+    return `\n${group.title}:\n${selected.join('')}\n${group.note}\n`;
+  }).join('') + USAGE.slice(footerAt);
+}

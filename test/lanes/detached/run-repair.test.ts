@@ -11,10 +11,10 @@ import { parseArgs } from '../../../src/core/cli/args.js';
 import { runDoctor } from '../../../src/core/doctor/index.js';
 import { HeadlessRuntime } from '../../../src/standalone/launcher-detached/runtime.js';
 
-// Historical fixtures model POSIX groups. Windows cannot probe a negative
-// PID; provide only the declared dead fixture-group facts via the public seam.
-// Real positive-PID liveness and explicit unknown/permission cases stay real.
-const fixtureProbe: typeof probe = (pid, kill) => process.platform === 'win32' && [-59089, -2147483000].includes(pid) ? false : probe(pid, kill);
+// These identities are fixture facts, not claims about the host's process table.
+// All other identities, including the live-writer fixtures, use the real probe.
+const deadFixturePids = [2147483000, 2147482999];
+const fixtureProbe: typeof probe = (pid, kill) => deadFixturePids.includes(Math.abs(pid)) ? false : probe(pid, kill);
 const repairRun = (store: RunStore, id: string, options: RepairOptions = {}) => actualRepairRun(store, id, { probe: fixtureProbe, ...options });
 const sha = (bytes: string | Buffer): string => createHash('sha256').update(bytes).digest('hex');
 const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
@@ -42,11 +42,11 @@ function fixture() {
   return { root, store, rawRun, validMeta };
 }
 
-/** The exact byte shape of the three 2026-10-16 bad archives: parseable JSON,
+/** The schema of the three 2026-10-16 bad archives: parseable JSON,
  *  terminal evidence, but no supervisor_pid / cwd — the prototype-era schema
- *  the landed protocol's validator rejects. Dead pids (Oct 16 processes). */
+ *  the landed protocol's validator rejects. Identity uses declared fixture facts. */
 const legacyMeta = (id: string, patch: Record<string, unknown> = {}): string =>
-  `${JSON.stringify({ run_id: id, pid: 59089, pgid: 59089, argv: ['/opt/homebrew/bin/codex', 'exec'],
+  `${JSON.stringify({ run_id: id, pid: 2147483000, pgid: 2147483000, argv: ['/opt/homebrew/bin/codex', 'exec'],
     started_at: '2026-10-16T17:50:40.647Z', status: 'exited', exit_code: 2, ...patch })}\n`;
 
 /** A detached child that becomes its own live process-group leader;
@@ -297,15 +297,17 @@ describe('tut repair-run: disposition of invalid run meta', () => {
         import path from 'node:path';
         import { pathToFileURL } from 'node:url';
         const [kind] = process.argv.slice(1);
-        const { RunStore } = await import(pathToFileURL(path.resolve('dist/core/run/store.js')));
-        const { repairRun } = await import(pathToFileURL(path.resolve('dist/core/run/repair.js')));
+        const { RunStore, probe } = await import(pathToFileURL(path.resolve('dist/core/run/store.js')));
+        const { repairRun: actualRepairRun } = await import(pathToFileURL(path.resolve('dist/core/run/repair.js')));
+        const deadFixturePids = ${JSON.stringify(deadFixturePids)};
+        const repairRun = (store, id) => actualRepairRun(store, id, { probe: pid => deadFixturePids.includes(Math.abs(pid)) ? false : probe(pid) });
         const root = mkdtempSync(path.join(os.tmpdir(), 'tut-f5-'));
         const store = new RunStore(root);
         const id = store.create();
         const dir = store.directory(id);
         closeSync(store.openLog(id, true));
         const valid = JSON.stringify({ run_id: id, pid: 2147483000, pgid: 2147483000, supervisor_pid: 2147482999, argv: ['fixture'], cwd: root, started_at: '2026-10-16T17:50:40.647Z', status: 'exited', ended_at: '2026-10-16T17:51:00.000Z', exit_code: 0 }) + '\\n';
-        const legacy = JSON.stringify({ run_id: id, pid: 59089, pgid: 59089, argv: ['x'], started_at: '2026-10-16T17:50:40.647Z', status: 'exited', exit_code: 2 }) + '\\n';
+        const legacy = JSON.stringify({ run_id: id, pid: 2147483000, pgid: 2147483000, argv: ['x'], started_at: '2026-10-16T17:50:40.647Z', status: 'exited', exit_code: 2 }) + '\\n';
         const fifo = 'meta.${'9'.repeat(24)}.tmp';
         if (kind === 'meta-fifo') execFileSync('mkfifo', [path.join(dir, 'meta.json')]);
         if (kind === 'bad-meta-artifact-fifo') { writeFileSync(path.join(dir, 'meta.json'), legacy); execFileSync('mkfifo', [path.join(dir, fifo)]); }
@@ -423,7 +425,7 @@ describe('symbolic links are never followed into a false verdict', () => {
     // following the link alone would yield a false 'repaired' — this test
     // isolates exactly that (reviewer's discriminating-target suggestion).
     const target = path.join(f.root, 'artifact-target.json');
-    writeFileSync(target, f.validMeta(id, { pid: 59089, pgid: 59089 }));
+    writeFileSync(target, f.validMeta(id));
     symlinkSync(target, path.join(dir, `meta.${'e'.repeat(24)}.tmp`));
     const targetBefore = sha(readFileSync(target));
 

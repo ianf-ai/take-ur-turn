@@ -5,7 +5,10 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { startServer } from "../../../src/hub/server.js";
+import { startServer } from "../../../src/app/server.js";
+import { DEFAULT_EVENT_PORT } from "../../../src/core/cli/shared.js";
+import { parseArgs } from "../../../src/core/cli/args.js";
+import { isolateDefaultEventEndpoint } from "../../helpers/default-event-endpoint.js";
 
 const CLI = new URL("../../../dist/cli.js", import.meta.url).href;
 const ENTRY = fileURLToPath(new URL("../../../scripts/agent-event/on-agent-event.mjs", import.meta.url));
@@ -37,11 +40,6 @@ async function reservePort(port = 0): Promise<Server> {
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
     server.listen(port, "127.0.0.1", resolve);
-  }).catch(error => {
-    if ((error as NodeJS.ErrnoException).code === "EADDRINUSE") {
-      throw new Error(`clean-environment fixture needs exclusive port ${port}; stop its owner before running this suite`, { cause: error });
-    }
-    throw error;
   });
   cleanups.push(() => closeServer(server));
   return server;
@@ -67,6 +65,8 @@ async function startFixture() {
 // child. Only the Hub URL is supplied, so its temporary ephemeral port does not
 // change the parser's event-port default. CLI workspace discovery is covered
 // separately; it deliberately derives a paired port for a moved Hub.
+// Default cases preload a transport mapping; the parser/handler/daemon and the
+// producer still select 3002 themselves, recorded before any socket translation.
 const NOTIFIER_CHILD = `
   const { HANDLERS, parseArgs } = await import(process.argv[1]);
   process.send({ tutKeys: Object.keys(process.env).filter(key => key.startsWith('TUT_')) });
@@ -75,8 +75,8 @@ const NOTIFIER_CHILD = `
   process.disconnect();
 `;
 
-function startNotifier(cwd: string, hubUrl: string, port?: number, env = cleanEnvironment()) {
-  const child = spawn(process.execPath, ["--input-type=module", "-e", NOTIFIER_CHILD, CLI,
+function startNotifier(cwd: string, hubUrl: string, port?: number, env = cleanEnvironment(), nodeArgs: string[] = []) {
+  const child = spawn(process.execPath, [...nodeArgs, "--input-type=module", "-e", NOTIFIER_CHILD, CLI,
     "notify", "--url", hubUrl, ...(port === undefined ? [] : ["--event-port", String(port)])], {
     cwd, env, stdio: ["ignore", "pipe", "pipe", "ipc"],
   });
@@ -102,8 +102,8 @@ function startNotifier(cwd: string, hubUrl: string, port?: number, env = cleanEn
       await waitFor(() => tutKeys !== undefined, () => `child environment not reported: ${stderr}`);
       return tutKeys;
     },
-    async ready(url: string) {
-      await waitFor(() => stderr.includes(`listening for agent events on ${url}`) && stderr.includes("baseline"),
+    async ready(url: string, advertisedUrl = url) {
+      await waitFor(() => stderr.includes(`listening for agent events on ${advertisedUrl}`) && stderr.includes("baseline"),
         () => `notifier did not start at ${url}: ${stderr}`);
       const response = await fetch(url, { signal: AbortSignal.timeout(2000) });
       expect(response.status).toBe(405);
@@ -113,8 +113,8 @@ function startNotifier(cwd: string, hubUrl: string, port?: number, env = cleanEn
   };
 }
 
-async function sendWorking(cwd: string, pane: string, env: NodeJS.ProcessEnv) {
-  const child = spawn(process.execPath, [ENTRY, "working", "codex", pane], { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+async function sendWorking(cwd: string, pane: string, env: NodeJS.ProcessEnv, nodeArgs: string[] = []) {
+  const child = spawn(process.execPath, [...nodeArgs, ENTRY, "working", "codex", pane], { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
   let stderr = "";
   child.stderr.on("data", chunk => { stderr += String(chunk); });
   const code = await new Promise<number | null>((resolve, reject) => {
@@ -126,26 +126,36 @@ async function sendWorking(cwd: string, pane: string, env: NodeJS.ProcessEnv) {
 }
 
 describe("event chain default URL in a clean child environment", () => {
-  it.each(["unset", "empty"])("delivers to a real default-port notifier with the producer URL %s", async mode => {
-    // Unlike the older transport-only case, a busy default port fails this
-    // acceptance test visibly; it must never turn into a skip or another port.
-    const reservation = await reservePort(3002);
+  it("pins the production event-port constant and parser default to 3002", () => {
+    expect(DEFAULT_EVENT_PORT).toBe(3002);
+    expect(parseArgs(["notify"])).toMatchObject({ command: "notify", eventPort: 3002 });
+  });
+
+  it.each(["unset", "empty"])("delivers through the default endpoint with the producer URL %s", async mode => {
+    const reservation = await reservePort();
+    const port = portOf(reservation);
     await closeServer(reservation);
     const { cwd, hub } = await startFixture();
-    const notifier = startNotifier(cwd, hub.url);
+    const isolation = isolateDefaultEventEndpoint(cwd, port);
+    const notifier = startNotifier(cwd, hub.url, undefined, cleanEnvironment(), isolation.nodeArgs);
     expect(await notifier.environment()).toEqual([]);
-    await notifier.ready(DEFAULT_URL);
+    await notifier.ready(`http://127.0.0.1:${port}/agent-event`, DEFAULT_URL);
     const env = cleanEnvironment();
     if (mode === "empty") env.TUT_EVENT_PORT_URL = "";
     const pane = `default-url-${mode}.executor`;
-    await sendWorking(cwd, pane, env);
+    await sendWorking(cwd, pane, env, isolation.nodeArgs);
     await waitFor(() => notifier.stderr().includes(`working event pane '${pane}' resolves to no task`), notifier.stderr);
+    expect(isolation.observations()).toEqual([
+      { kind: "listen", port: 3002, host: "127.0.0.1" },
+      { kind: "fetch", url: DEFAULT_URL },
+    ]);
   }, 15000);
 
   it("fails explicitly on an occupied default port without starting polling or a fallback listener", async () => {
-    const blocker = await reservePort(3002);
+    const blocker = await reservePort();
     const { cwd, hub } = await startFixture();
-    const notifier = startNotifier(cwd, hub.url);
+    const isolation = isolateDefaultEventEndpoint(cwd, portOf(blocker));
+    const notifier = startNotifier(cwd, hub.url, undefined, cleanEnvironment(), isolation.nodeArgs);
     expect(await notifier.environment()).toEqual([]);
     await waitFor(() => notifier.stderr().includes("EADDRINUSE"), notifier.stderr);
     expect(await notifier.done).toEqual({ code: 1, signal: null });
@@ -153,6 +163,7 @@ describe("event chain default URL in a clean child environment", () => {
     expect(notifier.stderr()).not.toContain("listening for agent events");
     expect(notifier.stderr()).not.toContain("baseline");
     expect(blocker.listening).toBe(true);
+    expect(isolation.observations()).toEqual([{ kind: "listen", port: 3002, host: "127.0.0.1" }]);
   }, 15000);
 
   it("preserves explicit event URL and port overrides", async () => {

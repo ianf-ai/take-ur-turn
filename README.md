@@ -2,316 +2,294 @@
 
 [English](./README.md) | [简体中文](./README.zh-CN.md)
 
-Multiple coding agents — different models, different CLI tools — collaborating in the same project: context is shared automatically, the workflow advances on its own, you drive it all from a conversation, and humans only step in at approval gates.
+## What is TUT
 
-TUT is a multi-agent collaboration system that runs on your local machine. Its core is the **Context Hub** — a local MCP server acting as shared memory between agents (an append-only task log). Task state is **derived** from the record sequence by a pure function; the Notifier polls for state changes and drives the design → implementation → review → revision loop in manual or auto mode; humans make the call only at approval points.
+TUT coordinates coding agents that use different models and CLIs, so you can hand work between designers, implementers and reviewers without carrying the conversation between them yourself. Describe what you want in a **Host** conversation, follow the agents’ work, then accept it or ask for changes. The **Context Hub** keeps the shared task history, the **Notifier** alerts you when attention is needed, and the **Kibitz board** shows progress and deliveries. Run agents in Herdr terminal panes or as detached processes on your machine.
 
-## The Problem
-
-The conventional way to coordinate multiple agents is file handoff (passing design.md / review.md around). It has three pain points:
-
-- **Context travels by file handoff**: handoff files carry conclusions only — the reasoning and the discarded alternatives are lost. The next agent gets the "what", but not the "why"
-- **The workflow is driven by hand**: the review–revision loop typically runs 2-3 rounds, each one manually triggered, with prompts retuned and context re-briefed every time
-- **Tools are isolated from each other**: agent sessions cannot see one another; there is no unified state or orchestration entry point
-
-TUT's answer: put the process memory into the Hub (writes are never rejected on workflow grounds), turn workflow state into a derived view of the log (never stored, never enforced), and make "who presses the start button" a two-mode choice — manual / auto. Humans are the workflow's critical gate, not its router.
-
-## Core Mechanisms
-
-- **Append-only records**: agents append records to the task log via 5 MCP tools (create / publish / read / list / decide) — design, code_changes, review, revision, note, decision. Records are never deleted; anyone starting from zero can reconstruct every decision and its rationale from the log alone
-- **Derived state**: task state (where things stand, whose move it is) is not stored and not enforced — it is a view computed from the record sequence by a pure function. Combinations outside the state table (e.g. publishing a review in a solo task) still land on disk, but set `needs_attention` so a human can deal with it
-- **Approval gate**: once a review passes, the derived state becomes `pending_approval`, and a **human** must publish a decision record (approve / reject) before anything continues. close is valid in any state — humans retain the authority to end a task at any time
-- **Flow variants**: pick `--flow full|direct|solo` when creating a task — full runs the complete loop; solo skips the design round and review for small changes (starts implementing; review-free but not approval-free — straight to the approval gate); direct adds one review round to solo for simple changes that touch a risk surface (core paths / gates / public surface — expensive when wrong)
-- **manual / auto progression**: in manual (the default), the human is notified when it is someone's turn and starts the next step; in auto, the Notifier launches the next agent directly through the launcher (with graded trust via the role whitelist), and humans only make decide calls; in either mode, a coding-agent Host session can run the whole loop on your behalf ([Host Mode](#host-mode-drive-it-from-a-conversation))
-
-## Architecture
-
-```
-┌─────────────────────────────── local machine ────────────────────────────────┐
-│                                                                              │
-│  coding agent ──MCP read/write──► Context Hub ──► storage (local JSON)       │
-│       ▲                            (memory + state projection)               │
-│       │ launch                          ▲                                    │
-│  Agent Host ──state events──► Notifier ─┘                                    │
-│  (signal source + launcher)              │ reads derived state (GET /state)  │
-│  two host profiles:                      │                                   │
-│    herdr — agents live in TUI panes      │                                   │
-│    standalone — agents run as detached   │                                   │
-│    supervised runs                       │                                   │
-│                                          │                                   │
-└──────────────────────────────────────────┼───────────────────────────────────┘
-                                           ▼ notifications
-                                        Channel ──► human
-     manual: the human starts the next one | auto: the Notifier starts it via the launcher
-     power layer: tut up / tut down — power.mode picks the host profile (herdr | standalone)
-     watch it read-only (Kibitz): /board · tut ps / attach / live-view
+```text
+You ◄──── request / progress ────► Host conversation
+                                        ↕
+                                  Worker agents
+                             design → build → review
+                                        ↕
+                            You at the approval gate
+                            accept / request changes
 ```
 
-| Module | Responsibility |
-|--------|---------------|
-| **Context Hub** | Shared memory (append-only log) + state projection (derived view). Exposes MCP tools to agents and a read-only GET /state to the Notifier. **Responsible for memory only — no workflow enforcement** |
-| **coding agent** | Several of them, across three roles (Architect / Executor / Reviewer); the role is a cast (per-task role casting), not a fixed binding |
-| **Agent Host** | The host environment for local agents, with two pluggable parts: signal source (agent state events) + launcher. Two host profiles selected by `power.mode` — **herdr** (a TUI rig: agents live in terminal panes) / **standalone** (no terminal multiplexer: services and agent runs are detached process groups) |
-| **Notifier** | The notification and progression hub: polls derived state, notifies the human when it is someone's turn, cross-checks whether agents delivered |
-| **Channel** | Notification output (local desktop notification / webhook) |
-| **Kibitz** | The read-only observation surface: the `/board` page over state and runs, plus `tut ps` / `attach` / `live-view` — no write controls anywhere |
+## Install & power
 
-TUT runs entirely on your local machine, organized into three planes around the Context Hub: a **state plane** (shared memory and derived task state), a **runtime plane** (the agent sessions doing the work), and a **monitoring plane** (observation, notification and progression). A **power layer** (`tut up` / `tut down`) provisions the services in one of two host profiles (`power.mode`: `herdr` / `standalone`). Watching all of it is a read-only surface — the Kibitz board and the run-view commands — that never carries write controls.
-
-**State plane.** The Context Hub is a local MCP server acting as shared memory between agents: an append-only task log on local JSON storage. Task state — where things stand, whose move it is — is a pure function of the record sequence, derived on read and never enforced by the Hub. Consumers (the Notifier, the Kibitz board, CLI commands) all read the same view through GET /state; the Hub is responsible for memory only.
-
-**Runtime plane.** Agent sessions are provisioned by the Agent Host's launcher, in one of two places: `tui` launches put each agent in a terminal pane of the Herdr rig, with the kickoff typed into the pane; `detached` launches run agents as supervised detached runs — the run protocol (`tut run / ps / attach / stop / resume`), native non-interactive invocations, precise resume. The backend is selected by `launch_mode`, independently of the power profile; the natural pairings are herdr + tui and standalone + detached. In every case role context reaches agents only through the Hub — sessions never talk to each other directly.
-
-**Power layer.** `tut up` / `tut down` are the power switch for the rig: idempotent up, ordered down. `power.mode` picks the implementation — `herdr` provisions the rig as two system panes; `standalone` raises the Hub and Notifier as detached process groups with their facts in `.context-hub/power.json`, stopped by identity-gated, group-scoped signals — stale or unverifiable groups are never signaled.
-
-**Monitoring plane.** The Notifier polls the derived state (GET /state) and consumes side evidence — pane agent-state events for tui launches, run outcomes for detached ones — then notifies the human through the Channel when it is someone's turn. In manual mode the human starts the next round; in auto mode the Notifier launches the next agent directly, gated by the per-role launch whitelist. Approvals remain a human decision in both modes.
-
-**Read-only observation (Kibitz).** The Kibitz board at `/board` shows approvals first, then warnings, delivery rounds and live runs; `tut ps`, `tut attach` and `tut live-view` give the same read-only stance from the terminal. Watching never becomes acting: stopping a run and approving a task go through the CLI / human workflow.
-
-Task state is derived from the record sequence:
-
-```
-designing → implementing → reviewing ─┬─ pass       → pending_approval → human decide(approve) → approved → closed
-                                       ├─ fail_code  → revising → revision → back to reviewing
-                                       └─ fail_design → sent back to designing
-```
-
-## Quick Start
-
-Prerequisites: Node.js ≥ 20 and at least one coding agent CLI. The default terminal mode needs Herdr (`brew install herdr` on macOS/Linux; [Herdr releases](https://github.com/herdrdev/herdr/releases) on Windows); use standalone below without Herdr. See [Windows notes](#windows-notes) for platform boundaries.
-
-**Install** — the npm package includes the built CLI, role skills and launchers:
+You need Node.js ≥ 20 and an installed, authenticated coding-agent CLI. Install the package, which includes the built CLI, skills and launchers:
 
 ```bash
 npm install -g take-ur-turn
+tut --version
 ```
 
-Run the one-time project hookup and start the workspace from the project root (both idempotent):
+Expect the installed package version. Run the remaining commands from the project you want agents to work on:
 
 ```bash
 tut init
+```
+
+This prepares the project's local TUT setup; repeating it is safe. Choose one service path below.
+
+### Standalone: without Herdr
+
+```bash
+tut config set power.mode standalone --root .context-hub
+tut config set launch_mode detached --root .context-hub
 tut up
+tut status
 ```
 
-Without Herdr, first run `tut config set power.mode standalone`, then `tut config set launch_mode detached` for detached agent launches, followed by `tut up`. Stop standalone services with `tut down`. Connect your agent as described [below](#agent-cli-onboarding-one-time).
+Expect Hub and Notifier services to start and a task overview, initially empty in a new project. Repeating `up` reuses the running services. Use `tut down` to stop the services and `tut stop RUN_ID` to stop an agent run.
 
-**Kick off a task** — requirements and acceptance live in the Hub; the task exists before its first round starts:
+### Herdr: terminal panes
+
+Install [Herdr](https://github.com/herdrdev/herdr) separately and run these commands inside a Herdr pane:
 
 ```bash
-tut create --title "CLI --url flag for mode" \
-           --description "Add --url to mode; acceptance: reaches the Hub call, both flag forms tested." \
-           --creator your-name --role human
-tut start-next TASK_ID
+tut config set power.mode herdr --root .context-hub
+tut config set launch_mode tui --root .context-hub
+tut up
+tut status
 ```
 
-Replace `TASK_ID` with the returned task_id and `your-name` with your name. `start-next` is for manual mode; auto uses the Notifier's role whitelist. `create` accepts `--flow full|direct|solo` and per-task `--cast`; run `tut` for the full syntax.
+Expect Hub and Notifier system panes; worker panes appear when a task round starts. In this mode `tut down` reports the Herdr shutdown instructions: stop the `tut-sys` panes.
 
-Then use `tut status` for the overview; after an approval notification and checking the delivery, decide with `tut decide TASK_ID --decision approve --by your-name`.
+For pane status events, create `~/.config/herdr/plugins/tut-notify/herdr-plugin.toml` with the following content. Replace both command paths with absolute paths to Node and the installed package (`node -p "process.execPath"` and `npm root -g` help locate them):
 
-Configure Herdr's [event hookup and terminal delivery](design/herdr-host.md) separately; source installation is under [Development](#development).
+```toml
+id = "tut.notify"
+name = "TUT agent events"
+version = "0.2.0"
+min_herdr_version = "0.7.0"
+description = "Forward agent status changes to TUT herdr-hook.mjs"
+platforms = ["macos", "linux", "windows"]
 
-## Local statistics and metadata repair
-
-`tut stats [task_id ...] [--root /path/to/.context-hub] [--json]` is offline and read-only: no Hub startup or file writes. The default batch is all local tasks except project scope; reports cover pass rates, first-review rates, revisions, blockers and role deliveries.
-Quality metrics count workflow-advancing records; `blocked_external` is separate from `pass`, and solo redeliveries count as revisions outside review denominators.
-No reviews means `null`/`n/a`; damaged tasks are separated from denominators; live reads are not an atomic batch snapshot.
-Tokens are grouped by agent, never summed across agents; missing, stale, unresolved or invalid sidecars are coverage gaps, not zero, and unknown cost is `null`.
-Usage follows worker-round attribution independently, including reference designs; see [usage measurement](scripts/usage-audit/README.md) for v1 source/line/window/counter/total constraints. `--json` includes metric definitions.
-
-`tut repair-meta TASK_ID --from-snapshot /path/to/state.json` repairs corrupt/missing metadata through the running Hub; it refuses readable metadata and leaves records untouched.
-Use a previously saved Notifier `/state` JSON file and check its provenance and age; lost in-memory snapshots cannot be retrieved after corruption.
-Only title/flow/cast are prefilled; explicit flags win (cast per role), while description/checkout need manual input.
-Missing/invalid snapshots warn and retain manual values/defaults; run `tut` for the full syntax.
-
-`tut prune TASK_ID --by NAME --reason "local space reclamation" [--archive /backup/tasks]` removes one **closed** task through the running Hub, with human authorization. It first copies the entire task to `<archive>/TASK_ID` when requested, then appends and syncs an audit intent (task ID, timestamp, operator, reason, optional archive path, unique prune ID) to `.context-hub/tasks/.pruned.jsonl` before removal. Without `--archive` there is no backup; release-wide records archiving remains a manual operation.
-The archive parent must be outside Hub storage; existing copies are refused. Copy/manifest failures retain the task, and partial archive copies remain for inspection. A removal failure retains its manifest intent, so inspect before retrying. The manifest is append-only, pruned IDs stay reserved, and run archives remain with their original references. `/state` exposes reserved `pruned` IDs and identifiable `prune_events`. The Notifier matches each disappearance to a new intent; restoring a task rearms disappearance alerts, including after a Notifier restart. Historical intents remain in the manifest. `--by` records authorization; it does not grant it.
-
-## Host Mode: Drive It from a Conversation
-
-Open an interactive coding-agent session in the project that can read the repo and run commands, then paste:
-
-```text
-Act as TUT Host and drive this task end to end: <request>
+[[events]]
+on = "pane.agent_status_changed"
+command = ["/absolute/path/to/node", "/absolute/path/to/take-ur-turn/scripts/herdr-hook.mjs"]
 ```
 
-The AGENTS.md block maintained by `tut init` tells the agent to run `tut skill host` and load the [host skill](skills/host.md). You state the request; the Host checks the environment, shapes requirements and acceptance, creates the task, advances rounds, watches state and reports changes, validation and its spot-check at approval gates.
-The kickoff delegation authorizes ordinary progression; approve/reject/close still need your explicit consent. In auto mode the Notifier launches rounds and the Host focuses on approvals and exceptions.
-The Host **drives, it does not do the work**: worker sessions publish design/code_changes/review/revision. This role differs from the Agent Host runtime in the architecture.
-When a CLI sandbox blocks networking, the Host uses the skill's MCP-first table and fallbacks, handing operations it cannot perform to the human.
-
-## Agent CLI Onboarding (one-time)
-
-Use the [bundled declaration instructions](skills/agent-onboarding.md) to describe
-an installed CLI from its local `--help`; the same JSON can be filled in by hand.
+Paths are literal: no tilde or shell expansion; Windows TOML paths need forward slashes or escaped backslashes. Link the plugin and confirm it is enabled:
 
 ```bash
-tut agent add worker-x --from declaration.json  # or --from - for stdin
+herdr plugin link ~/.config/herdr/plugins/tut-notify
+herdr plugin list
+```
+
+With Hub and Notifier running, start a pane agent and check the Notifier log for events. If you use `tut up --event-port PORT`, set matching `TUT_EVENT_PORT_URL=http://127.0.0.1:PORT/agent-event` in the plugin and launcher's inherited environment; the default event port is 3002.
+
+## Onboard your agent
+
+Choose which jobs your installed, authenticated CLI will do. For Codex:
+
+```bash
+tut assign architect codex --sandbox workspace-write
+tut assign executor codex --sandbox workspace-write
+tut assign reviewer codex --sandbox workspace-write
+```
+
+Expect the assignments to be saved in `.context-hub/config.json`. Use these assignments for the first task below.
+
+**Optional: your own CLI.** To connect a custom CLI, use its local `--help` and `tut agent setup` to prepare `declaration.json` with its executable and input format. Import and assign it with:
+
+```bash
+tut agent add worker-x --from declaration.json
 tut assign executor binding:worker-x
-tut start-next TASK_ID
 ```
 
-`agent add` saves minimal invocation intent in `.context-hub/config.json` without
-TTY, session/resume samples or model probes. `binding:` is reserved for explicit
-logical references; missing or invalid bindings fail without PATH/profile fallback.
-Existing unprefixed commands retain their meaning. Basic bindings support managed
-invocation with argv or stdin input; saving a declaration alone does not verify a launch or task delivery.
-`agent setup ID [--from FILE]` optionally imports a minimal declaration or full
-native profile. `agent probe ID` explicitly runs native diagnostics in an isolated
-rig, may use the CLI/model, and preserves evidence and saved declarations on failure.
+Expect the declaration to pass validation and the assignment to be saved; subsequent implementation rounds will use this CLI. Use argv or stdin for its input format; `--from -` reads the declaration from stdin.
 
-MCP clients use stdio `command=tut`, `args=["mcp"]` after `tut up`, launched from the intended workspace; if cwd is unreliable, set `TUT_HUB_ROOT` to the workspace directory (not `.context-hub`) and remove/update a global pin when switching projects.
-Do not also configure a fixed URL for that server: it bypasses workspace discovery and can route writes to another rig. Restart the client's MCP connection after configuring it; the bridge does not change user configuration.
+For Codex MCP, run the following from the project root in a POSIX shell:
 
-The bridge rechecks ownership before each HTTP request and reconnects with five bounded delays (250/500/1000/2000/4000ms), rediscovering the same-root Hub after a restart on another port. It never replays an interrupted tool call: a write may already have landed, so read the task before retrying.
-
-Diagnostics go to stderr; stdout is reserved for MCP. Exit codes: 0 on stdin EOF, 1 for usage/internal errors, 2 for initial connection/identity failure, 3 when reconnect attempts run out; SIGINT/SIGTERM exit 130/143. After a failure, start the correct Hub and restart the MCP connection. See the [MCP bridge contract](design/system-design.md#431-agent-stdio-接入桥).
-Without MCP configuration, use equivalent `tut create/publish/read/list/decide` commands; [role skills](skills/) map both channels.
-
-### Herdr event hookup
-
-Create `~/.config/herdr/plugins/tut-notify/herdr-plugin.toml` with top-level fields `id="tut.notify"`, `name="TUT agent events"`, `version="0.2.0"`, `min_herdr_version="0.7.0"`, `description="Forward agent status changes to TUT herdr-hook.mjs"`, `platforms=["macos","linux","windows"]` (one assignment per line).
-Add an `[[events]]` table with `on="pane.agent_status_changed"` and `command=["<ABSOLUTE_NODE>","<ABSOLUTE_PACKAGE>/scripts/herdr-hook.mjs"]`. Substitute real absolute paths, without tilde/shebang/shell expansion; use forward slashes or escaped backslashes in Windows TOML paths.
-Run `herdr plugin link ~/.config/herdr/plugins/tut-notify` and `herdr plugin list` to confirm enabled status. Start Hub/Notifier, run a pane agent and check notify logs for events. For a nondefault `--event-port`, set matching `TUT_EVENT_PORT_URL=http://127.0.0.1:PORT/agent-event` in the plugin/launcher's inherited environment (default 3002). The [signal contract](design/herdr-host.md#4-hook-信号线与通知接线) explains event handling.
-
-## Read-only board
-
-Open `/board` on the running Hub (for example `http://127.0.0.1:3001/board`). The self-contained page polls `/state` and `/runs` independently every 5 seconds, with bounded retries after failures. Approvals appear first; warnings, delivery rounds and the explicit cast remain visible. Runs show the recorded status, a separate PID existence observation, and at most 20 log lines / 64 KiB. A run ending does not mean its task is delivered.
-
-The board reads `runs/` under the Hub's configured storage root. Missing or corrupt run files are marked degraded. Old snapshots remain visible as stale during disconnection; restarting the same Hub resumes polling automatically. A changed `hub_root` requires reloading. The page has no write controls; stopping and approval use the existing CLI / human workflow. No frontend build or additional dependency is required. Run previews use kernel-enforced opens on macOS 11+ or Linux with `/proc/self/fd`; where safe opens are unavailable, entries are marked `unsafe_path`/degraded without an unguarded fallback.
-
-## Command Overview
-
-Run `tut` without arguments for all commands and options; use `tut skill ROLE` (host / architect / executor / reviewer) for role procedures. For resume, read-only seats and checkout preflight, see the help entries for `resume` / `live-view` / `run` / `doctor`. Closing also appends a `close-stop` system audit note with the actual stop outcome; this is not human authorization.
-
-## Typical Workflow
-
-```
-Host/human creates the task (tut create — requirement + acceptance in title/description, flow/cast as flags)
-    ↓ first round is an ordinary round (tut start-next / auto)
-Architect publishes design
-    ↓ derived: designing → implementing
-Executor reads context → codes the implementation (runs tests) → publishes code_changes
-    ↓ derived: implementing → reviewing
-Reviewer reads context → reviews (each finding carries a closing condition) → publishes review
-    ├─ pass        → pending_approval → human decide(approve) → approved
-    └─ fail_code   → revising → Executor publishes revision → back to reviewing
-(The Notifier polls state changes: in manual mode it notifies the human to start the next step; in auto mode it can advance automatically)
+```bash
+codex mcp add tut --env "TUT_HUB_ROOT=$PWD" -- tut mcp
+codex mcp get tut
 ```
 
-The diagram above is the default flow, **full**. Variants are chosen when the task is created (fixed at create time, immutable once persisted):
+Expect a stdio server with command `tut`, arguments `["mcp"]` and `TUT_HUB_ROOT` set to this project's absolute path. Keep the Hub running after `tut up`, restart Codex and use `/mcp` to inspect the server and its `context.*` tools. Other clients need the same command, arguments and environment in their own configuration format. The [Codex MCP setup guide](https://learn.chatgpt.com/docs/extend/mcp?surface=cli) also documents TOML configuration.
 
-- **solo**: small changes skip the design round and review — the task starts in implementing, design records are reference notes (no transition), and code_changes derives pending_approval directly for a human approve / reject. Review-free, but not approval-free: approve is still the human's gate
-- **direct**: for simple changes that touch a risk surface (core paths / gates / public surface — expensive when wrong), solo gets one review round added — like solo, it starts in implementing (the repo already carries the design it works from) and proceeds through review and human approval as usual
+Set `TUT_HUB_ROOT` to the project directory and let TUT discover its running Hub. When switching projects, update or remove the global setting.
 
-## Configuration
+If MCP is unavailable, workers can use the CLI channel from the same project:
 
-### ① Project runtime — `.context-hub/config.json` (gitignored)
+```bash
+tut worker list
+tut worker skill executor
+```
 
-| Key | Purpose | Default |
+Expect task listings and the instructions for an implementation agent. Once a task exists, `tut worker read TASK_ID --view turn --position implementing` reads its working context; `tut worker publish` records its delivery. `tut help --all` lists the complete arguments.
+
+## First task
+
+Choose the task’s flow when you create it:
+
+| Flow | Use it for | Path |
 |---|---|---|
-| `flow_mode` | manual: human launch / auto: Notifier launch; `tut mode manual` or `tut mode auto` | `manual` |
-| `auto.launch_roles` | Auto-launch role whitelist; empty means notify only, manual starts unaffected | `[]` |
-| `launch_mode` | Launch backend tui / detached, independent of power and flow | `tui` |
-| `power.mode` | `tut up/down` implementation herdr / standalone | `herdr` |
-| `notify` | channels (desktop/webhook), webhook_url; edit JSON | Terminal bell and notify log |
+| `full` (default) | Work that needs a design and implementation | Design → implementation → review → human approval |
+| `direct` | Implementation with an existing design | Implementation → review → human approval |
+| `solo` | A small change that can skip review | Implementation → human approval |
+| `design` | A plan you want reviewed before building | Design → review → human adoption; no implementation round |
 
-Run `tut` for supported `config get/set` keys and domains; `config set flow_mode auto` is the offline equivalent of `tut mode auto`. Runtime settings apply on the next request/poll.
-Use `tut config set launch_mode detached` for detached launches; the `headless` alias normalizes to detached on get/set, has no scheduled retirement or periodic warning, and leaves old marker/run/usage protocol identifiers untouched.
-Standalone shutdown verifies identity and leaves independent runs alive; run `tut` for full power behavior and see [Windows notes](#windows-notes) for platform gaps.
-OpenCode 2.2 detached routes require explicit `--auto`, e.g. `--cast 'executor=opencode --model zai-coding-plan/glm-5.3-flash --auto'`; missing it refuses before the marker. Routes cannot select a session or add another prompt; see help for observed-session resume and `start-next --fresh`. Windows is unsupported; usage is currently unattributed and excluded from tokens.
+For a first small task, in the default manual mode:
 
-### ② Rig lineup and invocation intent
-
-`.context-hub/config.json` is the rig's human intent file. `tut mode`, `tut config set`, `tut assign` and `tut agent add` share a key-preserving, atomic write port with cross-process locking. `flow_mode` and `auto.launch_roles` remain explicit local trust settings; assigning agents does not grant launch permission.
-
-```json
-{
-  "flow_mode": "manual",
-  "roles": {
-    "architect": {"agent": "codex"},
-    "executor": {"agent": "pi", "args": ["--model", "chosen-model"]},
-    "reviewer": {"agent": "codex"}
-  },
-  "naming": {"tab_label": "TUT {role}"},
-  "agent_bindings": {
-    "custom": {"executable": "custom-cli", "args": ["run", "--quiet"], "prompt": {"kind": "argv", "index": 2}}
-  }
-}
+```bash
+tut create --title "Clarify the application welcome text" \
+  --description "Improve the application's welcome text. Acceptance: explain the change and run the application's existing checks." \
+  --creator your-name --role human --flow solo
 ```
 
-Task `--cast` overrides a role. When `config.roles` exists, it is the complete roster: missing seats require an explicit assign or cast, and invalid declarations refuse. Routes and ordered args are consumed as a whole. Corrupt config blocks new launches, including cast launches. A shared rig's intent is selected independently of the execution checkout.
+Expect a `task_id`, `implementing` status and version 0. Replace `TASK_ID` below with that ID and `your-name` with your name:
 
-For existing rigs without `config.roles`, the compatibility chain remains project `.context-hub/workspace.json` → user `~/.config/tut/workspace.json` (`TUT_USER_CONFIG_DIR` override) → built-in architect=codex, executor=pi, reviewer=codex. `tut assign` targets the owning rig (`TUT_HUB_ROOT` or the nearest rig), including from task checkouts and subdirectories. First `tut assign ROLE COMMAND...` captures that effective roster into config, preserves project legacy extensions, and refuses conflicting keys. It never edits or removes workspace files; user defaults gain no new inheritance path. Legacy `label` is preserved but has no routing meaning.
+```bash
+tut start-next TASK_ID
+tut status
+```
 
-`naming.tab_label` defaults to `TUT {role}` and supports `{role}`/`{task}`/`{agent}`; the machine pane key stays `<task_id>.<role>`. A present config naming section wins over legacy display settings. Codex gets `-c check_for_update_on_startup=false`, pi gets `env PI_SKIP_VERSION_CHECK=1`; `TUT_SUPPRESS_AGENT_UPDATE=0` disables these additions.
+Expect your implementation agent to start in a terminal pane or detached process, using the execution mode you chose during setup. For flows with more rounds, run `tut start-next TASK_ID` each time the task waits for an agent. In auto mode, the Notifier starts the roles you enabled and pauses for your approval. A review can return work for changes. To build an accepted design, create a separate direct task and reference the design task in its description.
 
-`tut agent add custom --prompt argv:2 -- custom-cli run --quiet` saves the declaration above. `--prompt stdin` declares standard input instead; argv indexes are insertion positions among the fixed args, from zero through their length. These declarations can be parsed now; basic launch consumption is a separate work unit. Existing setup/profile launch paths remain in use. Commands use the existing shell-neutral token grammar, preserve argument order and never infer vendor flags.
+When the task reaches `pending_approval`, read the delivery on `/board` at the Hub address reported by `up`, then record your decision:
 
-### ③ Invocation parameters and environment
+```bash
+tut decide TASK_ID --decision approve --by your-name
+```
 
-Use the no-argument `tut` help for ports, URLs, polling and timeouts; `--root` means the storage directory for serve/config etc., but the rig directory owning `.context-hub` for up/down.
-Common overrides: `TUT_HUB_ROOT`/`TUT_HUB_URL` select the owning Hub, `TUT_PROJECT_ROOT` overrides legacy lineup L1, `TUT_USER_CONFIG_DIR` overrides L2; `TUT_UP_CLI_SELF` overrides the power CLI, and `TUT_SPLIT_BASE` supplies the Herdr pane birth anchor.
-See [system design](design/system-design.md) and [host documentation](#documentation) for implementation details.
+Expect the task to close. Use `--decision reject --reason "what must change"` to return work, or `--decision close --reason "why work is ending"` to end a task at any point. Create another task for follow-up changes after approval.
+
+## Host mode
+
+After `tut init`, open an interactive agent conversation in your project and say `Act as TUT Host and drive this task end to end: <request>` to have it load `tut skill host`. Describe the outcome you want; the Host checks the environment, helps define acceptance and asks you before creating each task. It starts the agents, follows their progress and brings results back to you. Worker agents produce and record the designs, implementations, reviews and revisions. At an approval gate, inspect the delivery and tell the Host whether to accept it, request changes or end the task. In auto mode, the next enabled agent starts automatically while the Host focuses on decisions and problems that need your attention.
+
+## Day-to-day commands & config
+
+`tut help` shows the five human commands; `tut help --all` adds Host, Worker and Maintenance groups and their full options.
+
+| I want to… | Command |
+|---|---|
+| Start / stop services | `tut up` / `tut down` |
+| See tasks / read deliveries | `tut status` / open the Hub's `/board` |
+| Accept, return or end work | `tut decide TASK_ID --decision approve\|reject\|close --by your-name` |
+| Inspect runs / follow a log | `tut status --runs` / `tut attach RUN_ID` |
+| Stop / continue a completed run | `tut stop RUN_ID` / `tut resume RUN_ID` |
+| Check the environment | `tut doctor` |
+| Find statistics, disposal, repair, snapshot conversion or native agent diagnostics | `tut help --all` → Maintenance, observation and setup |
+
+Run configuration commands from the Hub project root, explicitly selecting its storage directory. With the default layout:
+
+```bash
+tut config get flow_mode --root .context-hub
+tut config set auto.launch_roles architect,executor,reviewer --root .context-hub
+tut config set flow_mode auto --root .context-hub
+```
+
+These commands show the current mode, enable automatic starts for the listed roles, and switch to auto on the next poll. Use `manual` to switch back. For custom storage, replace `.context-hub` with the absolute storage directory used by your service.
+
+| Key | Purpose / values | Default |
+|---|---|---|
+| `flow_mode` | `manual` / `auto` progression | `manual` |
+| `auto.launch_roles` | Comma-separated role whitelist; empty means notify only | `[]` |
+| `power.mode` | Service provisioning: `herdr` / `standalone` | `herdr` |
+| `launch_mode` | Agent execution: `tui` / `detached` | `tui` |
+| `usage_audit` | `off` / `on`; `up` starts the bundled usage watcher when on | `off` |
+| `auto.remediate` | `off` / `enter-repress` terminal remediation | `off` |
+| `review_standards` | Comma-separated local files for the reviewing agent; empty disables | Empty |
+| `notify` | Notification channels and webhook URL; `config get` only, edit JSON to change | Optional object |
+
+Use `tut assign ROLE COMMAND...` to choose the CLI for each role, or task `--cast` to choose a different CLI for one task. Fill every role needed by your flow when you save assignments in `.context-hub/config.json`. Use `tut help --all` for command options and configuration values.
+
+## Upgrading
+
+For a standalone installation using the default storage directory, `<project-root>/.context-hub`, upgrade from the project root in a POSIX shell. First inspect `tut status --runs` and finish affected runs or stop them with `tut stop RUN_ID`. Choose an unused backup filename, then run this chain to back up TUT’s data before installing the update:
+
+```bash
+tut down &&
+tar -czf ../tut-hub-backup.tgz .context-hub &&
+npm install -g take-ur-turn &&
+tut --version &&
+tut up &&
+tut status
+```
+
+Expect a backup archive of the entire Hub storage directory, the new installed version and a reachable Hub. Include both `tasks/` and `workflow-snapshots/` in the backup. With Herdr, stop the `tut-sys` service panes, then run the backup/install/version/up/status commands inside Herdr.
+
+The first Hub startup after an upgrade automatically migrates older tasks as needed, preserving their history and existing workflows. Each migration batch adds one project summary. With the default layout, find it with:
+
+```bash
+tut worker read project --view turn
+```
+
+Expect the project index. If this startup added a migration summary, replace `N` below with that summary’s version to read the migration counts and any failed task IDs:
+
+```bash
+tut worker read project --versions N
+```
+
+Then run the following check. If this startup added no migration summary, go straight to this check, including when the index contains only other records or reports `task not found: project`:
+
+```bash
+tut doctor
+```
+
+Expect environment and storage diagnostics. If `degraded` appears, investigate damaged or unreadable task data or workflow files. Keep the backup until verification is complete.
+
+For custom storage, back up the entire storage directory, restart the original service with the same storage root after updating, and use `tut doctor` with that service’s existing connection settings to check it.
+
+## Observability
+
+Open `/board` on the Hub address reported by `tut up` (for example `http://127.0.0.1:3001/board`). The Kibitz board puts approvals first and shows warnings, deliveries, role assignments and agent runs. It refreshes every five seconds, marks the last view stale during a disconnection, and reconnects after a Hub restart. Reload when you switch to a different project.
+
+Use `tut decide` to record a decision and `tut stop RUN_ID` to stop an agent. To inspect a run and the local environment:
+
+```bash
+tut status --runs
+tut attach RUN_ID
+tut doctor
+```
+
+Use `status --runs` to see saved run status and whether each process is still running, including while the Hub is offline. `attach` shows the last 50 log lines and follows new output; press Ctrl-C to close the view. `doctor` checks the connection, configuration, executables, storage and project readiness, then suggests fixes. To apply its supported dependency and build repairs, run `tut doctor --checkout /absolute/path/to/project --fix-preflight`.
+
+## Troubleshooting & known limitations
+
+- **Missing `context.*` tools:** run `tut status` in the intended project, check the stdio MCP setup and its project pin, then restart the connection. If localhost access is blocked in that agent session, use `tut worker read` / `tut worker publish` through an available CLI channel.
+- **Port 3001 is occupied:** run `tut up` in the intended project. It finds the project’s running Hub or chooses a free Hub/Notifier pair starting at 3003/3004. Use the address it reports. For a different event port use `--event-port`; Hub and event ports must differ.
+- **Startup lock errors:** if another `up` is provisioning or reclaiming a lock, wait and retry. For persistent errors, inspect the reported `.context-hub/up.lock` or `.context-hub/up.lock.reclaim`; remove only that startup lock after confirming no `tut up` is running.
+- **`ALREADY_LAUNCHED`:** inspect the agent session, run log and any commands still in progress. With `launch_mode=detached` under either `power.mode=standalone` or `power.mode=herdr`, use `tut resume RUN_ID` for a completed run whose task still waits for the same role. On success, a new run continues the previous agent session and keeps its run history. If `resume` cannot continue the original session, share the output of `tut attach RUN_ID` and `tut doctor` with the person responsible for the task to decide the next step. `tut start-next --force` is rejected in detached mode. With `launch_mode=tui`, inspect the existing pane before a manual retry with `--force`.
+- **Wrong agent assigned:** inspect `.context-hub/config.json` and use `tut assign` to fill the roles needed by the task. Older workspace settings are used until you save a role roster in this file.
+
+### Windows notes
+
+Standalone services need Node, PowerShell 5.1+ and CIM/NetTCPIP, without Herdr. `up` and `doctor` report unregistered listeners; `up --adopt --dry-run` previews verified same-workspace adoption, and `up --adopt` registers it.
+
+Use `tut down` to stop standalone services. If it reports a missing process identity or damaged run metadata, inspect the reported processes and run `tut doctor` before retrying.
+
+- For npm-installed agents, assign a native executable or direct Node entry; from cmd.exe, for example: `tut assign executor node "%APPDATA%/npm/node_modules/@openai/codex/codex.js"` (adjust to the installed entry).
+- If PowerShell blocks scripts, run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` for that user.
+- Herdr power needs a current pane or valid `HERDR_PANE_ID`; otherwise choose standalone.
+- Unavailable toast falls back to a bell; Do Not Disturb can silently suppress toasts. User-level notification registration needs no administrator install.
+- Herdr's Windows zip needs `vc_redist.x64`; without it the binary may exit silently.
+
+### Known limitations
+
+1. When a different role takes over, it starts a new agent conversation. In Herdr, consecutive rounds for the same task and role can reuse the live pane; `tut start-next TASK_ID --fresh` starts a new same-role session and can close a working pane. Follow the recovery steps above if a duplicate start reports `ALREADY_LAUNCHED`.
+2. A task abandoned without `decide close` can leave its Herdr panes behind. Close those panes manually.
+3. Notifications can skip intermediate states when work progresses between polls. Read the task history to reconstruct the full sequence.
+4. Decision records store the author name supplied by the caller. Confirm approval with the person responsible; use notification history and the `by` field to trace the recorded decision.
 
 ## Development
 
-Dependencies are listed in [package.json](package.json): the runtime dependencies are @modelcontextprotocol/sdk + zod (zod declared explicitly so it shares a single instance with the SDK); there are no other runtime dependencies. Source builds produce `dist/cli.js`; use `npm link` for `tut`, or run `node dist/cli.js <subcommand>` directly.
+To build and test from source:
 
 ```bash
 git clone https://github.com/ianf-ai/take-ur-turn.git
 cd take-ur-turn
-npm install        # install dependencies
-npm run build      # compile to dist/ before tests and type-checking
-npm test           # run tests (vitest)
-npm run typecheck  # type-check
+npm install
+npm run build
+npm test
+npm run typecheck
 ```
 
-Behavioral instructions for the agent roles live in [skills/](skills/) (architect / executor / reviewer / host — behavior templates, not identity bindings: any agent that loads one can do that kind of work).
+The build produces `dist/cli.js`. Use `npm link` to expose `tut`, or run `node dist/cli.js <subcommand>` directly.
 
-## Documentation
-
-- [design/system-design.md](design/system-design.md) — **System design (root)**: host-independent core and host contracts
-- [design/context-design.md](design/context-design.md) — **Context design**: what goes in (scope / record types / body content requirements) and how it is managed
-- [design/herdr-host.md](design/herdr-host.md) — **Herdr host**: panes, power, hooks, terminal delivery and Enter remediation
-- [design/standalone-host.md](design/standalone-host.md) — **Standalone host**: service power, runs, detached launch, resume, seats and preflight
-
-Design docs and skills are currently Chinese-language; code, CLI output, and commit conventions are English.
-
-## Troubleshooting and Known Limitations
-
-### Windows notes
-
-Standalone power needs no Herdr; it requires Node, PowerShell 5.1+ and CIM/NetTCPIP. `up`/`doctor` report unregistered services; `up --adopt` verifies and adopts same-workspace listeners, while `--dry-run` only previews.
-Service facts use `process_scope: "windows-tree"`, `pgid: null`. Down verifies creation tokens, force-terminates the captured service tree, excludes run roots/supervisors (including in-flight ones), checks endpoints and records per-service completion for partial retries.
-There is no Job Object or POSIX grace period; a leader gone before capture, unreadable identity or corrupt run metadata causes refusal. Orphaned/escaping descendants cannot be guaranteed reclaimed. Power support does not imply run/launch support; run `tut` for details.
-Hub/MCP/CLI/flow driving with Herdr and PowerShell 5.1 have been verified; setup boundaries:
-
-- Agent npm `.cmd` shims are not executed; use a native executable or direct Node entry, e.g. `tut assign executor node "%APPDATA%/npm/node_modules/@openai/codex/codex.js"`.
-- If PowerShell blocks scripts, run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once.
-- Herdr power needs a current pane or valid `HERDR_PANE_ID`; use `tut config set power.mode standalone` without one.
-- Unavailable toast falls back to a bell; Do Not Disturb can silently suppress toasts. HKCU user AppUserModelID registration refreshes each attempt, with no admin install.
-- Herdr's Windows zip needs `vc_redist.x64`; without it the binary may exit silently.
-
-**Troubleshooting**:
-
-- **Agent reports it cannot see the context.* tools**: run `tut status` in the intended workspace to verify its Hub is reachable; check that the MCP config runs `tut mcp` in the correct workspace (or pins `TUT_HUB_ROOT`); some CLI sessions may be sandboxed off from localhost loopback — in that case have that agent use the CLI channel (`tut read` / `tut publish`) instead; behavior is fully equivalent
-- **Port 3001 already in use (EADDRINUSE)**: run `tut up` in the intended workspace. It verifies Hub ownership, discovers an existing local Hub for that workspace, or chooses a free Hub/notifier pair starting at 3003/3004 when the default pair is occupied. Ordinary CLI commands also discover the workspace's Hub; an explicit foreign `--url` is rejected. For a manually selected address use `tut serve --port <n>` and `--url`, and use `--event-port` to change the event listener (Hub and event ports must differ). Reusing a Hub does not imply its notifier is on the next port: `up` verifies the notifier's `hub_root` and `hub_url`, preserving both 3101/3002 and automatically assigned pairs. Notifiers must report identity fields to be reused; stop the existing notifier before moving its event port.
-- **Startup lock errors**: `another up (pid N) is provisioning` means wait for that invocation to finish; only after confirming no other `tut up` instance is running may you remove the reported `.context-hub/up.lock` and retry. `cannot verify startup lock` can mean a damaged lock or a race with its initial write: retry first; if it persists, inspect the lock and confirm no other `tut up` is running before removing it. `startup lock recovery in progress` means another invocation is reclaiming a stale lock: retry; if recovery was interrupted, inspect the reported `.context-hub/up.lock.reclaim` directory and remove it only after confirming no other `tut up` is running.
-- **Workspace lineup storage**: new lineup writes use `.context-hub/config.json`; legacy workspace files remain readable until explicitly replaced. See [Configuration](#configuration) for the workspace resolution chain
-
-**Known limitations** (design trade-offs, not bugs):
-
-- Role changes always birth a fresh pane/session (`<task_id>.<role>`, anchored to the hub's workspace/cwd, reaped by lifecycle hooks at the next hand-off or `tut decide close`); same-task same-role consecutive rounds (revision, re-review) continue the live same-role pane instead — deliver-only, no reap, no rebirth: context still flows through the Hub only and no role boundary is crossed, without the full re-read tax. Want an outside perspective on the same role? `tut start-next --fresh` force-closes the seat (working included) and births anew. Repeat launches of the same round are refused via the launch note (ALREADY_LAUNCHED; recover with `tut start-next --force`)
-- A task abandoned without `decide close` leaves its panes behind (no automatic orphan reaping); close the panes manually or re-run any lifecycle hook
-- The Notifier observes state at polling granularity: intermediate states inside a polling window go unobserved (version numbers can be seen to jump); replaying the records is the source of truth, and any intermediate state can be reconstructed from the log
-- In auto mode there is no cryptographic way to verify that a decision record "really came from a human" — the current fallback is notification auditing plus tracing through the by field; a more structured solution is left for the multi-machine deployment scenario
-
-## Credits
-
-Agent hosting powered by [Herdr](https://github.com/herdrdev/herdr) — a runtime prerequisite installed separately; this package does not distribute its code.
-
-## License
-
-[Apache-2.0](LICENSE)
-
-[Test environments and gate profiles](test/README.md)
+Herdr is installed separately; this package does not distribute its code. TUT is licensed under [Apache-2.0](LICENSE).

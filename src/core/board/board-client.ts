@@ -6,7 +6,7 @@ function timestamp(value) {
 function sortTasks(tasks) {
   const sortTime = value => { const t = timestamp(value); return t !== null && t <= Date.now() ? t : Infinity; };
   return tasks.slice().sort((a, b) => {
-    const ap = a.status === 'pending_approval', bp = b.status === 'pending_approval';
+    const ap = a.state_properties?.human_gate === true, bp = b.state_properties?.human_gate === true;
     if (ap !== bp) return ap ? -1 : 1;
     if (ap) return sortTime(a.pending_since) - sortTime(b.pending_since) || a.task_id.localeCompare(b.task_id);
     return Number(!!b.needs_attention) - Number(!!a.needs_attention) ||
@@ -75,6 +75,9 @@ function oneLineText(value, cap = 160) {
  * extracted, so any flag pair we do find is accurate. */
 function argvPrefix(text) {
   if (typeof text !== 'string' || text[0] !== '[') return null;
+  // /runs replaces the omitted tail with an ellipsis, including when the
+  // cut falls between tokens or in a JSON escape sequence.
+  if (text.endsWith('…')) text = text.slice(0, -1);
   const items = []; let i = 1, complete = false;
   const ws = () => { while (i < text.length && ' \t\r\n'.includes(text[i])) i++; };
   ws();
@@ -110,21 +113,37 @@ function argvPrefix(text) {
   }
   return { items, complete };
 }
-// "agent --model model-1 --thinking max" → "agent · model-1 · thinking max" (agent · model · effort).
-// Works from the server-capped 240-char summary: the early flags survive intact.
+// Display only the executable id and an explicit model from complete argv
+// tokens. A capped prompt or a malformed summary must never become row text.
 function commandSummary(argvSummary) {
-  if (argvSummary === undefined) return { text: '未知', truncated: false };
   const parsed = argvPrefix(argvSummary);
-  if (parsed === null || !parsed.items.length) return { text: oneLineText(argvSummary, 80), truncated: false };
+  if (parsed === null || !parsed.items.length) return { text: '—', truncated: false };
   const argv = parsed.items;
-  const value = flag => { const i = argv.indexOf(flag); return i >= 0 && typeof argv[i + 1] === 'string' && !argv[i + 1].startsWith('-') ? argv[i + 1] : null; };
-  const parts = [argv[0].split('/').pop() || argv[0]];
-  const attachedModel = argv.slice(1).find(x => x.startsWith('--model=') || (x.startsWith('-m') && !x.startsWith('--') && x.length > 2));
-  const model = value('--model') ?? value('-m') ?? (attachedModel?.startsWith('--model=') ? attachedModel.slice(8) : attachedModel?.slice(2));
-  parts.push(model || 'model unknown');
-  const thinking = value('--thinking'); if (thinking) parts.push('thinking ' + thinking);
-  const effort = argv.find(x => x.startsWith('model_reasoning_effort=')); if (effort) parts.push(effort.slice(effort.indexOf('=')+1).replaceAll('\"',''));
-  return { text: parts.join(' · '), truncated: !parsed.complete };
+  const agent = argv[0].split(/[\\/]/).pop()?.replace(/\.(exe|cmd|bat)$/i, '') || '—';
+  // Value options in the native codex/pi/opencode launch grammars. Consume
+  // their values so prompt/config text resembling --model is not a flag.
+  const valueOptions = {
+    codex: '-c --config -s --sandbox -a --ask-for-approval -p --profile --enable --disable --add-dir --local-provider --thread-source --cyber-access-program --output-schema -o --output-last-message --color',
+    pi: '--provider --api-key --system-prompt --append-system-prompt --name -n --models --tools -t --exclude-tools -xt --thinking --extension -e --skill --prompt-template --theme --use-theme --tui-mode --mode --session-id --session-dir',
+    opencode: '--agent --file -f --title --log-level --format --session -s'
+  };
+  const values = new Set((valueOptions[agent] ?? '').split(' '));
+  let model = null;
+  for (let i = 1; i < argv.length; i++) {
+    const arg = argv[i];
+    // Codex puts model options before exec, pi/opencode put -- before prompt.
+    if (arg === '--' || arg === 'exec') break;
+    if (i === 1 && arg === 'run') continue;
+    if (arg === '--model' || arg === '-m') {
+      const next = argv[++i];
+      model = next && !next.startsWith('-') ? next : null;
+    } else if (arg.startsWith('--model=')) model = arg.slice(8) || null;
+    else if (arg.startsWith('-m') && !arg.startsWith('--') && arg.length > 2) model = arg.slice(2);
+    else if (values.has(arg)) i++;
+    else if (!arg.startsWith('-')) break;
+  }
+  model = oneLineText(model, 80);
+  return { text: model ? agent + ' · ' + model : agent, truncated: !parsed.complete };
 }
 function contentText(content) {
   if (typeof content === 'string') return content;
@@ -201,20 +220,21 @@ function node(tag, text, className) {
   if (className) n.className = className;
   return n;
 }
-const LIVE = new Set(['designing', 'implementing', 'reviewing', 'revising']);
+const isLive = t => ['proposal', 'implementation', 'assessment'].includes(t.state_properties?.kind);
 const TOKEN_BUCKETS = new Set(['needs-human', 'done']);
-// Five-bucket display projection — a pure (status, needs_attention) → bucket
+// Five-bucket display projection from frozen state properties.
 // map. Rail, counts and activity labels use buckets; machine values remain
 // intact (detail panes stay status-keyed; table columns use buckets).
 // Bucket keys double as the English UI labels (human note v2).
 const BUCKETS = ['designing','implementing','reviewing','needs-human','done'];
 const LABELS = { designing:'designing',implementing:'implementing',reviewing:'reviewing','needs-human':'needs-human',done:'done',unmapped:'Unmapped' };
 function bucket(t) {
-  if (t.needs_attention === true || t.status === 'pending_approval') return 'needs-human';
-  if (t.status === 'designing' || t.status === 'reviewing') return t.status;
-  if (t.status === 'implementing' || t.status === 'revising') return 'implementing';
-  if (t.status === 'approved' || t.status === 'closed') return 'done';
-  return 'unmapped';
+  const p=t.state_properties;
+  if (!p || !['proposal','implementation','assessment','gate','closed','accepted'].includes(p.kind) || ['terminal','absorbing','human_gate'].some(key=>typeof p[key]!=='boolean') || typeof p.waiting_for!=='string') return 'unmapped';
+  if (p.terminal) return 'done';
+  if (t.needs_attention === true || p.human_gate) return 'needs-human';
+  const keys = { proposal: 'designing', implementation: 'implementing', assessment: 'reviewing' };
+  return keys[t.state_properties.kind] || 'unmapped';
 }
 function age(value, now = Date.now()) {
   const time = timestamp(value);
@@ -390,7 +410,7 @@ function renderTable() {
   for(const t of visible) {
     const key=bucket(t),tr=node('tr',undefined,trClass(t));tr.tabIndex=0;tr.dataset.taskId=t.task_id;
     tr.setAttribute('aria-selected',String(t.task_id===selectedTask()));
-    const dot=node('td',undefined,'dotc');dot.append(node('span',undefined,'dot st-'+key+(LIVE.has(t.status)?' live':'')));
+    const dot=node('td',undefined,'dotc');dot.append(node('span',undefined,'dot st-'+key+(isLive(t)?' live':'')));
     const name=node('td',undefined,'nm'),link=node('a',t.title);link.href='#task/'+encodeURIComponent(t.task_id);link.setAttribute('title',t.title);name.append(link,node('small',t.task_id));
     const who=node('td',undefined,'who');
     if(TOKEN_BUCKETS.has(key)) {
@@ -454,9 +474,11 @@ function syncDetail() {
   const id=selectedTask(),t=currentTask();
   if(!id){clearDetail();return;}
   if(!t){stopDetail();detail=null;byId('r-view').hidden=true;byId('r-empty').hidden=false;panelWarning(states.tasks?.snapshot?'任务未出现在当前 /state 快照 · '+id:'正在读取任务…');return;}
-  const live=LIVE.has(t.status),run=live?latestRun(id,runList()):null;
+  const live=isLive(t),run=live?latestRun(id,runList()):null;
   const key=id+'|'+(live?'live|'+(run?.run_id??'none'):'records');
   byId('r-cap').textContent=(live?'LIVE VIEW':'RECORDS')+' · '+t.title;
+  const edges=(t.workflow_edges??[]).map(edge=>(edge.outcome?edge.outcome+' → ':'→ ')+edge.to);
+  if(edges.length)byId('r-cap').append(node('span',' · '+[...new Set(edges)].join(' / ')));
   if(detail?.key!==key||detail?.stopped){
     stopDetail();detail={key,id,live,run,stopped:false,version:null,cursor:0,decoder:new TextDecoder(),buffer:'',follow:true,lastWrite:null,baseline:true,lines:[],failures:0};
     const host=byId('r-view');host.replaceChildren();byId('r-empty').hidden=true;host.hidden=false;panelWarning('');
@@ -541,7 +563,7 @@ function renderRecords(d,t) {
   const records=d.data.versions.slice().sort((a,b)=>b.version-a.version);
   d.pane.append(node('div','RECORDS · '+records.length+' entries · newest first','lcap'));
   records.forEach((r,index)=>{
-    const item=node('div',undefined,'ritem'+(d.open===r.version?' open':'')),button=node('button',undefined,'rec'+(index===0&&t.waiting_for==='human'?' hi':''));button.type='button';button.dataset.recordVersion=String(r.version);button.setAttribute('aria-expanded',String(d.open===r.version));
+    const item=node('div',undefined,'ritem'+(d.open===r.version?' open':'')),button=node('button',undefined,'rec'+(index===0&&t.state_properties?.human_gate===true?' hi':''));button.type='button';button.dataset.recordVersion=String(r.version);button.setAttribute('aria-expanded',String(d.open===r.version));
     const summary=node('span',r.payload.summary,'rs');summary.append(node('small',(r.role??'unknown')+' · '+(r.timestamp??'unknown')));
     button.append(node('span','v'+r.version,'rv'),node('span',r.content_type??'unknown','rt'),summary);
     const payload=node('div',undefined,'rdetail');payload.hidden=d.open!==r.version;

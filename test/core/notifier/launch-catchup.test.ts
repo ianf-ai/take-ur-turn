@@ -30,8 +30,8 @@ import { Notifier, type StateResponse, type StateTask } from "../../../src/core/
 import { runLaunchCatchup } from "../../../src/core/notifier/launch-catchup.js";
 import type { ContextRecord } from "../../../src/protocol/types.js";
 import { parseConfigValue, readLaunchCatchup, writeConfigKey } from "../../../src/core/common/config.js";
-import { startServer, type RunningServer } from "../../../src/hub/server.js";
-import { hubCreate, hubPublish, hubRead } from "../../../src/hub/hub-client.js";
+import { startServer, type RunningServer } from "../../../src/app/server.js";
+import { hubCreate, hubPublish, hubRead } from "../../../src/core/hub-client.js";
 import { HeadlessRuntime } from "../../../src/standalone/launcher-detached/runtime.js";
 import { delay } from "../../../src/core/run/store.js";
 
@@ -90,7 +90,6 @@ describe("runLaunchCatchup pass semantics", () => {
     records?: ContextRecord[];
     readLogFails?: string;
     catchupAllowed?: boolean;
-    completedLaunches?: ReadonlySet<number>;
   }
 
   async function runPure(opts: PureOpts = {}) {
@@ -109,7 +108,6 @@ describe("runLaunchCatchup pass semantics", () => {
         return opts.records ?? [plainNote(1, "t1")];
       },
       ...(opts.catchupAllowed !== undefined ? { catchupAllowed: () => opts.catchupAllowed! } : {}),
-      ...(opts.completedLaunches !== undefined ? { completedLaunches: () => opts.completedLaunches! } : {}),
       launch: async (t, role) => { launched.push({ taskId: t.task_id, role }); },
       log: (line) => { lines.push(line); },
     });
@@ -152,12 +150,12 @@ describe("runLaunchCatchup pass semantics", () => {
     expect(lines[0]).toContain("action=none (already launched; launched@v2)");
   });
 
-  it("startup catchup uses the detached owner's exact completed-marker evidence", async () => {
+  it("startup catchup keeps a notes-only launch marker effective", async () => {
     const records = [launchMarkerNote(1, "t1", "executor", 0), { ...plainNote(2, "t1"), role: "executor" }];
-    const { lines, launched } = await runPure({ records, completedLaunches: new Set([1]) });
-    expect(launched).toEqual([{ taskId: "t1", role: "executor" }]);
-    expect(lines[0]).toContain("dedup=fresh | action=launch (startup catchup)");
-    const newer = await runPure({ records: [...records, launchMarkerNote(3, "t1", "executor", 2)], completedLaunches: new Set([1]) });
+    const { lines, launched } = await runPure({ records });
+    expect(launched).toEqual([]);
+    expect(lines[0]).toContain("dedup=launched@v1 | action=none (already launched; launched@v1)");
+    const newer = await runPure({ records: [...records, launchMarkerNote(3, "t1", "executor", 2)] });
     expect(newer.launched).toEqual([]);
     expect(newer.lines[0]).toContain("dedup=launched@v3");
   });

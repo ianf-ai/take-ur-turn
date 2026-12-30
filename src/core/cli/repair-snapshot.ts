@@ -1,3 +1,4 @@
+import { isWorkerRole } from '../../hub/role-catalog.js';
 import { readFile } from "node:fs/promises";
 import { validateAgentRoute } from "../../protocol/agent-command.js";
 import type { Cast, Flow } from "../../protocol/types.js";
@@ -11,13 +12,13 @@ export async function readRepairSnapshot(file: string, taskId: string): Promise<
   if (entries.length !== 1) throw new Error(`expected exactly one snapshot entry for ${taskId}`);
   const entry = entries[0];
   if (typeof entry.title !== "string" || !entry.title.trim()) throw new Error("snapshot title is invalid");
-  if (entry.flow !== undefined && !["full", "direct", "solo"].includes(entry.flow)) throw new Error("snapshot flow is invalid");
+  if (entry.flow !== undefined && !["full", "direct", "solo", "design"].includes(entry.flow)) throw new Error("snapshot flow is invalid");
   let cast: Cast | undefined;
   if (entry.cast !== undefined) {
     if (entry.cast === null || typeof entry.cast !== "object" || Array.isArray(entry.cast)) throw new Error("snapshot cast is invalid");
     cast = {};
     for (const [role, route] of Object.entries(entry.cast)) {
-      if (role !== "architect" && role !== "executor" && role !== "reviewer") throw new Error("snapshot cast role is invalid");
+      if (!/^[a-z][a-z0-9_-]*$/.test(role)) throw new Error("snapshot cast role is invalid");
       cast[role] = validateAgentRoute(route, `snapshot cast ${role}`);
     }
   }

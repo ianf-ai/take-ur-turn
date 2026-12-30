@@ -3,7 +3,7 @@ import * as cp from 'node:child_process';
 import { mkdtempSync, realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { readWindowsRunMetas } from '../../../src/hub/windows-run-file.js';
+import { readWindowsRunMetas } from '../../../src/core/run/windows-run-file.js';
 import { RunStore, validateMeta, type RunMeta } from '../../../src/core/run/store.js';
 import { sessionOccupants, taskOccupants } from '../../../src/core/run/admission.js';
 import { HeadlessRuntime } from '../../../src/standalone/launcher-detached/runtime.js';
@@ -152,6 +152,32 @@ describe('batch results enter the original consumer branches', () => {
     const error = new Error('foreign failed');
     vi.spyOn(runtime.store, 'readManyMetas').mockReturnValue([{ id: 'foreign', kind: 'error', error, origin: 'protocol' }, { id: 'a', kind: 'meta', meta: completed('a') }]);
     expect(runtime.runs()).toHaveLength(1);
+    vi.spyOn(runtime, 'knows').mockReturnValue(true);
+    await expect(runtime.reconcileDeliveries('t', [{ task_id: 't', version: 2, role: 'executor', content_type: 'code_changes', timestamp: '2026-01-01', payload: { summary: 'delivery', body: 'delivery' } }], 1, 2, Date.now())).rejects.toBe(error);
+  });
+  it.each([
+    ['file', 'ENOENT', true], ['file', 'EACCES', false], ['file', 'EIO', false], ['file', 'EUNSAFEPATH', false],
+    ['protocol', 'ENOENT', false], ['transport', 'ENOENT', false], ['local', 'ENOENT', false],
+  ] as const)('delivery inventory tolerates only file absence (%s/%s)', async (origin, code, skipped) => {
+    const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'tut-inventory-')));
+    const logs: string[] = [];
+    const runtime = new HeadlessRuntime(root, { send: async () => {}, log: line => logs.push(line), read: async () => [] });
+    const id = runtime.store.create(), error = Object.assign(new Error(code), { code });
+    vi.spyOn(runtime.store, 'readManyMetas').mockReturnValue([{ id, kind: 'error', error, origin }]);
+    vi.spyOn(runtime, 'knows').mockReturnValue(true);
+    const result = runtime.reconcileDeliveries('t', [{ task_id: 't', version: 2, role: 'executor', content_type: 'code_changes', timestamp: '2026-01-01', payload: { summary: 'delivery', body: 'delivery' } }], 1, 2, Date.now());
+    if (skipped) {
+      await expect(result).resolves.toBe(true);
+      expect(logs.some(l => l.includes('skipped_missing_meta=1') && l.includes(id))).toBe(true);
+    } else await expect(result).rejects.toBe(error);
+  });
+  it('does not treat a single-read helper ENOENT as missing metadata', async () => {
+    const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'tut-inventory-helper-')));
+    const runtime = new HeadlessRuntime(root, { send: async () => {}, log: () => {}, read: async () => [] });
+    const id = runtime.store.create(); await runtime.store.initialize(id, completed(id));
+    const error = Object.assign(new Error('spawnSync powershell.exe ENOENT'), { code: 'ENOENT', syscall: 'spawnSync' });
+    // The batch fallback labels single-read failures as file-origin errors.
+    vi.spyOn(runtime.store, 'readManyMetas').mockReturnValue([{ id, kind: 'error', error, origin: 'file' }]);
     vi.spyOn(runtime, 'knows').mockReturnValue(true);
     await expect(runtime.reconcileDeliveries('t', [{ task_id: 't', version: 2, role: 'executor', content_type: 'code_changes', timestamp: '2026-01-01', payload: { summary: 'delivery', body: 'delivery' } }], 1, 2, Date.now())).rejects.toBe(error);
   });

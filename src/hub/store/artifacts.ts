@@ -1,3 +1,8 @@
+import { UNRECORDED_FLOW } from '../builtin-machine.js';
+import { validateSnapshot } from '../workflow-snapshot.js';
+import type { WorkflowSnapshot, StateProperties } from '../../protocol/workflow.js';
+import { WORKER_ROLES } from '../role-catalog.js';
+import type { PublicationOptions } from "../../protocol/types.js";
 /** Internal artifact shapes and validation. Public compatibility exports live in ../store.ts. */
 
 import { createHash } from "node:crypto";
@@ -15,18 +20,11 @@ import {
 } from "../../protocol/types.js";
 import { AgentCommandError, validateAgentRoute } from "../../protocol/agent-command.js";
 
-/** Single error constructor shared by every internal module and the public facade. */
-export class StoreError extends Error {
-  readonly code: ErrorCode;
-
-  constructor(code: ErrorCode, message: string) {
-    super(message);
-    this.name = "StoreError";
-    this.code = code;
-  }
-}
+import { StoreError } from './error.js';
+export { StoreError } from './error.js';
 
 export interface CreateTaskInput {
+  workflow?: { path: string };
   title: string;
   description: string;
   creator: string;
@@ -40,6 +38,8 @@ export interface CreateTaskInput {
 }
 
 export interface CreateTaskResult {
+  workflow_digest?: string;
+  state_properties?: StateProperties;
   task_id: string;
   status: Status;
   version: 0;
@@ -58,6 +58,8 @@ export interface AppendInput {
 }
 
 export interface AppendResult {
+  workflow_digest?: string;
+  state_properties?: StateProperties;
   task_id: string;
   version: number;
   status?: Status;
@@ -66,6 +68,11 @@ export interface AppendResult {
 }
 
 export interface ReadTaskResult {
+  workflow_protocol_version?: 1;
+  workflow_snapshot?: WorkflowSnapshot;
+  workflow_digest?: string;
+  state_properties?: StateProperties;
+  publication_guidance?: import('../../protocol/publication-guidance.js').PublicationGuidance;
   task_id: string;
   title: string;
   /** The task's requirement text from meta. */
@@ -77,10 +84,15 @@ export interface ReadTaskResult {
   /** Task-frozen checkout route; absent preserves the legacy current checkout. */
   checkout?: CheckoutRoute;
   status?: Status;
+  /** Absent for project scope and old Hub versions; empty role arrays are supported results. */
+  publication_options?: PublicationOptions;
   versions: ContextRecord[];
 }
 
 export interface TaskListEntry {
+  workflow_edges?: readonly (import("../../protocol/workflow.js").WorkflowCatalog["actions"][number] & { to_properties?: StateProperties })[];
+  workflow_digest?: string;
+  state_properties?: StateProperties;
   task_id: string;
   title: string;
   updated_at: string;
@@ -109,6 +121,8 @@ export interface TaskSnapshot {
   /** Tasks whose meta or records failed to read/parse (storage-level damage)
    *  are reported here, never silently skipped. */
   degraded: string[];
+  /** Startup failures reported by the durable migration audit, including pending delivery. */
+  migration_degraded?: string[];
 }
 
 /** One recovery.jsonl registration line. */
@@ -162,8 +176,12 @@ export interface RecoverRecordResult {
   recovered_file: string;
 }
 
+export interface SnapshotRef { storage_version: 1; digest: string }
+
 /** meta.json on disk. Cached derived fields are absent for project scope. */
 export interface TaskMeta {
+  workflow_snapshot_ref?: SnapshotRef;
+  workflow_snapshot?: WorkflowSnapshot;
   task_id: string;
   title: string;
   description?: string;
@@ -195,6 +213,19 @@ export interface TaskMeta {
   warnings?: Warning[];
 }
 
+/** Change only the carrier; callers validate and persist the object before refs. */
+export function snapshotCarrier(meta: TaskMeta, snapshot: WorkflowSnapshot, to: 'refs' | 'inline'): TaskMeta {
+  const next = { ...meta };
+  if (to === 'refs') {
+    next.workflow_snapshot_ref = { storage_version: 1, digest: snapshot.digest };
+    delete next.workflow_snapshot;
+  } else {
+    next.workflow_snapshot = snapshot;
+    delete next.workflow_snapshot_ref;
+  }
+  return next;
+}
+
 export function requireNonEmptyString(value: unknown, field: string): string {
   if (typeof value !== "string" || value.trim().length === 0) {
     throw new StoreError(ErrorCode.VALIDATION_ERROR, `${field} must be a non-empty string`);
@@ -204,24 +235,24 @@ export function requireNonEmptyString(value: unknown, field: string): string {
 
 /** Create-time flow validation: the value selects a transition table, so it must be a known one. */
 export function requireValidFlow(value: unknown): Flow {
-  if (value !== undefined && value !== "full" && value !== "direct" && value !== "solo") {
-    throw new StoreError(ErrorCode.VALIDATION_ERROR, `flow must be full, direct, or solo: ${String(value)}`);
+  if (value !== undefined && value !== "full" && value !== "direct" && value !== "solo" && value !== "design") {
+    throw new StoreError(ErrorCode.VALIDATION_ERROR, `flow must be full, direct, solo, or design: ${String(value)}`);
   }
   return value as Flow;
 }
 
-export const CAST_ROLES = ["architect", "executor", "reviewer"] as const;
+export const CAST_ROLES = WORKER_ROLES;
 
 /** Create-time cast validation: role keys limited to the three convention roles. */
-export function requireValidCast(value: unknown): Cast | undefined {
+export function requireValidCast(value: unknown, roles: readonly string[] = CAST_ROLES): Cast | undefined {
   if (value === undefined) return undefined;
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     throw new StoreError(ErrorCode.VALIDATION_ERROR, "cast must be an object of role=agent command pairs");
   }
   const out: Cast = {};
   for (const [role, route] of Object.entries(value as Record<string, unknown>)) {
-    if (!(CAST_ROLES as readonly string[]).includes(role)) {
-      throw new StoreError(ErrorCode.VALIDATION_ERROR, `cast role must be one of ${CAST_ROLES.join("|")}, got: ${role}`);
+    if (!roles.includes(role)) {
+      throw new StoreError(ErrorCode.VALIDATION_ERROR, `cast role must be one of ${roles.join("|")}, got: ${role}`);
     }
     try {
       out[role as keyof Cast] = validateAgentRoute(route, `cast agent for '${role}'`);
@@ -442,8 +473,20 @@ export function validateMetaArtifact(value: unknown, filePath: string, taskId: s
     fail("version must be an integer ≥ 0");
   }
   try {
-    requireValidFlow(meta.flow);
-    requireValidCast(meta.cast);
+    if (meta.workflow_snapshot_ref !== undefined) {
+      const ref = meta.workflow_snapshot_ref as Record<string, unknown> | null;
+      if (!ref || typeof ref !== 'object' || Array.isArray(ref) || ref.storage_version !== 1 ||
+        typeof ref.digest !== 'string' || !/^[a-f0-9]{64}$/.test(ref.digest)) fail('workflow_snapshot_ref invalid');
+      // Flow/cast are validated against the resolved frozen object by Store.
+    }
+    if (meta.workflow_snapshot !== undefined) {
+      const snapshot = validateSnapshot(meta.workflow_snapshot);
+      if ((meta.flow ?? UNRECORDED_FLOW) !== snapshot.flow) fail("flow differs from frozen snapshot");
+      requireValidCast(meta.cast, snapshot.roles.map(role => role.id));
+    } else if (meta.workflow_snapshot_ref === undefined) {
+      requireValidFlow(meta.flow);
+      requireValidCast(meta.cast);
+    }
     requireValidCheckout(meta.checkout);
   } catch (e) {
     if (e instanceof StoreError) fail(e.message);

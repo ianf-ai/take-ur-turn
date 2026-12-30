@@ -74,7 +74,7 @@ export class IncrementalScan {
   }
   begin() { this.probes = new Map(); this.stats = new Map(); }
   async task(hub, entry) {
-    const token = JSON.stringify([entry.version, entry.updated_at, entry.checkout]);
+    const token = JSON.stringify([entry.version, entry.updated_at, entry.checkout, entry.workflow_digest]);
     const hit = this.tasks.get(entry.task_id);
     // Sources without a version cannot promise an unchanged log.
     if (hit && Number.isInteger(entry.version) && hit.token === token) return hit.task;

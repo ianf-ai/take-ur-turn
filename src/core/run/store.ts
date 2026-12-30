@@ -6,20 +6,20 @@
  * contains mutexes; only identity-checked owner recovery may retire them.
  * Unrecognized siblings remain protected; none of these ports sweep directories. */
 /** Local run protocol only. Task/project records remain behind the Hub API. */
-import { constants as C, closeSync, fsyncSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, readdirSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { constants as C, closeSync, fsyncSync, fchmodSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, readdirSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { validateControlMeta } from './validation.js';
+import { hasStopReevaluation, validateControlMeta } from './validation.js';
 import type { HeadlessOwnership, HeadlessStartIntent, ResumeSource, ResumeStartIntent, RunMeta } from './meta.js';
-import { readWindowsRunMeta, readWindowsRunMetas, statWindowsRunFile, createWindowsRunFileSession } from '../../hub/windows-run-file.js';
+import { readWindowsRunMeta, readWindowsRunMetas, statWindowsRunFile, createWindowsRunFileSession } from './windows-run-file.js';
 
 export type { HeadlessOwnership, HeadlessStartIntent, ResumeSource, ResumeStartIntent, RunMeta } from './meta.js';
 /** A run is complete only with terminal evidence: ended_at present, and any
- *  stop request must have SUCCEEDED. "Stopped" alone, a failed stop, or a
- *  lost supervisor without ended_at are all incomplete. */
+ *  stop request must have succeeded or acquired a positive reevaluation.
+ *  "Stopped" alone or a lost supervisor without ended_at remain incomplete. */
 export function complete(meta: RunMeta): boolean {
-  return !!meta.ended_at && (!meta.stop_request || meta.stop_request.result?.success === true);
+  return !!meta.ended_at && (!meta.stop_request || meta.stop_request.result?.success === true || hasStopReevaluation(meta));
 }
 export function validateResumeSource(r: ResumeSource): void {
   if (!r || r.schema !== 1 || !/^(\d{8}T\d{9}Z-[a-f0-9]{8})$/.test(r.from_run_id) || typeof r.agent !== 'string' || !r.agent ||
@@ -30,7 +30,7 @@ export function validateResumeSource(r: ResumeSource): void {
 /** Keep the additive association narrow; never accept process authority here. */
 export function validateHeadlessOwnership(h: HeadlessOwnership): void {
   if(h?.session_identity!==undefined&&(!h.session_identity||typeof h.session_identity.agent!=='string'||!h.session_identity.agent||typeof h.session_identity.session_id!=='string'||!h.session_identity.session_id))throw new Error('invalid headless session identity');
-  if (!h || h.schema !== 1 || !['architect','executor','reviewer'].includes(h.role) || typeof h.attempt_id !== 'string' || !/^[a-f0-9-]{36}$/.test(h.attempt_id) ||
+  if (!h || h.schema !== 1 || !(typeof h.role === 'string' && h.role.length > 0) || typeof h.attempt_id !== 'string' || !/^[a-f0-9-]{36}$/.test(h.attempt_id) ||
       !Number.isSafeInteger(h.base_version) || h.base_version < 0 || !Number.isSafeInteger(h.trigger_version) || h.trigger_version < 0 || h.trigger_version > h.base_version ||
       !h.route || typeof h.route.agent !== 'string' || !h.route.agent || !Array.isArray(h.route.args) || !h.route.args.every(s => typeof s === 'string') ||
       typeof h.route_source !== 'string' || typeof h.session_reason !== 'string' ||
@@ -172,6 +172,14 @@ export class RunStore {
       return state.kind === 'absent' && state.isolatedMarker !== undefined;
     } catch { return false; }
   }
+  /** Confirm absence independently of helper/transport errors. Existing unsafe
+   *  entries (including dangling links) are never classified as missing. */
+  isMetaMissing(id: string): boolean {
+    let dir: string;
+    try { dir = this.directory(id); } catch { return false; }
+    try { lstatSync(path.join(dir, 'meta.json')); return false; }
+    catch (error) { return (error as NodeJS.ErrnoException).code === 'ENOENT'; }
+  }
   private open(id: string, name: string, flags: number): number {
     const fd = openSync(path.join(this.directory(id), name), flags | C.O_NOFOLLOW, 0o600);
     try {
@@ -179,6 +187,36 @@ export class RunStore {
       return fd;
     } catch (e) { closeSync(fd); throw e; }
   }
+  /** Immutable launch resource, sourced from an already checked task snapshot. */
+  writeWorkflowSkill(digest: string, role: string, body: string): string {
+    if (!/^[a-f0-9]{64}$/.test(digest) || !/^[a-z][a-z0-9_-]*$/.test(role)) throw new Error('invalid frozen skill identity');
+    const base = path.join(this.hubRoot, '.context-hub');
+    try { mkdirSync(base, { mode: 0o700 }); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
+    const directory = path.join(base, 'runtime', 'skills', digest);
+    this.ensureDirectories(directory);
+    const file = path.join(directory, `${role}.md`);
+    const temporary = path.join(directory, `${role}.${randomBytes(12).toString('hex')}.tmp`);
+    const fd = openSync(temporary, C.O_WRONLY | C.O_CREAT | C.O_EXCL | C.O_NOFOLLOW, 0o600);
+    try {
+      writeFileSync(fd, body); fsyncSync(fd);
+      try { linkSync(temporary, file); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        const existing = openSync(file, C.O_RDONLY | C.O_NOFOLLOW | C.O_NONBLOCK);
+        try {
+          const stat = fstatSync(existing);
+          if (!stat.isFile() || readFileSync(existing, 'utf8') !== body) throw new Error('frozen launch skill resource changed');
+        } finally { closeSync(existing); }
+      }
+      // Publish complete bytes before making the shared resource read-only.
+      unlinkSync(temporary); fchmodSync(fd, 0o444);
+    } finally {
+      closeSync(fd);
+      try { unlinkSync(temporary); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+    }
+    return file;
+  }
+
   private ensureDirectories(target: string): void {
     const base = path.join(this.hubRoot, '.context-hub');
     noLinkDirectory(base);
@@ -486,10 +524,13 @@ export class RunStore {
       if (publication) await publication;
     } finally { unlock(); }
   }
-  async updateMeta(id: string, fn: (current: RunMeta) => RunMeta): Promise<RunMeta> {
+  async updateMeta(id: string, fn: (current: RunMeta) => RunMeta, options: { skipUnchanged?: boolean } = {}): Promise<RunMeta> {
     const unlock = await this.lock(id, 'meta');
     try {
-      const next = fn(await this.readMetadata(id));
+      const current = await this.readMetadata(id);
+      const next = fn(current);
+      // Opt-in transactions can return the same snapshot to leave no write.
+      if (options.skipUnchanged && next === current) return current;
       const publication = this.write(id, next);
       if (publication) await publication;
       return next;

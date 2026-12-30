@@ -7,8 +7,8 @@ import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import { FixtureReaper, reapFixtureRuns } from '../../helpers/fixture-reaper.js';
 import { agentProfiles } from '../../../src/agents/registry.js';
-import { startServer } from '../../../src/hub/server.js';
-import { hubCreate, hubPublish, hubRead } from '../../../src/hub/hub-client.js';
+import { startServer } from '../../../src/app/server.js';
+import { hubCreate, hubPublish, hubRead } from '../../../src/core/hub-client.js';
 import { RunStore, complete, delay, probe } from '../../../src/core/run/store.js';
 import { loadAgentProfiles } from '../../../src/agents/registry.js';
 import { parseArgs } from '../../../src/core/cli/args.js';
@@ -31,7 +31,7 @@ async function fixture(measured=false) {
   profile.usage.capability={tier:'declarative',spec:structuredClone(source)};
  }
  await writeFile(path.join(root,'.context-hub','agents','fictional.json'),JSON.stringify(profile));
- const client=path.resolve('dist/hub/hub-client.js');
+ const client=path.resolve('dist/core/hub-client.js');
  await writeFile(path.join(bin,'fictional'),`#!/usr/bin/env node
 const args=process.argv.slice(2),index=args.indexOf('--session');
 const session=index<0?'ses_'+require('node:crypto').randomUUID().replaceAll('-',''):args[index+1];
@@ -44,7 +44,7 @@ if(process.env.TUT_FIXTURE_USAGE) {
 const timestamp=new Date().toISOString(),turn_id=require('node:crypto').randomUUID();
 for(const payload of [{type:'task_started',turn_id},{type:'token_count',info:{total_token_usage:{input_tokens:2,output_tokens:1,total_tokens:process.env.TUT_FIXTURE_BAD_USAGE?0:3}}},{type:'task_complete',turn_id}])console.log(JSON.stringify({type:'event_msg',timestamp,payload}));
 }
-const prompt=args.at(-1),match=prompt.match(/读取任务 ([a-z0-9-]+) 的/);
+const prompt=args.at(-1),match=prompt.match(/读取任务 ([a-z0-9-]+)，/);
 if(match)import(${JSON.stringify(client)}).then(async({hubPublish})=>{await hubPublish(process.env.TUT_HUB_URL,{task_id:match[1],role:'executor',content_type:index<0?'code_changes':'revision',payload:{summary:'protocol fixture delivery',body:'Protocol fixture only; no model or memory claim.',...(index<0?{}:{ref_version:3})}});}).catch(e=>{console.error(e);process.exitCode=1;});
 `,{mode:0o700});
  return {root,env:{...process.env,TUT_HUB_ROOT:root,TUT_HUB_URL:'http://127.0.0.1:1',TUT_EVENT_PORT_URL:'http://127.0.0.1:1',PATH:bin+path.delimiter+process.env.PATH,PWD:'/foreign-parent'}};

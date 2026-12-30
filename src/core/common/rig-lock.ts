@@ -1,6 +1,6 @@
 /** runtime/up.lock: startup owner writes, up contenders read. Retire only by
  * release or verified dead-owner recovery; age and unknown siblings confer no
- * deletion authority. The old hub/rig-lock entry remains for legacy callers. */
+ * deletion authority. */
 /** Local startup coordination only; this is not a lock on Hub records. */
 import { closeSync, mkdirSync, openSync, readFileSync, realpathSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";

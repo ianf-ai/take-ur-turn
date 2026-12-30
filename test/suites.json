@@ -465,6 +465,11 @@
   ],
   "additionalSuites": [
     {
+      "path": "test/integration/release/worker-skills.test.ts",
+      "extractedFrom": "test/integration/release/assert-release.test.ts",
+      "reason": "Runtime worker skill byte delivery from an unrelated cwd and retirement of the shared skill; packed delivery is verified alongside the real prepack tar."
+    },
+    {
       "path": "test/integration/stack/event-chain-default-url.test.ts",
       "extractedFrom": "test/integration/stack/event-chain.test.ts",
       "reason": "Clean-environment default URL delivery through a real notifier, fatal default/explicit port conflicts, and explicit endpoint overrides. Requires exclusive loopback port 3002; never skips on occupation."
@@ -478,6 +483,86 @@
       "path": "test/core/hub/task-prune.test.ts",
       "extractedFrom": "test/core/hub/store.test.ts",
       "reason": "Closed-task disposal and failure/concurrency coverage separated from the Store suite."
+    },
+    {
+      "path": "test/core/hub/publication-protocol.test.ts",
+      "extractedFrom": "test/core/hub/state-machine.test.ts",
+      "reason": "Ordered-rule publication projection, exhaustive predicate and cursor equivalence, deterministic role protocol and mutation propagation."
+    },
+    {
+      "path": "test/core/hub/record-catalog.test.ts",
+      "extractedFrom": "test/core/hub/state-machine.test.ts",
+      "reason": "Catalog structure, ordered outcome routes, normal reachability, shadowing and renamed/extended machine validation."
+    },
+    {
+      "path": "test/core/hub/record-relations.test.ts",
+      "extractedFrom": "test/core/hub/state-machine.test.ts",
+      "reason": "Independent response obligations, replaceable targets, guidance and capability presentation from catalog facts."
+    },
+    {
+      "path": "test/integration/hub/publication-guidance.test.ts",
+      "extractedFrom": "test/integration/hub/hub-client.test.ts",
+      "reason": "One observed full-log guidance across MCP, HTTP log, both clients, built CLI and shared field descriptions."
+    },
+    {
+      "path": "test/core/hub/host-protocol.test.ts",
+      "extractedFrom": "test/core/hub/state-machine.test.ts",
+      "reason": "Complete Host projection, real fold equivalence, role reachability, vocabulary and machine mutations."
+    },
+    {
+      "path": "test/integration/release/host-protocol-runtime.test.mjs",
+      "extractedFrom": "test/integration/release/assert-release.test.ts",
+      "reason": "Host runtime card bytes, handwritten preservation, changed-rule build/prepack and unpacked CLI delivery."
+    },
+    {
+      "path": "test/core/hub/publish-intent.test.ts",
+      "extractedFrom": "test/core/hub/store.test.ts",
+      "reason": "Pure catalog intent construction, target ambiguity, evidence, route gaps and fully renamed vocabulary."
+    },
+    {
+      "path": "test/core/hub/store-intent.test.ts",
+      "extractedFrom": "test/core/hub/store.test.ts",
+      "reason": "Atomic resolve/append concurrency barriers, actual-version reconciliation, zero-write errors and landed-write failures."
+    },
+    {
+      "path": "test/integration/hub/publish-intent.test.ts",
+      "extractedFrom": "test/integration/hub/hub-client.test.ts",
+      "reason": "Intent MCP/client/built CLI, shared descriptions, raw JSON and explicit/old-Hub compatibility."
+    },
+    {
+      "path": "test/core/hub/workflow-compiler.test.ts",
+      "extractedFrom": "test/core/hub/state-machine.test.ts",
+      "reason": "Workflow declaration protocol 1: pure compilation, fixed legacy baseline, exhaustive matcher and replay equivalence, custom chains and static validation."
+    },
+    {
+      "path": "test/core/hub/workflow-validation.test.ts",
+      "extractedFrom": "test/core/hub/state-machine.test.ts",
+      "reason": "Workflow declaration protocol 1: pure compilation, fixed legacy baseline, exhaustive matcher and replay equivalence, custom chains and static validation."
+    },
+    {
+      "path": "test/core/hub/workflow-snapshot.test.ts",
+      "extractedFrom": "test/core/hub/store.test.ts",
+      "reason": "Workflow freezing, immutable readers, position relations and fixed legacy maintenance."
+    },
+    {
+      "path": "test/integration/hub/workflow-snapshot.test.ts",
+      "extractedFrom": "test/integration/hub/hub-client.test.ts",
+      "reason": "Real MCP/HTTP/built CLI task-frozen workflow creation, role bytes, state identity and maintenance admission."
+    },
+    {
+      "path": "test/lanes/detached/workflow-close-matrix.test.ts",
+      "extractedFrom": "test/lanes/detached/close-audit.test.ts",
+      "budgetClass": "native-process",
+      "reason": "Five-flow CLI/MCP absorbing-edge cleanup with real owned processes, isolated from the legacy audit watchdog while retaining every assertion and per-case timeout."
+    },
+    {
+      "path": "test/core/hub/read-view.test.ts",
+      "extractedFrom": "test/core/hub/state-machine.test.ts",
+      "reason": "Pure turn selection, position isolation, cumulative work materials, project indexes and canonical guidance presentation without workflow changes."
+    },
+    {
+      "path": "test/integration/hub/read-view-online.test.ts",
+      "extractedFrom": "test/integration/hub/hub-client.test.ts"
     }
   ]
 }

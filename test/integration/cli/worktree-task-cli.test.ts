@@ -1,11 +1,11 @@
 import { writeNodeExecutable, fixtureHeadlessOwnership } from '../../helpers/executable.js';
 import { afterEach, describe, expect, it } from 'vitest';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
-import { startServer, type RunningServer } from '../../../src/hub/server.js';
-import { hubCreate, hubDecide } from '../../../src/hub/hub-client.js';
+import { startServer, type RunningServer } from '../../../src/app/server.js';
+import { hubCreate, hubDecide } from '../../../src/core/hub-client.js';
 import { RunStore } from '../../../src/core/run/store.js';
 
 const cli = path.resolve('dist/cli.js');
@@ -14,8 +14,8 @@ const servers: RunningServer[] = [];
 afterEach(async () => { for (const server of servers.splice(0)) await server.close(); });
 // Audit/run fixtures stay outside the repository and survive for diagnosis.
 function write(file: string, content: string) { mkdirSync(path.dirname(file), { recursive: true }); writeFileSync(file, content); }
-async function fixture(head = 'ref: refs/heads/wrong') {
-  const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'tut-task-worktree-')));
+async function fixture(head = 'ref: refs/heads/wrong', prefix = 'tut-task-worktree-', storageName = '.context-hub') {
+  const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), prefix)));
   const hub = path.join(root, 'hub'), wt = path.join(root, 'wt'), cwd = path.join(wt, 'src');
   const common = path.join(hub, '.git'), gitdir = path.join(common, 'worktrees/unit');
   mkdirSync(cwd, { recursive: true }); mkdirSync(path.join(common, 'objects'), { recursive: true });
@@ -28,10 +28,11 @@ async function fixture(head = 'ref: refs/heads/wrong') {
   write(path.join(gitdir, 'HEAD'), head);
   const codexFile = path.join(root, 'bin/codex');
   const codex = writeNodeExecutable(codexFile, `console.log(JSON.stringify({type:'thread.started',thread_id:'fixture-thread-123'}));`);
-  const server = await startServer({ root: path.join(hub, '.context-hub'), port: 0 }); servers.push(server);
+  const storage = path.join(hub, storageName);
+  const server = await startServer({ root: storage, port: 0 }); servers.push(server);
   const env = { ...process.env, TUT_HUB_ROOT: hub, TUT_HUB_URL: server.url };
   const store = new RunStore(hub);
-  return { root, hub, wt, cwd, gitdir, codex, server, env, store };
+  return { root, hub, wt, cwd, gitdir, codex, server, env, store, storage };
 }
 async function run(cwd: string, argv: string[], env: NodeJS.ProcessEnv) {
   return await new Promise<{ code: number | null; out: string; err: string }>((resolve, reject) => {
@@ -77,6 +78,50 @@ function successful(result: Awaited<ReturnType<typeof run>>) {
 }
 
 describe('associated CLI worktree preflight through a real Hub', () => {
+  it.each([
+    { layout: 'default', storageName: '.context-hub', location: 'subdirectory' },
+    { layout: 'default', storageName: '.context-hub', location: 'task-worktree' },
+    { layout: 'custom', storageName: 'shared hub storage', location: 'subdirectory' },
+    { layout: 'custom', storageName: 'shared hub storage', location: 'task-worktree' },
+  ])('documented flow-mode command targets the bound Hub with $layout storage from a $location', async ({ layout, storageName, location }) => {
+    const f = await fixture(undefined, 'tut mode owning hub ', storageName);
+    const cwd = location === 'subdirectory' ? path.join(f.hub, 'nested folder') : f.cwd;
+    mkdirSync(cwd, { recursive: true });
+    if (location === 'task-worktree') await task(f);
+    const localStorage = path.join(cwd, '.context-hub');
+    const worktreeStorage = path.join(f.wt, '.context-hub');
+    const projectDefaultStorage = path.join(f.hub, '.context-hub');
+    const checkNoExtraStorage = () => {
+      expect(existsSync(localStorage)).toBe(false);
+      expect(existsSync(worktreeStorage)).toBe(false);
+      if (layout === 'custom') expect(existsSync(projectDefaultStorage)).toBe(false);
+    };
+    checkNoExtraStorage();
+    // Even custom storage has the same project-root binding, which cannot select its storage path.
+    const identity = await (await fetch(`${f.server.url}/identity`)).json() as { hub_root: string };
+    expect(identity.hub_root).toBe(f.env.TUT_HUB_ROOT);
+    const help = await run(cwd, ['help', '--all'], f.env);
+    expect(help.code).toBe(0);
+    expect(help.out).toContain('Default storage layout only (Hub storage is <project-root>/.context-hub):');
+    expect(help.out).toContain('tut config set flow_mode auto --root "$TUT_HUB_ROOT/.context-hub"');
+    expect(help.out).toContain('Custom storage layout, even with TUT_HUB_ROOT set: pass the actual serve --root');
+    expect(help.out).toContain('tut config set flow_mode auto --root "/absolute/path/to/hub-storage"');
+    // Default: expand the quoted bound root. Custom: substitute the actual serve --root path.
+    const storage = layout === 'default' ? path.join(f.env.TUT_HUB_ROOT, '.context-hub') : f.storage;
+    const changed = await run(cwd, ['config', 'set', 'flow_mode', 'auto', '--root', storage], f.env);
+    expect(changed.code, changed.err).toBe(0);
+    expect(changed.err).toBe('');
+    expect(changed.out).toContain(path.join(storage, 'config.json'));
+    expect(((await (await fetch(`${f.server.url}/state`)).json()) as { flow_mode: string }).flow_mode).toBe('auto');
+    checkNoExtraStorage();
+    const legacy = await run(cwd, ['mode', 'manual', '--url', f.server.url], f.env);
+    expect(legacy).toEqual({ code: 0, out: '{"flow_mode":"manual"}\n', err: '' });
+    expect(((await (await fetch(`${f.server.url}/state`)).json()) as { flow_mode: string }).flow_mode).toBe('manual');
+    const read = await run(cwd, ['config', 'get', 'flow_mode', '--root', storage], f.env);
+    expect(read).toEqual({ code: 0, out: 'manual\n', err: '' });
+    checkNoExtraStorage();
+  });
+
   it.each([false, true])('run and plain resume warn on an attached wrong branch from a subdirectory (fix=%s)', { timeout: process.platform === 'win32' ? 120_000 : 30_000 }, async fix => {
     const f = await fixture(); const created = await task(f, 'expected');
     const headBefore = readFileSync(path.join(f.gitdir, 'HEAD'), 'utf8');
@@ -132,7 +177,7 @@ describe('associated CLI worktree preflight through a real Hub', () => {
     const count = f.store.list().length;
     const closed = await run(f.hub, ['resume', result.out.trim()], f.env);
     expect(closed.code).toBe(1);
-    expect(closed.out).toBe(''); expect(closed.err).toMatch(/closed|gate/i);
+    expect(closed.out).toBe(''); expect(closed.err).toMatch(/closed|gate|workflow position/i);
     expect(f.store.list()).toHaveLength(count);
     expect(readFileSync(path.join(f.gitdir, 'HEAD'), 'utf8')).toBe('ref: refs/heads/wrong');
   });

@@ -1,0 +1,5281 @@
+{
+  "workflow_protocol_version": 1,
+  "baseline": "e0250c920e6bd2826d3913a51f3c487a6c9c8ec9",
+  "provenance": "Internal fixed legacy product. Rules checked field-for-field against FOLD_RULES at this baseline (same 23-row policy as design v12 baseline f55b652b14dc77799ff6bbf09be83255317a3445). Never recompile user input to supply legacy semantics.",
+  "rules": [
+    {
+      "id": "executor-note-reclaim",
+      "authors": [
+        "executor"
+      ],
+      "when": {
+        "flow": [
+          "full",
+          "direct",
+          "solo"
+        ],
+        "content_type": "note",
+        "status": [
+          "reviewing"
+        ],
+        "role": "executor",
+        "ack": "not-true"
+      },
+      "to": "revising"
+    },
+    {
+      "id": "ack-note",
+      "authors": [
+        "human"
+      ],
+      "when": {
+        "content_type": "note",
+        "ack": "true"
+      },
+      "retainWarnings": "review-gate"
+    },
+    {
+      "id": "ordinary-note",
+      "authors": [
+        "architect",
+        "executor",
+        "reviewer",
+        "human"
+      ],
+      "when": {
+        "content_type": "note"
+      }
+    },
+    {
+      "id": "close",
+      "authors": [
+        "human"
+      ],
+      "when": {
+        "content_type": "decision",
+        "decision": [
+          "close"
+        ]
+      },
+      "to": "closed",
+      "retainWarnings": "none"
+    },
+    {
+      "id": "closed-absorb",
+      "authors": [],
+      "when": {
+        "status": [
+          "closed"
+        ]
+      },
+      "warning": "CLOSED_ABSORB"
+    },
+    {
+      "id": "design-review",
+      "authors": [
+        "architect"
+      ],
+      "when": {
+        "flow": [
+          "design"
+        ],
+        "status": [
+          "designing"
+        ],
+        "content_type": "design"
+      },
+      "to": "reviewing"
+    },
+    {
+      "id": "design-implement",
+      "authors": [
+        "architect"
+      ],
+      "when": {
+        "flow": [
+          "full"
+        ],
+        "status": [
+          "designing"
+        ],
+        "content_type": "design"
+      },
+      "to": "implementing"
+    },
+    {
+      "id": "reference-design",
+      "authors": [
+        "architect"
+      ],
+      "when": {
+        "flow": [
+          "direct",
+          "solo"
+        ],
+        "status": [
+          "implementing"
+        ],
+        "content_type": "design"
+      }
+    },
+    {
+      "id": "code-review",
+      "authors": [
+        "executor"
+      ],
+      "when": {
+        "flow": [
+          "full",
+          "direct"
+        ],
+        "status": [
+          "implementing"
+        ],
+        "content_type": "code_changes"
+      },
+      "to": "reviewing"
+    },
+    {
+      "id": "solo-code-approval",
+      "authors": [
+        "executor"
+      ],
+      "when": {
+        "flow": [
+          "solo"
+        ],
+        "status": [
+          "implementing"
+        ],
+        "content_type": "code_changes"
+      },
+      "to": "pending_approval"
+    },
+    {
+      "id": "review-approval",
+      "authors": [
+        "reviewer"
+      ],
+      "when": {
+        "flow": [
+          "full",
+          "direct",
+          "design"
+        ],
+        "status": [
+          "reviewing"
+        ],
+        "content_type": "review",
+        "verdict": [
+          "pass",
+          "blocked_external"
+        ]
+      },
+      "to": "pending_approval"
+    },
+    {
+      "id": "review-fail-code",
+      "authors": [
+        "reviewer"
+      ],
+      "when": {
+        "flow": [
+          "full",
+          "direct"
+        ],
+        "status": [
+          "reviewing"
+        ],
+        "content_type": "review",
+        "verdict": [
+          "fail_code"
+        ]
+      },
+      "to": "revising"
+    },
+    {
+      "id": "review-fail-design",
+      "authors": [
+        "reviewer"
+      ],
+      "when": {
+        "flow": [
+          "full",
+          "design"
+        ],
+        "status": [
+          "reviewing"
+        ],
+        "content_type": "review",
+        "verdict": [
+          "fail_design"
+        ]
+      },
+      "to": "designing"
+    },
+    {
+      "id": "review-human-gate",
+      "authors": [],
+      "when": {
+        "content_type": "review",
+        "verdict": [
+          "pass",
+          "blocked_external",
+          "fail_code",
+          "fail_design"
+        ]
+      },
+      "to": "pending_approval",
+      "warning": "OUT_OF_TABLE",
+      "reviewGate": true
+    },
+    {
+      "id": "invalid-review",
+      "authors": [],
+      "when": {
+        "flow": [
+          "full",
+          "direct",
+          "design"
+        ],
+        "status": [
+          "reviewing"
+        ],
+        "content_type": "review"
+      },
+      "warning": "INVALID_VERDICT"
+    },
+    {
+      "id": "revision-review",
+      "authors": [
+        "executor"
+      ],
+      "when": {
+        "flow": [
+          "full",
+          "direct"
+        ],
+        "status": [
+          "revising"
+        ],
+        "content_type": "revision"
+      },
+      "to": "reviewing"
+    },
+    {
+      "id": "full-initial-revision",
+      "authors": [
+        "executor"
+      ],
+      "when": {
+        "flow": [
+          "full"
+        ],
+        "status": [
+          "implementing"
+        ],
+        "content_type": "revision"
+      },
+      "to": "reviewing"
+    },
+    {
+      "id": "solo-revision-approval",
+      "authors": [
+        "executor"
+      ],
+      "when": {
+        "flow": [
+          "solo"
+        ],
+        "status": [
+          "implementing"
+        ],
+        "content_type": "revision"
+      },
+      "to": "pending_approval"
+    },
+    {
+      "id": "approve",
+      "authors": [
+        "human"
+      ],
+      "when": {
+        "status": [
+          "pending_approval"
+        ],
+        "content_type": "decision",
+        "decision": [
+          "approve"
+        ]
+      },
+      "to": "approved",
+      "retainWarnings": "other"
+    },
+    {
+      "id": "reject-revise",
+      "authors": [
+        "human"
+      ],
+      "when": {
+        "flow": [
+          "full",
+          "direct"
+        ],
+        "status": [
+          "pending_approval"
+        ],
+        "content_type": "decision",
+        "decision": [
+          "reject"
+        ]
+      },
+      "to": "revising",
+      "retainWarnings": "other"
+    },
+    {
+      "id": "reject-redesign",
+      "authors": [
+        "human"
+      ],
+      "when": {
+        "flow": [
+          "design"
+        ],
+        "status": [
+          "pending_approval"
+        ],
+        "content_type": "decision",
+        "decision": [
+          "reject"
+        ]
+      },
+      "to": "designing",
+      "retainWarnings": "other"
+    },
+    {
+      "id": "reject-implement",
+      "authors": [
+        "human"
+      ],
+      "when": {
+        "flow": [
+          "solo"
+        ],
+        "status": [
+          "pending_approval"
+        ],
+        "content_type": "decision",
+        "decision": [
+          "reject"
+        ]
+      },
+      "to": "implementing",
+      "retainWarnings": "other"
+    },
+    {
+      "id": "out-of-table",
+      "authors": [],
+      "when": {},
+      "warning": "OUT_OF_TABLE"
+    }
+  ],
+  "initial": {
+    "full": "designing",
+    "direct": "implementing",
+    "solo": "implementing",
+    "design": "designing"
+  },
+  "states": {
+    "full": {
+      "closed": {
+        "kind": "closed",
+        "waiting_for": "none",
+        "terminal": true,
+        "absorbing": true,
+        "human_gate": false
+      },
+      "designing": {
+        "kind": "proposal",
+        "waiting_for": "agent:architect",
+        "terminal": false,
+        "absorbing": false,
+        "human_gate": false
+      },
+      "implementing": {
+        "kind": "implementation",
+        "waiting_for": "agent:executor",
+        "terminal": false,
+        "absorbing": false,
+        "human_gate": false
+      },
+      "pending_approval": {
+        "kind": "gate",
+        "waiting_for": "human",
+        "terminal": false,
+        "absorbing": false,
+        "human_gate": true
+      },
+      "reviewing": {
+        "kind": "assessment",
+        "waiting_for": "agent:reviewer",
+        "terminal": false,
+        "absorbing": false,
+        "human_gate": false
+      },
+      "revising": {
+        "kind": "implementation",
+        "waiting_for": "agent:executor",
+        "terminal": false,
+        "absorbing": false,
+        "human_gate": false
+      },
+      "approved": {
+        "kind": "accepted",
+        "waiting_for": "human",
+        "terminal": true,
+        "absorbing": false,
+        "human_gate": false
+      }
+    },
+    "direct": {
+      "closed": {
+        "kind": "closed",
+        "waiting_for": "none",
+        "terminal": true,
+        "absorbing": true,
+        "human_gate": false
+      },
+      "implementing": {
+        "kind": "implementation",
+        "waiting_for": "agent:executor",
+        "terminal": false,
+        "absorbing": false,
+        "human_gate": false
+      },
+      "pending_approval": {
+        "kind": "gate",
+        "waiting_for": "human",
+        "terminal": false,
+        "absorbing": false,
+        "human_gate": true
+      },
+      "reviewing": {
+        "kind": "assessment",
+        "waiting_for": "agent:reviewer",
+        "terminal": false,
+        "absorbing": false,
+        "human_gate": false
+      },
+      "revising": {
+        "kind": "implementation",
+        "waiting_for": "agent:executor",
+        "terminal": false,
+        "absorbing": false,
+        "human_gate": false
+      },
+      "approved": {
+        "kind": "accepted",
+        "waiting_for": "human",
+        "terminal": true,
+        "absorbing": false,
+        "human_gate": false
+      }
+    },
+    "solo": {
+      "closed": {
+        "kind": "closed",
+        "waiting_for": "none",
+        "terminal": true,
+        "absorbing": true,
+        "human_gate": false
+      },
+      "implementing": {
+        "kind": "implementation",
+        "waiting_for": "agent:executor",
+        "terminal": false,
+        "absorbing": false,
+        "human_gate": false
+      },
+      "pending_approval": {
+        "kind": "gate",
+        "waiting_for": "human",
+        "terminal": false,
+        "absorbing": false,
+        "human_gate": true
+      },
+      "approved": {
+        "kind": "accepted",
+        "waiting_for": "human",
+        "terminal": true,
+        "absorbing": false,
+        "human_gate": false
+      }
+    },
+    "design": {
+      "closed": {
+        "kind": "closed",
+        "waiting_for": "none",
+        "terminal": true,
+        "absorbing": true,
+        "human_gate": false
+      },
+      "designing": {
+        "kind": "proposal",
+        "waiting_for": "agent:architect",
+        "terminal": false,
+        "absorbing": false,
+        "human_gate": false
+      },
+      "pending_approval": {
+        "kind": "gate",
+        "waiting_for": "human",
+        "terminal": false,
+        "absorbing": false,
+        "human_gate": true
+      },
+      "reviewing": {
+        "kind": "assessment",
+        "waiting_for": "agent:reviewer",
+        "terminal": false,
+        "absorbing": false,
+        "human_gate": false
+      },
+      "approved": {
+        "kind": "accepted",
+        "waiting_for": "human",
+        "terminal": true,
+        "absorbing": false,
+        "human_gate": false
+      }
+    }
+  },
+  "catalog": {
+    "roles": [
+      {
+        "id": "architect",
+        "label": "方案作者",
+        "waiting_for": "agent:architect",
+        "human": false
+      },
+      {
+        "id": "executor",
+        "label": "实现作者",
+        "waiting_for": "agent:executor",
+        "human": false
+      },
+      {
+        "id": "reviewer",
+        "label": "评审者",
+        "waiting_for": "agent:reviewer",
+        "human": false
+      },
+      {
+        "id": "human",
+        "label": "human",
+        "waiting_for": "human",
+        "human": true
+      }
+    ],
+    "fields": [
+      {
+        "path": "payload.summary",
+        "shape": "nonempty-string",
+        "meaning": "payload.summary",
+        "source": "author",
+        "required": "always"
+      },
+      {
+        "path": "payload.body",
+        "shape": "nonempty-markdown",
+        "meaning": "payload.body",
+        "source": "author",
+        "required": "always"
+      },
+      {
+        "path": "payload.ref_version",
+        "shape": "earlier-version",
+        "meaning": "position-local primary object",
+        "source": "machine",
+        "required": "form"
+      },
+      {
+        "path": "payload.commits",
+        "shape": "string-array",
+        "meaning": "committed change evidence",
+        "source": "author",
+        "required": "code-change"
+      },
+      {
+        "path": "input.code_changed",
+        "shape": "boolean",
+        "meaning": "author change declaration",
+        "source": "author",
+        "required": "form"
+      },
+      {
+        "path": "input.no_code_reason",
+        "shape": "nonempty-string",
+        "meaning": "reason for no change",
+        "source": "author",
+        "required": "optional"
+      },
+      {
+        "path": "payload.verdict",
+        "shape": "outcome",
+        "meaning": "author verdict",
+        "source": "selection",
+        "required": "form"
+      },
+      {
+        "path": "payload.decision",
+        "shape": "outcome",
+        "meaning": "human decision",
+        "source": "selection",
+        "required": "form"
+      },
+      {
+        "path": "payload.ack",
+        "shape": "boolean",
+        "meaning": "clear previous non-gate warnings",
+        "source": "machine",
+        "required": "form"
+      },
+      {
+        "path": "payload.exit_conditions",
+        "shape": "json",
+        "meaning": "optional per-condition evidence, independent of the overall verdict",
+        "source": "author",
+        "required": "optional"
+      }
+    ],
+    "outcomes": [
+      {
+        "id": "assessment",
+        "field": "verdict",
+        "outcomes": [
+          {
+            "value": "pass",
+            "meaning": "达标且验证完成",
+            "effect": "advance"
+          },
+          {
+            "value": "blocked_external",
+            "meaning": "达标，验证受外部条件阻塞",
+            "effect": "advance"
+          },
+          {
+            "value": "fail_code",
+            "meaning": "实现问题，退回修订",
+            "effect": "return",
+            "response": {
+              "families": [
+                "implementation"
+              ],
+              "followup": "none"
+            }
+          },
+          {
+            "value": "fail_design",
+            "meaning": "方案问题，退回重设计",
+            "effect": "return",
+            "response": {
+              "families": [
+                "proposal"
+              ],
+              "followup": "delivery-family"
+            }
+          }
+        ]
+      },
+      {
+        "id": "human-choice",
+        "field": "decision",
+        "outcomes": [
+          {
+            "value": "approve",
+            "meaning": "人工验收",
+            "effect": "end"
+          },
+          {
+            "value": "reject",
+            "meaning": "人工打回，理由来自正文",
+            "effect": "return",
+            "response": {
+              "families": [
+                "proposal",
+                "implementation"
+              ],
+              "followup": "none"
+            }
+          },
+          {
+            "value": "close",
+            "meaning": "结束任务",
+            "effect": "end"
+          }
+        ]
+      }
+    ],
+    "envelopes": [
+      {
+        "id": "proposal-envelope",
+        "content_type": "design",
+        "constants": {}
+      },
+      {
+        "id": "implementation-envelope",
+        "content_type": "code_changes",
+        "constants": {}
+      },
+      {
+        "id": "response-envelope",
+        "content_type": "revision",
+        "constants": {}
+      },
+      {
+        "id": "assessment-envelope",
+        "content_type": "review",
+        "constants": {}
+      },
+      {
+        "id": "note-envelope",
+        "content_type": "note",
+        "constants": {}
+      },
+      {
+        "id": "decision-envelope",
+        "content_type": "decision",
+        "constants": {}
+      },
+      {
+        "id": "ack-envelope",
+        "content_type": "note",
+        "constants": {
+          "ack": true
+        }
+      },
+      {
+        "id": "withdrawal-envelope",
+        "content_type": "note",
+        "constants": {
+          "ack": false
+        }
+      }
+    ],
+    "body_templates": [
+      "proposal.initial",
+      "proposal.response",
+      "implementation.initial",
+      "implementation.response",
+      "decision.decision",
+      "assessment.evaluation",
+      "note.withdrawal",
+      "proposal.reference",
+      "common.note"
+    ],
+    "forms": [
+      {
+        "id": "full:designing:architect:design:initial:deliver",
+        "label": "architect design",
+        "authors": [
+          "architect"
+        ],
+        "family": "proposal",
+        "phase": "initial",
+        "intent": "deliver",
+        "envelope": "proposal-envelope",
+        "body_template": "proposal.initial",
+        "fields": [
+          "payload.summary",
+          "payload.body"
+        ],
+        "reference": {
+          "target": "none",
+          "required": false
+        }
+      },
+      {
+        "id": "full:designing:architect:design:response:respond",
+        "label": "architect design",
+        "authors": [
+          "architect"
+        ],
+        "family": "proposal",
+        "phase": "response",
+        "intent": "respond",
+        "envelope": "proposal-envelope",
+        "body_template": "proposal.response",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.ref_version"
+        ],
+        "reference": {
+          "target": "return",
+          "required": true
+        }
+      },
+      {
+        "id": "full:implementing:executor:code_changes:initial:deliver",
+        "label": "executor code_changes",
+        "authors": [
+          "executor"
+        ],
+        "family": "implementation",
+        "phase": "initial",
+        "intent": "deliver",
+        "envelope": "implementation-envelope",
+        "body_template": "implementation.initial",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.commits"
+        ],
+        "reference": {
+          "target": "none",
+          "required": false
+        },
+        "code_evidence": {
+          "changed": "input.code_changed",
+          "reason": "input.no_code_reason"
+        }
+      },
+      {
+        "id": "full:implementing:executor:revision:response:respond",
+        "label": "executor revision",
+        "authors": [
+          "executor"
+        ],
+        "family": "implementation",
+        "phase": "response",
+        "intent": "respond",
+        "envelope": "response-envelope",
+        "body_template": "implementation.response",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.ref_version",
+          "payload.commits"
+        ],
+        "reference": {
+          "target": "return",
+          "required": true
+        },
+        "code_evidence": {
+          "changed": "input.code_changed",
+          "reason": "input.no_code_reason"
+        }
+      },
+      {
+        "id": "full:pending_approval:human:decision:decision:decide",
+        "label": "human decision",
+        "authors": [
+          "human"
+        ],
+        "family": "decision",
+        "phase": "decision",
+        "intent": "decide",
+        "envelope": "decision-envelope",
+        "body_template": "decision.decision",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.decision"
+        ],
+        "reference": {
+          "target": "none",
+          "required": false
+        },
+        "outcome_set": "human-choice",
+        "outcome_values": [
+          "approve",
+          "reject"
+        ]
+      },
+      {
+        "id": "full:reviewing:reviewer:review:evaluation:evaluate",
+        "label": "reviewer review",
+        "authors": [
+          "reviewer"
+        ],
+        "family": "assessment",
+        "phase": "evaluation",
+        "intent": "evaluate",
+        "envelope": "assessment-envelope",
+        "body_template": "assessment.evaluation",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.ref_version",
+          "payload.verdict",
+          "payload.exit_conditions"
+        ],
+        "reference": {
+          "target": "delivery",
+          "required": true
+        },
+        "outcome_set": "assessment",
+        "outcome_values": [
+          "pass",
+          "blocked_external",
+          "fail_code",
+          "fail_design"
+        ]
+      },
+      {
+        "id": "full:reviewing:executor:note:withdrawal:withdraw",
+        "label": "executor note",
+        "authors": [
+          "executor"
+        ],
+        "family": "note",
+        "phase": "withdrawal",
+        "intent": "withdraw",
+        "envelope": "withdrawal-envelope",
+        "body_template": "note.withdrawal",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.ref_version"
+        ],
+        "reference": {
+          "target": "source",
+          "required": true
+        }
+      },
+      {
+        "id": "full:revising:executor:revision:response:respond",
+        "label": "executor revision",
+        "authors": [
+          "executor"
+        ],
+        "family": "implementation",
+        "phase": "response",
+        "intent": "respond",
+        "envelope": "response-envelope",
+        "body_template": "implementation.response",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.ref_version",
+          "payload.commits"
+        ],
+        "reference": {
+          "target": "return",
+          "required": true
+        },
+        "code_evidence": {
+          "changed": "input.code_changed",
+          "reason": "input.no_code_reason"
+        }
+      },
+      {
+        "id": "direct:implementing:executor:code_changes:initial:deliver",
+        "label": "executor code_changes",
+        "authors": [
+          "executor"
+        ],
+        "family": "implementation",
+        "phase": "initial",
+        "intent": "deliver",
+        "envelope": "implementation-envelope",
+        "body_template": "implementation.initial",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.commits"
+        ],
+        "reference": {
+          "target": "none",
+          "required": false
+        },
+        "code_evidence": {
+          "changed": "input.code_changed",
+          "reason": "input.no_code_reason"
+        }
+      },
+      {
+        "id": "direct:implementing:architect:design:reference:reference",
+        "label": "architect design",
+        "authors": [
+          "architect"
+        ],
+        "family": "proposal",
+        "phase": "reference",
+        "intent": "reference",
+        "envelope": "proposal-envelope",
+        "body_template": "proposal.reference",
+        "fields": [
+          "payload.summary",
+          "payload.body"
+        ],
+        "reference": {
+          "target": "none",
+          "required": false
+        }
+      },
+      {
+        "id": "direct:pending_approval:human:decision:decision:decide",
+        "label": "human decision",
+        "authors": [
+          "human"
+        ],
+        "family": "decision",
+        "phase": "decision",
+        "intent": "decide",
+        "envelope": "decision-envelope",
+        "body_template": "decision.decision",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.decision"
+        ],
+        "reference": {
+          "target": "none",
+          "required": false
+        },
+        "outcome_set": "human-choice",
+        "outcome_values": [
+          "approve",
+          "reject"
+        ]
+      },
+      {
+        "id": "direct:reviewing:reviewer:review:evaluation:evaluate",
+        "label": "reviewer review",
+        "authors": [
+          "reviewer"
+        ],
+        "family": "assessment",
+        "phase": "evaluation",
+        "intent": "evaluate",
+        "envelope": "assessment-envelope",
+        "body_template": "assessment.evaluation",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.ref_version",
+          "payload.verdict",
+          "payload.exit_conditions"
+        ],
+        "reference": {
+          "target": "delivery",
+          "required": true
+        },
+        "outcome_set": "assessment",
+        "outcome_values": [
+          "pass",
+          "blocked_external",
+          "fail_code",
+          "fail_design"
+        ]
+      },
+      {
+        "id": "direct:reviewing:executor:note:withdrawal:withdraw",
+        "label": "executor note",
+        "authors": [
+          "executor"
+        ],
+        "family": "note",
+        "phase": "withdrawal",
+        "intent": "withdraw",
+        "envelope": "withdrawal-envelope",
+        "body_template": "note.withdrawal",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.ref_version"
+        ],
+        "reference": {
+          "target": "source",
+          "required": true
+        }
+      },
+      {
+        "id": "direct:revising:executor:revision:response:respond",
+        "label": "executor revision",
+        "authors": [
+          "executor"
+        ],
+        "family": "implementation",
+        "phase": "response",
+        "intent": "respond",
+        "envelope": "response-envelope",
+        "body_template": "implementation.response",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.ref_version",
+          "payload.commits"
+        ],
+        "reference": {
+          "target": "return",
+          "required": true
+        },
+        "code_evidence": {
+          "changed": "input.code_changed",
+          "reason": "input.no_code_reason"
+        }
+      },
+      {
+        "id": "solo:implementing:executor:code_changes:initial:deliver",
+        "label": "executor code_changes",
+        "authors": [
+          "executor"
+        ],
+        "family": "implementation",
+        "phase": "initial",
+        "intent": "deliver",
+        "envelope": "implementation-envelope",
+        "body_template": "implementation.initial",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.commits"
+        ],
+        "reference": {
+          "target": "none",
+          "required": false
+        },
+        "code_evidence": {
+          "changed": "input.code_changed",
+          "reason": "input.no_code_reason"
+        }
+      },
+      {
+        "id": "solo:implementing:executor:revision:response:respond",
+        "label": "executor revision",
+        "authors": [
+          "executor"
+        ],
+        "family": "implementation",
+        "phase": "response",
+        "intent": "respond",
+        "envelope": "response-envelope",
+        "body_template": "implementation.response",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.ref_version",
+          "payload.commits"
+        ],
+        "reference": {
+          "target": "return",
+          "required": true
+        },
+        "code_evidence": {
+          "changed": "input.code_changed",
+          "reason": "input.no_code_reason"
+        }
+      },
+      {
+        "id": "solo:implementing:architect:design:reference:reference",
+        "label": "architect design",
+        "authors": [
+          "architect"
+        ],
+        "family": "proposal",
+        "phase": "reference",
+        "intent": "reference",
+        "envelope": "proposal-envelope",
+        "body_template": "proposal.reference",
+        "fields": [
+          "payload.summary",
+          "payload.body"
+        ],
+        "reference": {
+          "target": "none",
+          "required": false
+        }
+      },
+      {
+        "id": "solo:pending_approval:human:decision:decision:decide",
+        "label": "human decision",
+        "authors": [
+          "human"
+        ],
+        "family": "decision",
+        "phase": "decision",
+        "intent": "decide",
+        "envelope": "decision-envelope",
+        "body_template": "decision.decision",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.decision"
+        ],
+        "reference": {
+          "target": "none",
+          "required": false
+        },
+        "outcome_set": "human-choice",
+        "outcome_values": [
+          "approve",
+          "reject"
+        ]
+      },
+      {
+        "id": "design:designing:architect:design:initial:deliver",
+        "label": "architect design",
+        "authors": [
+          "architect"
+        ],
+        "family": "proposal",
+        "phase": "initial",
+        "intent": "deliver",
+        "envelope": "proposal-envelope",
+        "body_template": "proposal.initial",
+        "fields": [
+          "payload.summary",
+          "payload.body"
+        ],
+        "reference": {
+          "target": "none",
+          "required": false
+        }
+      },
+      {
+        "id": "design:designing:architect:design:response:respond",
+        "label": "architect design",
+        "authors": [
+          "architect"
+        ],
+        "family": "proposal",
+        "phase": "response",
+        "intent": "respond",
+        "envelope": "proposal-envelope",
+        "body_template": "proposal.response",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.ref_version"
+        ],
+        "reference": {
+          "target": "return",
+          "required": true
+        }
+      },
+      {
+        "id": "design:pending_approval:human:decision:decision:decide",
+        "label": "human decision",
+        "authors": [
+          "human"
+        ],
+        "family": "decision",
+        "phase": "decision",
+        "intent": "decide",
+        "envelope": "decision-envelope",
+        "body_template": "decision.decision",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.decision"
+        ],
+        "reference": {
+          "target": "none",
+          "required": false
+        },
+        "outcome_set": "human-choice",
+        "outcome_values": [
+          "approve",
+          "reject"
+        ]
+      },
+      {
+        "id": "design:reviewing:reviewer:review:evaluation:evaluate",
+        "label": "reviewer review",
+        "authors": [
+          "reviewer"
+        ],
+        "family": "assessment",
+        "phase": "evaluation",
+        "intent": "evaluate",
+        "envelope": "assessment-envelope",
+        "body_template": "assessment.evaluation",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.ref_version",
+          "payload.verdict",
+          "payload.exit_conditions"
+        ],
+        "reference": {
+          "target": "delivery",
+          "required": true
+        },
+        "outcome_set": "assessment",
+        "outcome_values": [
+          "pass",
+          "blocked_external",
+          "fail_code",
+          "fail_design"
+        ]
+      },
+      {
+        "id": "protocol:architect:explain",
+        "label": "explain",
+        "authors": [
+          "architect"
+        ],
+        "family": "note",
+        "phase": "supplement",
+        "intent": "explain",
+        "envelope": "note-envelope",
+        "body_template": "common.note",
+        "fields": [
+          "payload.summary",
+          "payload.body"
+        ],
+        "reference": {
+          "target": "none",
+          "required": false
+        }
+      },
+      {
+        "id": "protocol:architect:repair",
+        "label": "repair",
+        "authors": [
+          "architect"
+        ],
+        "family": "note",
+        "phase": "repair",
+        "intent": "repair",
+        "envelope": "note-envelope",
+        "body_template": "common.note",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.ref_version",
+          "payload.exit_conditions"
+        ],
+        "reference": {
+          "target": "source",
+          "required": true
+        }
+      },
+      {
+        "id": "protocol:executor:explain",
+        "label": "explain",
+        "authors": [
+          "executor"
+        ],
+        "family": "note",
+        "phase": "supplement",
+        "intent": "explain",
+        "envelope": "note-envelope",
+        "body_template": "common.note",
+        "fields": [
+          "payload.summary",
+          "payload.body"
+        ],
+        "reference": {
+          "target": "none",
+          "required": false
+        }
+      },
+      {
+        "id": "protocol:executor:repair",
+        "label": "repair",
+        "authors": [
+          "executor"
+        ],
+        "family": "note",
+        "phase": "repair",
+        "intent": "repair",
+        "envelope": "note-envelope",
+        "body_template": "common.note",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.ref_version",
+          "payload.exit_conditions"
+        ],
+        "reference": {
+          "target": "source",
+          "required": true
+        }
+      },
+      {
+        "id": "protocol:reviewer:explain",
+        "label": "explain",
+        "authors": [
+          "reviewer"
+        ],
+        "family": "note",
+        "phase": "supplement",
+        "intent": "explain",
+        "envelope": "note-envelope",
+        "body_template": "common.note",
+        "fields": [
+          "payload.summary",
+          "payload.body"
+        ],
+        "reference": {
+          "target": "none",
+          "required": false
+        }
+      },
+      {
+        "id": "protocol:reviewer:repair",
+        "label": "repair",
+        "authors": [
+          "reviewer"
+        ],
+        "family": "note",
+        "phase": "repair",
+        "intent": "repair",
+        "envelope": "note-envelope",
+        "body_template": "common.note",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.ref_version",
+          "payload.exit_conditions"
+        ],
+        "reference": {
+          "target": "source",
+          "required": true
+        }
+      },
+      {
+        "id": "protocol:human:explain",
+        "label": "explain",
+        "authors": [
+          "human"
+        ],
+        "family": "note",
+        "phase": "supplement",
+        "intent": "explain",
+        "envelope": "note-envelope",
+        "body_template": "common.note",
+        "fields": [
+          "payload.summary",
+          "payload.body"
+        ],
+        "reference": {
+          "target": "none",
+          "required": false
+        }
+      },
+      {
+        "id": "protocol:human:repair",
+        "label": "repair",
+        "authors": [
+          "human"
+        ],
+        "family": "note",
+        "phase": "repair",
+        "intent": "repair",
+        "envelope": "note-envelope",
+        "body_template": "common.note",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.ref_version",
+          "payload.exit_conditions"
+        ],
+        "reference": {
+          "target": "source",
+          "required": true
+        }
+      },
+      {
+        "id": "protocol:human:acknowledge",
+        "label": "acknowledge",
+        "authors": [
+          "human"
+        ],
+        "family": "note",
+        "phase": "ack",
+        "intent": "acknowledge",
+        "envelope": "ack-envelope",
+        "body_template": "common.note",
+        "fields": [
+          "payload.summary",
+          "payload.body"
+        ],
+        "reference": {
+          "target": "none",
+          "required": false
+        }
+      },
+      {
+        "id": "full:closed:human:decision:decision:close",
+        "label": "human decision",
+        "authors": [
+          "human"
+        ],
+        "family": "decision",
+        "phase": "decision",
+        "intent": "close",
+        "envelope": "decision-envelope",
+        "body_template": "decision.decision",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.decision"
+        ],
+        "reference": {
+          "target": "none",
+          "required": false
+        },
+        "outcome_set": "human-choice",
+        "outcome_values": [
+          "close"
+        ]
+      },
+      {
+        "id": "full:designing:human:decision:decision:close",
+        "label": "human decision",
+        "authors": [
+          "human"
+        ],
+        "family": "decision",
+        "phase": "decision",
+        "intent": "close",
+        "envelope": "decision-envelope",
+        "body_template": "decision.decision",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.decision"
+        ],
+        "reference": {
+          "target": "none",
+          "required": false
+        },
+        "outcome_set": "human-choice",
+        "outcome_values": [
+          "close"
+        ]
+      },
+      {
+        "id": "full:implementing:human:decision:decision:close",
+        "label": "human decision",
+        "authors": [
+          "human"
+        ],
+        "family": "decision",
+        "phase": "decision",
+        "intent": "close",
+        "envelope": "decision-envelope",
+        "body_template": "decision.decision",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.decision"
+        ],
+        "reference": {
+          "target": "none",
+          "required": false
+        },
+        "outcome_set": "human-choice",
+        "outcome_values": [
+          "close"
+        ]
+      },
+      {
+        "id": "full:pending_approval:human:decision:decision:close",
+        "label": "human decision",
+        "authors": [
+          "human"
+        ],
+        "family": "decision",
+        "phase": "decision",
+        "intent": "close",
+        "envelope": "decision-envelope",
+        "body_template": "decision.decision",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.decision"
+        ],
+        "reference": {
+          "target": "none",
+          "required": false
+        },
+        "outcome_set": "human-choice",
+        "outcome_values": [
+          "close"
+        ]
+      },
+      {
+        "id": "full:reviewing:human:decision:decision:close",
+        "label": "human decision",
+        "authors": [
+          "human"
+        ],
+        "family": "decision",
+        "phase": "decision",
+        "intent": "close",
+        "envelope": "decision-envelope",
+        "body_template": "decision.decision",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.decision"
+        ],
+        "reference": {
+          "target": "none",
+          "required": false
+        },
+        "outcome_set": "human-choice",
+        "outcome_values": [
+          "close"
+        ]
+      },
+      {
+        "id": "full:revising:human:decision:decision:close",
+        "label": "human decision",
+        "authors": [
+          "human"
+        ],
+        "family": "decision",
+        "phase": "decision",
+        "intent": "close",
+        "envelope": "decision-envelope",
+        "body_template": "decision.decision",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.decision"
+        ],
+        "reference": {
+          "target": "none",
+          "required": false
+        },
+        "outcome_set": "human-choice",
+        "outcome_values": [
+          "close"
+        ]
+      },
+      {
+        "id": "direct:closed:human:decision:decision:close",
+        "label": "human decision",
+        "authors": [
+          "human"
+        ],
+        "family": "decision",
+        "phase": "decision",
+        "intent": "close",
+        "envelope": "decision-envelope",
+        "body_template": "decision.decision",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.decision"
+        ],
+        "reference": {
+          "target": "none",
+          "required": false
+        },
+        "outcome_set": "human-choice",
+        "outcome_values": [
+          "close"
+        ]
+      },
+      {
+        "id": "direct:implementing:human:decision:decision:close",
+        "label": "human decision",
+        "authors": [
+          "human"
+        ],
+        "family": "decision",
+        "phase": "decision",
+        "intent": "close",
+        "envelope": "decision-envelope",
+        "body_template": "decision.decision",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.decision"
+        ],
+        "reference": {
+          "target": "none",
+          "required": false
+        },
+        "outcome_set": "human-choice",
+        "outcome_values": [
+          "close"
+        ]
+      },
+      {
+        "id": "direct:pending_approval:human:decision:decision:close",
+        "label": "human decision",
+        "authors": [
+          "human"
+        ],
+        "family": "decision",
+        "phase": "decision",
+        "intent": "close",
+        "envelope": "decision-envelope",
+        "body_template": "decision.decision",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.decision"
+        ],
+        "reference": {
+          "target": "none",
+          "required": false
+        },
+        "outcome_set": "human-choice",
+        "outcome_values": [
+          "close"
+        ]
+      },
+      {
+        "id": "direct:reviewing:human:decision:decision:close",
+        "label": "human decision",
+        "authors": [
+          "human"
+        ],
+        "family": "decision",
+        "phase": "decision",
+        "intent": "close",
+        "envelope": "decision-envelope",
+        "body_template": "decision.decision",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.decision"
+        ],
+        "reference": {
+          "target": "none",
+          "required": false
+        },
+        "outcome_set": "human-choice",
+        "outcome_values": [
+          "close"
+        ]
+      },
+      {
+        "id": "direct:revising:human:decision:decision:close",
+        "label": "human decision",
+        "authors": [
+          "human"
+        ],
+        "family": "decision",
+        "phase": "decision",
+        "intent": "close",
+        "envelope": "decision-envelope",
+        "body_template": "decision.decision",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.decision"
+        ],
+        "reference": {
+          "target": "none",
+          "required": false
+        },
+        "outcome_set": "human-choice",
+        "outcome_values": [
+          "close"
+        ]
+      },
+      {
+        "id": "solo:closed:human:decision:decision:close",
+        "label": "human decision",
+        "authors": [
+          "human"
+        ],
+        "family": "decision",
+        "phase": "decision",
+        "intent": "close",
+        "envelope": "decision-envelope",
+        "body_template": "decision.decision",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.decision"
+        ],
+        "reference": {
+          "target": "none",
+          "required": false
+        },
+        "outcome_set": "human-choice",
+        "outcome_values": [
+          "close"
+        ]
+      },
+      {
+        "id": "solo:implementing:human:decision:decision:close",
+        "label": "human decision",
+        "authors": [
+          "human"
+        ],
+        "family": "decision",
+        "phase": "decision",
+        "intent": "close",
+        "envelope": "decision-envelope",
+        "body_template": "decision.decision",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.decision"
+        ],
+        "reference": {
+          "target": "none",
+          "required": false
+        },
+        "outcome_set": "human-choice",
+        "outcome_values": [
+          "close"
+        ]
+      },
+      {
+        "id": "solo:pending_approval:human:decision:decision:close",
+        "label": "human decision",
+        "authors": [
+          "human"
+        ],
+        "family": "decision",
+        "phase": "decision",
+        "intent": "close",
+        "envelope": "decision-envelope",
+        "body_template": "decision.decision",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.decision"
+        ],
+        "reference": {
+          "target": "none",
+          "required": false
+        },
+        "outcome_set": "human-choice",
+        "outcome_values": [
+          "close"
+        ]
+      },
+      {
+        "id": "design:closed:human:decision:decision:close",
+        "label": "human decision",
+        "authors": [
+          "human"
+        ],
+        "family": "decision",
+        "phase": "decision",
+        "intent": "close",
+        "envelope": "decision-envelope",
+        "body_template": "decision.decision",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.decision"
+        ],
+        "reference": {
+          "target": "none",
+          "required": false
+        },
+        "outcome_set": "human-choice",
+        "outcome_values": [
+          "close"
+        ]
+      },
+      {
+        "id": "design:designing:human:decision:decision:close",
+        "label": "human decision",
+        "authors": [
+          "human"
+        ],
+        "family": "decision",
+        "phase": "decision",
+        "intent": "close",
+        "envelope": "decision-envelope",
+        "body_template": "decision.decision",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.decision"
+        ],
+        "reference": {
+          "target": "none",
+          "required": false
+        },
+        "outcome_set": "human-choice",
+        "outcome_values": [
+          "close"
+        ]
+      },
+      {
+        "id": "design:pending_approval:human:decision:decision:close",
+        "label": "human decision",
+        "authors": [
+          "human"
+        ],
+        "family": "decision",
+        "phase": "decision",
+        "intent": "close",
+        "envelope": "decision-envelope",
+        "body_template": "decision.decision",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.decision"
+        ],
+        "reference": {
+          "target": "none",
+          "required": false
+        },
+        "outcome_set": "human-choice",
+        "outcome_values": [
+          "close"
+        ]
+      },
+      {
+        "id": "design:reviewing:human:decision:decision:close",
+        "label": "human decision",
+        "authors": [
+          "human"
+        ],
+        "family": "decision",
+        "phase": "decision",
+        "intent": "close",
+        "envelope": "decision-envelope",
+        "body_template": "decision.decision",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.decision"
+        ],
+        "reference": {
+          "target": "none",
+          "required": false
+        },
+        "outcome_set": "human-choice",
+        "outcome_values": [
+          "close"
+        ]
+      },
+      {
+        "id": "full:approved:human:decision:decision:close",
+        "label": "human decision",
+        "authors": [
+          "human"
+        ],
+        "family": "decision",
+        "phase": "decision",
+        "intent": "close",
+        "envelope": "decision-envelope",
+        "body_template": "decision.decision",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.decision"
+        ],
+        "reference": {
+          "target": "none",
+          "required": false
+        },
+        "outcome_set": "human-choice",
+        "outcome_values": [
+          "close"
+        ]
+      },
+      {
+        "id": "direct:approved:human:decision:decision:close",
+        "label": "human decision",
+        "authors": [
+          "human"
+        ],
+        "family": "decision",
+        "phase": "decision",
+        "intent": "close",
+        "envelope": "decision-envelope",
+        "body_template": "decision.decision",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.decision"
+        ],
+        "reference": {
+          "target": "none",
+          "required": false
+        },
+        "outcome_set": "human-choice",
+        "outcome_values": [
+          "close"
+        ]
+      },
+      {
+        "id": "solo:approved:human:decision:decision:close",
+        "label": "human decision",
+        "authors": [
+          "human"
+        ],
+        "family": "decision",
+        "phase": "decision",
+        "intent": "close",
+        "envelope": "decision-envelope",
+        "body_template": "decision.decision",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.decision"
+        ],
+        "reference": {
+          "target": "none",
+          "required": false
+        },
+        "outcome_set": "human-choice",
+        "outcome_values": [
+          "close"
+        ]
+      },
+      {
+        "id": "design:approved:human:decision:decision:close",
+        "label": "human decision",
+        "authors": [
+          "human"
+        ],
+        "family": "decision",
+        "phase": "decision",
+        "intent": "close",
+        "envelope": "decision-envelope",
+        "body_template": "decision.decision",
+        "fields": [
+          "payload.summary",
+          "payload.body",
+          "payload.decision"
+        ],
+        "reference": {
+          "target": "none",
+          "required": false
+        },
+        "outcome_set": "human-choice",
+        "outcome_values": [
+          "close"
+        ]
+      }
+    ],
+    "bindings": [
+      {
+        "rule_id": "executor-note-reclaim",
+        "kind": "normal",
+        "forms": [
+          "full:reviewing:executor:note:withdrawal:withdraw",
+          "direct:reviewing:executor:note:withdrawal:withdraw"
+        ],
+        "lifecycle": [
+          "withdrawal",
+          "return"
+        ]
+      },
+      {
+        "rule_id": "ack-note",
+        "kind": "normal",
+        "forms": [
+          "protocol:human:acknowledge"
+        ],
+        "lifecycle": [
+          "clear-warnings"
+        ]
+      },
+      {
+        "rule_id": "ordinary-note",
+        "kind": "normal",
+        "forms": [
+          "protocol:architect:explain",
+          "protocol:architect:repair",
+          "protocol:executor:explain",
+          "protocol:executor:repair",
+          "protocol:reviewer:explain",
+          "protocol:reviewer:repair",
+          "protocol:human:explain",
+          "protocol:human:repair"
+        ],
+        "lifecycle": [
+          "supplement"
+        ]
+      },
+      {
+        "rule_id": "close",
+        "kind": "normal",
+        "forms": [
+          "full:closed:human:decision:decision:close",
+          "full:designing:human:decision:decision:close",
+          "full:implementing:human:decision:decision:close",
+          "full:pending_approval:human:decision:decision:close",
+          "full:reviewing:human:decision:decision:close",
+          "full:revising:human:decision:decision:close",
+          "direct:closed:human:decision:decision:close",
+          "direct:implementing:human:decision:decision:close",
+          "direct:pending_approval:human:decision:decision:close",
+          "direct:reviewing:human:decision:decision:close",
+          "direct:revising:human:decision:decision:close",
+          "solo:closed:human:decision:decision:close",
+          "solo:implementing:human:decision:decision:close",
+          "solo:pending_approval:human:decision:decision:close",
+          "design:closed:human:decision:decision:close",
+          "design:designing:human:decision:decision:close",
+          "design:pending_approval:human:decision:decision:close",
+          "design:reviewing:human:decision:decision:close",
+          "full:approved:human:decision:decision:close",
+          "direct:approved:human:decision:decision:close",
+          "solo:approved:human:decision:decision:close",
+          "design:approved:human:decision:decision:close"
+        ],
+        "lifecycle": [
+          "end",
+          "clear-warnings"
+        ]
+      },
+      {
+        "rule_id": "closed-absorb",
+        "kind": "diagnostic",
+        "forms": [],
+        "lifecycle": []
+      },
+      {
+        "rule_id": "design-review",
+        "kind": "normal",
+        "forms": [
+          "design:designing:architect:design:initial:deliver",
+          "design:designing:architect:design:response:respond"
+        ],
+        "lifecycle": [
+          "delivery"
+        ]
+      },
+      {
+        "rule_id": "design-implement",
+        "kind": "normal",
+        "forms": [
+          "full:designing:architect:design:initial:deliver",
+          "full:designing:architect:design:response:respond"
+        ],
+        "lifecycle": [
+          "delivery"
+        ]
+      },
+      {
+        "rule_id": "reference-design",
+        "kind": "normal",
+        "forms": [
+          "direct:implementing:architect:design:reference:reference",
+          "solo:implementing:architect:design:reference:reference"
+        ],
+        "lifecycle": [
+          "reference"
+        ]
+      },
+      {
+        "rule_id": "code-review",
+        "kind": "normal",
+        "forms": [
+          "full:implementing:executor:code_changes:initial:deliver",
+          "direct:implementing:executor:code_changes:initial:deliver"
+        ],
+        "lifecycle": [
+          "delivery"
+        ]
+      },
+      {
+        "rule_id": "solo-code-approval",
+        "kind": "normal",
+        "forms": [
+          "solo:implementing:executor:code_changes:initial:deliver"
+        ],
+        "lifecycle": [
+          "delivery"
+        ]
+      },
+      {
+        "rule_id": "review-approval",
+        "kind": "normal",
+        "forms": [
+          "full:reviewing:reviewer:review:evaluation:evaluate",
+          "direct:reviewing:reviewer:review:evaluation:evaluate",
+          "design:reviewing:reviewer:review:evaluation:evaluate"
+        ],
+        "lifecycle": [
+          "evaluation"
+        ]
+      },
+      {
+        "rule_id": "review-fail-code",
+        "kind": "normal",
+        "forms": [
+          "full:reviewing:reviewer:review:evaluation:evaluate",
+          "direct:reviewing:reviewer:review:evaluation:evaluate"
+        ],
+        "lifecycle": [
+          "evaluation",
+          "return"
+        ]
+      },
+      {
+        "rule_id": "review-fail-design",
+        "kind": "normal",
+        "forms": [
+          "full:reviewing:reviewer:review:evaluation:evaluate",
+          "design:reviewing:reviewer:review:evaluation:evaluate"
+        ],
+        "lifecycle": [
+          "evaluation",
+          "return"
+        ]
+      },
+      {
+        "rule_id": "review-human-gate",
+        "kind": "diagnostic",
+        "forms": [
+          "direct:reviewing:reviewer:review:evaluation:evaluate",
+          "design:reviewing:reviewer:review:evaluation:evaluate"
+        ],
+        "lifecycle": [
+          "evaluation"
+        ]
+      },
+      {
+        "rule_id": "invalid-review",
+        "kind": "diagnostic",
+        "forms": [],
+        "lifecycle": []
+      },
+      {
+        "rule_id": "revision-review",
+        "kind": "normal",
+        "forms": [
+          "full:revising:executor:revision:response:respond",
+          "direct:revising:executor:revision:response:respond"
+        ],
+        "lifecycle": [
+          "delivery"
+        ]
+      },
+      {
+        "rule_id": "full-initial-revision",
+        "kind": "normal",
+        "forms": [
+          "full:implementing:executor:revision:response:respond"
+        ],
+        "lifecycle": [
+          "delivery"
+        ]
+      },
+      {
+        "rule_id": "solo-revision-approval",
+        "kind": "normal",
+        "forms": [
+          "solo:implementing:executor:revision:response:respond"
+        ],
+        "lifecycle": [
+          "delivery"
+        ]
+      },
+      {
+        "rule_id": "approve",
+        "kind": "normal",
+        "forms": [
+          "full:pending_approval:human:decision:decision:decide",
+          "direct:pending_approval:human:decision:decision:decide",
+          "solo:pending_approval:human:decision:decision:decide",
+          "design:pending_approval:human:decision:decision:decide"
+        ],
+        "lifecycle": [
+          "end"
+        ]
+      },
+      {
+        "rule_id": "reject-revise",
+        "kind": "normal",
+        "forms": [
+          "full:pending_approval:human:decision:decision:decide",
+          "direct:pending_approval:human:decision:decision:decide"
+        ],
+        "lifecycle": [
+          "return"
+        ]
+      },
+      {
+        "rule_id": "reject-redesign",
+        "kind": "normal",
+        "forms": [
+          "design:pending_approval:human:decision:decision:decide"
+        ],
+        "lifecycle": [
+          "return"
+        ]
+      },
+      {
+        "rule_id": "reject-implement",
+        "kind": "normal",
+        "forms": [
+          "solo:pending_approval:human:decision:decision:decide"
+        ],
+        "lifecycle": [
+          "return"
+        ]
+      },
+      {
+        "rule_id": "out-of-table",
+        "kind": "diagnostic",
+        "forms": [],
+        "lifecycle": []
+      }
+    ],
+    "dependencies": [],
+    "flows": [
+      {
+        "id": "full",
+        "start": "designing",
+        "exception_gate": "pending_approval",
+        "closed": "closed"
+      },
+      {
+        "id": "direct",
+        "start": "implementing",
+        "exception_gate": "pending_approval",
+        "closed": "closed"
+      },
+      {
+        "id": "solo",
+        "start": "implementing",
+        "exception_gate": "pending_approval",
+        "closed": "closed"
+      },
+      {
+        "id": "design",
+        "start": "designing",
+        "exception_gate": "pending_approval",
+        "closed": "closed"
+      }
+    ],
+    "positions": [
+      {
+        "flow": "full",
+        "position": "closed",
+        "node": {
+          "kind": "closed"
+        },
+        "delivery_sources": [],
+        "review_ancestors": []
+      },
+      {
+        "flow": "full",
+        "position": "designing",
+        "node": {
+          "kind": "work",
+          "role": "architect",
+          "deliver": [
+            "design"
+          ],
+          "next": "implementing"
+        },
+        "delivery_sources": [],
+        "review_ancestors": []
+      },
+      {
+        "flow": "full",
+        "position": "implementing",
+        "node": {
+          "kind": "work",
+          "role": "executor",
+          "deliver": [
+            "code_changes",
+            "revision"
+          ],
+          "next": "reviewing"
+        },
+        "delivery_sources": [],
+        "review_ancestors": []
+      },
+      {
+        "flow": "full",
+        "position": "pending_approval",
+        "node": {
+          "kind": "gate",
+          "approve": "approved",
+          "reject": "revising"
+        },
+        "delivery_sources": [],
+        "review_ancestors": []
+      },
+      {
+        "flow": "full",
+        "position": "reviewing",
+        "node": {
+          "kind": "review",
+          "role": "reviewer",
+          "after": [
+            "implementing",
+            "revising"
+          ],
+          "review_of": "delivery",
+          "read_reviews": [],
+          "outcomes": {
+            "pass": "pending_approval",
+            "blocked_external": "pending_approval",
+            "fail_code": "revising",
+            "fail_design": "designing"
+          },
+          "withdraw": {
+            "role": "executor",
+            "to": "revising"
+          }
+        },
+        "delivery_sources": [
+          "implementing",
+          "revising"
+        ],
+        "review_ancestors": []
+      },
+      {
+        "flow": "full",
+        "position": "revising",
+        "node": {
+          "kind": "work",
+          "role": "executor",
+          "deliver": [
+            "revision"
+          ],
+          "next": "reviewing"
+        },
+        "delivery_sources": [],
+        "review_ancestors": []
+      },
+      {
+        "flow": "direct",
+        "position": "closed",
+        "node": {
+          "kind": "closed"
+        },
+        "delivery_sources": [],
+        "review_ancestors": []
+      },
+      {
+        "flow": "direct",
+        "position": "implementing",
+        "node": {
+          "kind": "work",
+          "role": "executor",
+          "deliver": [
+            "code_changes"
+          ],
+          "next": "reviewing",
+          "references": [
+            {
+              "role": "architect",
+              "deliver": "design"
+            }
+          ]
+        },
+        "delivery_sources": [],
+        "review_ancestors": []
+      },
+      {
+        "flow": "direct",
+        "position": "pending_approval",
+        "node": {
+          "kind": "gate",
+          "approve": "approved",
+          "reject": "revising"
+        },
+        "delivery_sources": [],
+        "review_ancestors": []
+      },
+      {
+        "flow": "direct",
+        "position": "reviewing",
+        "node": {
+          "kind": "review",
+          "role": "reviewer",
+          "after": [
+            "implementing",
+            "revising"
+          ],
+          "review_of": "delivery",
+          "read_reviews": [],
+          "outcomes": {
+            "pass": "pending_approval",
+            "blocked_external": "pending_approval",
+            "fail_code": "revising",
+            "fail_design": {
+              "human": "pending_approval"
+            }
+          },
+          "withdraw": {
+            "role": "executor",
+            "to": "revising"
+          }
+        },
+        "delivery_sources": [
+          "implementing",
+          "revising"
+        ],
+        "review_ancestors": []
+      },
+      {
+        "flow": "direct",
+        "position": "revising",
+        "node": {
+          "kind": "work",
+          "role": "executor",
+          "deliver": [
+            "revision"
+          ],
+          "next": "reviewing"
+        },
+        "delivery_sources": [],
+        "review_ancestors": []
+      },
+      {
+        "flow": "solo",
+        "position": "closed",
+        "node": {
+          "kind": "closed"
+        },
+        "delivery_sources": [],
+        "review_ancestors": []
+      },
+      {
+        "flow": "solo",
+        "position": "implementing",
+        "node": {
+          "kind": "work",
+          "role": "executor",
+          "deliver": [
+            "code_changes",
+            "revision"
+          ],
+          "next": "pending_approval",
+          "references": [
+            {
+              "role": "architect",
+              "deliver": "design"
+            }
+          ]
+        },
+        "delivery_sources": [],
+        "review_ancestors": []
+      },
+      {
+        "flow": "solo",
+        "position": "pending_approval",
+        "node": {
+          "kind": "gate",
+          "approve": "approved",
+          "reject": "implementing"
+        },
+        "delivery_sources": [],
+        "review_ancestors": []
+      },
+      {
+        "flow": "design",
+        "position": "closed",
+        "node": {
+          "kind": "closed"
+        },
+        "delivery_sources": [],
+        "review_ancestors": []
+      },
+      {
+        "flow": "design",
+        "position": "designing",
+        "node": {
+          "kind": "work",
+          "role": "architect",
+          "deliver": [
+            "design"
+          ],
+          "next": "reviewing"
+        },
+        "delivery_sources": [],
+        "review_ancestors": []
+      },
+      {
+        "flow": "design",
+        "position": "pending_approval",
+        "node": {
+          "kind": "gate",
+          "approve": "approved",
+          "reject": "designing"
+        },
+        "delivery_sources": [],
+        "review_ancestors": []
+      },
+      {
+        "flow": "design",
+        "position": "reviewing",
+        "node": {
+          "kind": "review",
+          "role": "reviewer",
+          "after": [
+            "designing"
+          ],
+          "review_of": "delivery",
+          "read_reviews": [],
+          "outcomes": {
+            "pass": "pending_approval",
+            "blocked_external": "pending_approval",
+            "fail_code": {
+              "human": "pending_approval"
+            },
+            "fail_design": "designing"
+          }
+        },
+        "delivery_sources": [
+          "designing"
+        ],
+        "review_ancestors": []
+      },
+      {
+        "flow": "full",
+        "position": "approved",
+        "node": {
+          "kind": "accepted"
+        },
+        "delivery_sources": [],
+        "review_ancestors": []
+      },
+      {
+        "flow": "direct",
+        "position": "approved",
+        "node": {
+          "kind": "accepted"
+        },
+        "delivery_sources": [],
+        "review_ancestors": []
+      },
+      {
+        "flow": "solo",
+        "position": "approved",
+        "node": {
+          "kind": "accepted"
+        },
+        "delivery_sources": [],
+        "review_ancestors": []
+      },
+      {
+        "flow": "design",
+        "position": "approved",
+        "node": {
+          "kind": "accepted"
+        },
+        "delivery_sources": [],
+        "review_ancestors": []
+      }
+    ],
+    "form_positions": {
+      "full:designing:architect:design:initial:deliver": {
+        "flow": "full",
+        "position": "designing"
+      },
+      "full:designing:architect:design:response:respond": {
+        "flow": "full",
+        "position": "designing"
+      },
+      "full:implementing:executor:code_changes:initial:deliver": {
+        "flow": "full",
+        "position": "implementing"
+      },
+      "full:implementing:executor:revision:response:respond": {
+        "flow": "full",
+        "position": "implementing"
+      },
+      "full:pending_approval:human:decision:decision:decide": {
+        "flow": "full",
+        "position": "pending_approval"
+      },
+      "full:reviewing:reviewer:review:evaluation:evaluate": {
+        "flow": "full",
+        "position": "reviewing"
+      },
+      "full:reviewing:executor:note:withdrawal:withdraw": {
+        "flow": "full",
+        "position": "reviewing"
+      },
+      "full:revising:executor:revision:response:respond": {
+        "flow": "full",
+        "position": "revising"
+      },
+      "direct:implementing:executor:code_changes:initial:deliver": {
+        "flow": "direct",
+        "position": "implementing"
+      },
+      "direct:implementing:architect:design:reference:reference": {
+        "flow": "direct",
+        "position": "implementing"
+      },
+      "direct:pending_approval:human:decision:decision:decide": {
+        "flow": "direct",
+        "position": "pending_approval"
+      },
+      "direct:reviewing:reviewer:review:evaluation:evaluate": {
+        "flow": "direct",
+        "position": "reviewing"
+      },
+      "direct:reviewing:executor:note:withdrawal:withdraw": {
+        "flow": "direct",
+        "position": "reviewing"
+      },
+      "direct:revising:executor:revision:response:respond": {
+        "flow": "direct",
+        "position": "revising"
+      },
+      "solo:implementing:executor:code_changes:initial:deliver": {
+        "flow": "solo",
+        "position": "implementing"
+      },
+      "solo:implementing:executor:revision:response:respond": {
+        "flow": "solo",
+        "position": "implementing"
+      },
+      "solo:implementing:architect:design:reference:reference": {
+        "flow": "solo",
+        "position": "implementing"
+      },
+      "solo:pending_approval:human:decision:decision:decide": {
+        "flow": "solo",
+        "position": "pending_approval"
+      },
+      "design:designing:architect:design:initial:deliver": {
+        "flow": "design",
+        "position": "designing"
+      },
+      "design:designing:architect:design:response:respond": {
+        "flow": "design",
+        "position": "designing"
+      },
+      "design:pending_approval:human:decision:decision:decide": {
+        "flow": "design",
+        "position": "pending_approval"
+      },
+      "design:reviewing:reviewer:review:evaluation:evaluate": {
+        "flow": "design",
+        "position": "reviewing"
+      },
+      "full:closed:human:decision:decision:close": {
+        "flow": "full",
+        "position": "closed"
+      },
+      "full:designing:human:decision:decision:close": {
+        "flow": "full",
+        "position": "designing"
+      },
+      "full:implementing:human:decision:decision:close": {
+        "flow": "full",
+        "position": "implementing"
+      },
+      "full:pending_approval:human:decision:decision:close": {
+        "flow": "full",
+        "position": "pending_approval"
+      },
+      "full:reviewing:human:decision:decision:close": {
+        "flow": "full",
+        "position": "reviewing"
+      },
+      "full:revising:human:decision:decision:close": {
+        "flow": "full",
+        "position": "revising"
+      },
+      "direct:closed:human:decision:decision:close": {
+        "flow": "direct",
+        "position": "closed"
+      },
+      "direct:implementing:human:decision:decision:close": {
+        "flow": "direct",
+        "position": "implementing"
+      },
+      "direct:pending_approval:human:decision:decision:close": {
+        "flow": "direct",
+        "position": "pending_approval"
+      },
+      "direct:reviewing:human:decision:decision:close": {
+        "flow": "direct",
+        "position": "reviewing"
+      },
+      "direct:revising:human:decision:decision:close": {
+        "flow": "direct",
+        "position": "revising"
+      },
+      "solo:closed:human:decision:decision:close": {
+        "flow": "solo",
+        "position": "closed"
+      },
+      "solo:implementing:human:decision:decision:close": {
+        "flow": "solo",
+        "position": "implementing"
+      },
+      "solo:pending_approval:human:decision:decision:close": {
+        "flow": "solo",
+        "position": "pending_approval"
+      },
+      "design:closed:human:decision:decision:close": {
+        "flow": "design",
+        "position": "closed"
+      },
+      "design:designing:human:decision:decision:close": {
+        "flow": "design",
+        "position": "designing"
+      },
+      "design:pending_approval:human:decision:decision:close": {
+        "flow": "design",
+        "position": "pending_approval"
+      },
+      "design:reviewing:human:decision:decision:close": {
+        "flow": "design",
+        "position": "reviewing"
+      },
+      "full:approved:human:decision:decision:close": {
+        "flow": "full",
+        "position": "approved"
+      },
+      "direct:approved:human:decision:decision:close": {
+        "flow": "direct",
+        "position": "approved"
+      },
+      "solo:approved:human:decision:decision:close": {
+        "flow": "solo",
+        "position": "approved"
+      },
+      "design:approved:human:decision:decision:close": {
+        "flow": "design",
+        "position": "approved"
+      }
+    },
+    "actions": [
+      {
+        "id": "full:designing:architect:design:initial:deliver:",
+        "form": "full:designing:architect:design:initial:deliver",
+        "flow": "full",
+        "position": "designing",
+        "role": "architect",
+        "rule_id": "design-implement",
+        "to": "implementing",
+        "route": "normal"
+      },
+      {
+        "id": "full:designing:architect:design:response:respond:",
+        "form": "full:designing:architect:design:response:respond",
+        "flow": "full",
+        "position": "designing",
+        "role": "architect",
+        "rule_id": "design-implement",
+        "to": "implementing",
+        "route": "normal"
+      },
+      {
+        "id": "full:implementing:executor:code_changes:initial:deliver:",
+        "form": "full:implementing:executor:code_changes:initial:deliver",
+        "flow": "full",
+        "position": "implementing",
+        "role": "executor",
+        "rule_id": "code-review",
+        "to": "reviewing",
+        "route": "normal"
+      },
+      {
+        "id": "full:implementing:executor:revision:response:respond:",
+        "form": "full:implementing:executor:revision:response:respond",
+        "flow": "full",
+        "position": "implementing",
+        "role": "executor",
+        "rule_id": "full-initial-revision",
+        "to": "reviewing",
+        "route": "normal"
+      },
+      {
+        "id": "full:pending_approval:human:decision:decision:decide:approve",
+        "form": "full:pending_approval:human:decision:decision:decide",
+        "flow": "full",
+        "position": "pending_approval",
+        "role": "human",
+        "rule_id": "approve",
+        "to": "approved",
+        "route": "normal",
+        "outcome": "approve"
+      },
+      {
+        "id": "full:pending_approval:human:decision:decision:decide:reject",
+        "form": "full:pending_approval:human:decision:decision:decide",
+        "flow": "full",
+        "position": "pending_approval",
+        "role": "human",
+        "rule_id": "reject-revise",
+        "to": "revising",
+        "route": "normal",
+        "outcome": "reject"
+      },
+      {
+        "id": "full:reviewing:reviewer:review:evaluation:evaluate:pass",
+        "form": "full:reviewing:reviewer:review:evaluation:evaluate",
+        "flow": "full",
+        "position": "reviewing",
+        "role": "reviewer",
+        "rule_id": "review-approval",
+        "to": "pending_approval",
+        "route": "normal",
+        "outcome": "pass"
+      },
+      {
+        "id": "full:reviewing:reviewer:review:evaluation:evaluate:blocked_external",
+        "form": "full:reviewing:reviewer:review:evaluation:evaluate",
+        "flow": "full",
+        "position": "reviewing",
+        "role": "reviewer",
+        "rule_id": "review-approval",
+        "to": "pending_approval",
+        "route": "normal",
+        "outcome": "blocked_external"
+      },
+      {
+        "id": "full:reviewing:reviewer:review:evaluation:evaluate:fail_code",
+        "form": "full:reviewing:reviewer:review:evaluation:evaluate",
+        "flow": "full",
+        "position": "reviewing",
+        "role": "reviewer",
+        "rule_id": "review-fail-code",
+        "to": "revising",
+        "route": "normal",
+        "outcome": "fail_code"
+      },
+      {
+        "id": "full:reviewing:reviewer:review:evaluation:evaluate:fail_design",
+        "form": "full:reviewing:reviewer:review:evaluation:evaluate",
+        "flow": "full",
+        "position": "reviewing",
+        "role": "reviewer",
+        "rule_id": "review-fail-design",
+        "to": "designing",
+        "route": "normal",
+        "outcome": "fail_design"
+      },
+      {
+        "id": "full:reviewing:executor:note:withdrawal:withdraw:",
+        "form": "full:reviewing:executor:note:withdrawal:withdraw",
+        "flow": "full",
+        "position": "reviewing",
+        "role": "executor",
+        "rule_id": "executor-note-reclaim",
+        "to": "revising",
+        "route": "normal"
+      },
+      {
+        "id": "full:revising:executor:revision:response:respond:",
+        "form": "full:revising:executor:revision:response:respond",
+        "flow": "full",
+        "position": "revising",
+        "role": "executor",
+        "rule_id": "revision-review",
+        "to": "reviewing",
+        "route": "normal"
+      },
+      {
+        "id": "direct:implementing:executor:code_changes:initial:deliver:",
+        "form": "direct:implementing:executor:code_changes:initial:deliver",
+        "flow": "direct",
+        "position": "implementing",
+        "role": "executor",
+        "rule_id": "code-review",
+        "to": "reviewing",
+        "route": "normal"
+      },
+      {
+        "id": "direct:implementing:architect:design:reference:reference:",
+        "form": "direct:implementing:architect:design:reference:reference",
+        "flow": "direct",
+        "position": "implementing",
+        "role": "architect",
+        "rule_id": "reference-design",
+        "to": "implementing",
+        "route": "normal"
+      },
+      {
+        "id": "direct:pending_approval:human:decision:decision:decide:approve",
+        "form": "direct:pending_approval:human:decision:decision:decide",
+        "flow": "direct",
+        "position": "pending_approval",
+        "role": "human",
+        "rule_id": "approve",
+        "to": "approved",
+        "route": "normal",
+        "outcome": "approve"
+      },
+      {
+        "id": "direct:pending_approval:human:decision:decision:decide:reject",
+        "form": "direct:pending_approval:human:decision:decision:decide",
+        "flow": "direct",
+        "position": "pending_approval",
+        "role": "human",
+        "rule_id": "reject-revise",
+        "to": "revising",
+        "route": "normal",
+        "outcome": "reject"
+      },
+      {
+        "id": "direct:reviewing:reviewer:review:evaluation:evaluate:pass",
+        "form": "direct:reviewing:reviewer:review:evaluation:evaluate",
+        "flow": "direct",
+        "position": "reviewing",
+        "role": "reviewer",
+        "rule_id": "review-approval",
+        "to": "pending_approval",
+        "route": "normal",
+        "outcome": "pass"
+      },
+      {
+        "id": "direct:reviewing:reviewer:review:evaluation:evaluate:blocked_external",
+        "form": "direct:reviewing:reviewer:review:evaluation:evaluate",
+        "flow": "direct",
+        "position": "reviewing",
+        "role": "reviewer",
+        "rule_id": "review-approval",
+        "to": "pending_approval",
+        "route": "normal",
+        "outcome": "blocked_external"
+      },
+      {
+        "id": "direct:reviewing:reviewer:review:evaluation:evaluate:fail_code",
+        "form": "direct:reviewing:reviewer:review:evaluation:evaluate",
+        "flow": "direct",
+        "position": "reviewing",
+        "role": "reviewer",
+        "rule_id": "review-fail-code",
+        "to": "revising",
+        "route": "normal",
+        "outcome": "fail_code"
+      },
+      {
+        "id": "direct:reviewing:reviewer:review:evaluation:evaluate:fail_design",
+        "form": "direct:reviewing:reviewer:review:evaluation:evaluate",
+        "flow": "direct",
+        "position": "reviewing",
+        "role": "reviewer",
+        "rule_id": "review-human-gate",
+        "to": "pending_approval",
+        "route": "human",
+        "outcome": "fail_design"
+      },
+      {
+        "id": "direct:reviewing:executor:note:withdrawal:withdraw:",
+        "form": "direct:reviewing:executor:note:withdrawal:withdraw",
+        "flow": "direct",
+        "position": "reviewing",
+        "role": "executor",
+        "rule_id": "executor-note-reclaim",
+        "to": "revising",
+        "route": "normal"
+      },
+      {
+        "id": "direct:revising:executor:revision:response:respond:",
+        "form": "direct:revising:executor:revision:response:respond",
+        "flow": "direct",
+        "position": "revising",
+        "role": "executor",
+        "rule_id": "revision-review",
+        "to": "reviewing",
+        "route": "normal"
+      },
+      {
+        "id": "solo:implementing:executor:code_changes:initial:deliver:",
+        "form": "solo:implementing:executor:code_changes:initial:deliver",
+        "flow": "solo",
+        "position": "implementing",
+        "role": "executor",
+        "rule_id": "solo-code-approval",
+        "to": "pending_approval",
+        "route": "normal"
+      },
+      {
+        "id": "solo:implementing:executor:revision:response:respond:",
+        "form": "solo:implementing:executor:revision:response:respond",
+        "flow": "solo",
+        "position": "implementing",
+        "role": "executor",
+        "rule_id": "solo-revision-approval",
+        "to": "pending_approval",
+        "route": "normal"
+      },
+      {
+        "id": "solo:implementing:architect:design:reference:reference:",
+        "form": "solo:implementing:architect:design:reference:reference",
+        "flow": "solo",
+        "position": "implementing",
+        "role": "architect",
+        "rule_id": "reference-design",
+        "to": "implementing",
+        "route": "normal"
+      },
+      {
+        "id": "solo:pending_approval:human:decision:decision:decide:approve",
+        "form": "solo:pending_approval:human:decision:decision:decide",
+        "flow": "solo",
+        "position": "pending_approval",
+        "role": "human",
+        "rule_id": "approve",
+        "to": "approved",
+        "route": "normal",
+        "outcome": "approve"
+      },
+      {
+        "id": "solo:pending_approval:human:decision:decision:decide:reject",
+        "form": "solo:pending_approval:human:decision:decision:decide",
+        "flow": "solo",
+        "position": "pending_approval",
+        "role": "human",
+        "rule_id": "reject-implement",
+        "to": "implementing",
+        "route": "normal",
+        "outcome": "reject"
+      },
+      {
+        "id": "design:designing:architect:design:initial:deliver:",
+        "form": "design:designing:architect:design:initial:deliver",
+        "flow": "design",
+        "position": "designing",
+        "role": "architect",
+        "rule_id": "design-review",
+        "to": "reviewing",
+        "route": "normal"
+      },
+      {
+        "id": "design:designing:architect:design:response:respond:",
+        "form": "design:designing:architect:design:response:respond",
+        "flow": "design",
+        "position": "designing",
+        "role": "architect",
+        "rule_id": "design-review",
+        "to": "reviewing",
+        "route": "normal"
+      },
+      {
+        "id": "design:pending_approval:human:decision:decision:decide:approve",
+        "form": "design:pending_approval:human:decision:decision:decide",
+        "flow": "design",
+        "position": "pending_approval",
+        "role": "human",
+        "rule_id": "approve",
+        "to": "approved",
+        "route": "normal",
+        "outcome": "approve"
+      },
+      {
+        "id": "design:pending_approval:human:decision:decision:decide:reject",
+        "form": "design:pending_approval:human:decision:decision:decide",
+        "flow": "design",
+        "position": "pending_approval",
+        "role": "human",
+        "rule_id": "reject-redesign",
+        "to": "designing",
+        "route": "normal",
+        "outcome": "reject"
+      },
+      {
+        "id": "design:reviewing:reviewer:review:evaluation:evaluate:pass",
+        "form": "design:reviewing:reviewer:review:evaluation:evaluate",
+        "flow": "design",
+        "position": "reviewing",
+        "role": "reviewer",
+        "rule_id": "review-approval",
+        "to": "pending_approval",
+        "route": "normal",
+        "outcome": "pass"
+      },
+      {
+        "id": "design:reviewing:reviewer:review:evaluation:evaluate:blocked_external",
+        "form": "design:reviewing:reviewer:review:evaluation:evaluate",
+        "flow": "design",
+        "position": "reviewing",
+        "role": "reviewer",
+        "rule_id": "review-approval",
+        "to": "pending_approval",
+        "route": "normal",
+        "outcome": "blocked_external"
+      },
+      {
+        "id": "design:reviewing:reviewer:review:evaluation:evaluate:fail_code",
+        "form": "design:reviewing:reviewer:review:evaluation:evaluate",
+        "flow": "design",
+        "position": "reviewing",
+        "role": "reviewer",
+        "rule_id": "review-human-gate",
+        "to": "pending_approval",
+        "route": "human",
+        "outcome": "fail_code"
+      },
+      {
+        "id": "design:reviewing:reviewer:review:evaluation:evaluate:fail_design",
+        "form": "design:reviewing:reviewer:review:evaluation:evaluate",
+        "flow": "design",
+        "position": "reviewing",
+        "role": "reviewer",
+        "rule_id": "review-fail-design",
+        "to": "designing",
+        "route": "normal",
+        "outcome": "fail_design"
+      },
+      {
+        "id": "full:closed:human:decision:decision:close:close",
+        "form": "full:closed:human:decision:decision:close",
+        "flow": "full",
+        "position": "closed",
+        "role": "human",
+        "rule_id": "close",
+        "to": "closed",
+        "route": "normal",
+        "outcome": "close"
+      },
+      {
+        "id": "full:designing:human:decision:decision:close:close",
+        "form": "full:designing:human:decision:decision:close",
+        "flow": "full",
+        "position": "designing",
+        "role": "human",
+        "rule_id": "close",
+        "to": "closed",
+        "route": "normal",
+        "outcome": "close"
+      },
+      {
+        "id": "full:implementing:human:decision:decision:close:close",
+        "form": "full:implementing:human:decision:decision:close",
+        "flow": "full",
+        "position": "implementing",
+        "role": "human",
+        "rule_id": "close",
+        "to": "closed",
+        "route": "normal",
+        "outcome": "close"
+      },
+      {
+        "id": "full:pending_approval:human:decision:decision:close:close",
+        "form": "full:pending_approval:human:decision:decision:close",
+        "flow": "full",
+        "position": "pending_approval",
+        "role": "human",
+        "rule_id": "close",
+        "to": "closed",
+        "route": "normal",
+        "outcome": "close"
+      },
+      {
+        "id": "full:reviewing:human:decision:decision:close:close",
+        "form": "full:reviewing:human:decision:decision:close",
+        "flow": "full",
+        "position": "reviewing",
+        "role": "human",
+        "rule_id": "close",
+        "to": "closed",
+        "route": "normal",
+        "outcome": "close"
+      },
+      {
+        "id": "full:revising:human:decision:decision:close:close",
+        "form": "full:revising:human:decision:decision:close",
+        "flow": "full",
+        "position": "revising",
+        "role": "human",
+        "rule_id": "close",
+        "to": "closed",
+        "route": "normal",
+        "outcome": "close"
+      },
+      {
+        "id": "direct:closed:human:decision:decision:close:close",
+        "form": "direct:closed:human:decision:decision:close",
+        "flow": "direct",
+        "position": "closed",
+        "role": "human",
+        "rule_id": "close",
+        "to": "closed",
+        "route": "normal",
+        "outcome": "close"
+      },
+      {
+        "id": "direct:implementing:human:decision:decision:close:close",
+        "form": "direct:implementing:human:decision:decision:close",
+        "flow": "direct",
+        "position": "implementing",
+        "role": "human",
+        "rule_id": "close",
+        "to": "closed",
+        "route": "normal",
+        "outcome": "close"
+      },
+      {
+        "id": "direct:pending_approval:human:decision:decision:close:close",
+        "form": "direct:pending_approval:human:decision:decision:close",
+        "flow": "direct",
+        "position": "pending_approval",
+        "role": "human",
+        "rule_id": "close",
+        "to": "closed",
+        "route": "normal",
+        "outcome": "close"
+      },
+      {
+        "id": "direct:reviewing:human:decision:decision:close:close",
+        "form": "direct:reviewing:human:decision:decision:close",
+        "flow": "direct",
+        "position": "reviewing",
+        "role": "human",
+        "rule_id": "close",
+        "to": "closed",
+        "route": "normal",
+        "outcome": "close"
+      },
+      {
+        "id": "direct:revising:human:decision:decision:close:close",
+        "form": "direct:revising:human:decision:decision:close",
+        "flow": "direct",
+        "position": "revising",
+        "role": "human",
+        "rule_id": "close",
+        "to": "closed",
+        "route": "normal",
+        "outcome": "close"
+      },
+      {
+        "id": "solo:closed:human:decision:decision:close:close",
+        "form": "solo:closed:human:decision:decision:close",
+        "flow": "solo",
+        "position": "closed",
+        "role": "human",
+        "rule_id": "close",
+        "to": "closed",
+        "route": "normal",
+        "outcome": "close"
+      },
+      {
+        "id": "solo:implementing:human:decision:decision:close:close",
+        "form": "solo:implementing:human:decision:decision:close",
+        "flow": "solo",
+        "position": "implementing",
+        "role": "human",
+        "rule_id": "close",
+        "to": "closed",
+        "route": "normal",
+        "outcome": "close"
+      },
+      {
+        "id": "solo:pending_approval:human:decision:decision:close:close",
+        "form": "solo:pending_approval:human:decision:decision:close",
+        "flow": "solo",
+        "position": "pending_approval",
+        "role": "human",
+        "rule_id": "close",
+        "to": "closed",
+        "route": "normal",
+        "outcome": "close"
+      },
+      {
+        "id": "design:closed:human:decision:decision:close:close",
+        "form": "design:closed:human:decision:decision:close",
+        "flow": "design",
+        "position": "closed",
+        "role": "human",
+        "rule_id": "close",
+        "to": "closed",
+        "route": "normal",
+        "outcome": "close"
+      },
+      {
+        "id": "design:designing:human:decision:decision:close:close",
+        "form": "design:designing:human:decision:decision:close",
+        "flow": "design",
+        "position": "designing",
+        "role": "human",
+        "rule_id": "close",
+        "to": "closed",
+        "route": "normal",
+        "outcome": "close"
+      },
+      {
+        "id": "design:pending_approval:human:decision:decision:close:close",
+        "form": "design:pending_approval:human:decision:decision:close",
+        "flow": "design",
+        "position": "pending_approval",
+        "role": "human",
+        "rule_id": "close",
+        "to": "closed",
+        "route": "normal",
+        "outcome": "close"
+      },
+      {
+        "id": "design:reviewing:human:decision:decision:close:close",
+        "form": "design:reviewing:human:decision:decision:close",
+        "flow": "design",
+        "position": "reviewing",
+        "role": "human",
+        "rule_id": "close",
+        "to": "closed",
+        "route": "normal",
+        "outcome": "close"
+      },
+      {
+        "id": "full:approved:human:decision:decision:close:close",
+        "form": "full:approved:human:decision:decision:close",
+        "flow": "full",
+        "position": "approved",
+        "role": "human",
+        "rule_id": "close",
+        "to": "closed",
+        "outcome": "close",
+        "route": "normal"
+      },
+      {
+        "id": "direct:approved:human:decision:decision:close:close",
+        "form": "direct:approved:human:decision:decision:close",
+        "flow": "direct",
+        "position": "approved",
+        "role": "human",
+        "rule_id": "close",
+        "to": "closed",
+        "outcome": "close",
+        "route": "normal"
+      },
+      {
+        "id": "solo:approved:human:decision:decision:close:close",
+        "form": "solo:approved:human:decision:decision:close",
+        "flow": "solo",
+        "position": "approved",
+        "role": "human",
+        "rule_id": "close",
+        "to": "closed",
+        "outcome": "close",
+        "route": "normal"
+      },
+      {
+        "id": "design:approved:human:decision:decision:close:close",
+        "form": "design:approved:human:decision:decision:close",
+        "flow": "design",
+        "position": "approved",
+        "role": "human",
+        "rule_id": "close",
+        "to": "closed",
+        "outcome": "close",
+        "route": "normal"
+      }
+    ]
+  },
+  "ruleEffects": {
+    "executor-note-reclaim": [
+      {
+        "flow": "full",
+        "position": "reviewing",
+        "to": "revising",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false,
+        "review": {
+          "after": [
+            "implementing",
+            "revising"
+          ],
+          "review_of": "delivery",
+          "read_reviews": [],
+          "outcomes": {
+            "pass": "pending_approval",
+            "blocked_external": "pending_approval",
+            "fail_code": "revising",
+            "fail_design": "designing"
+          }
+        }
+      },
+      {
+        "flow": "direct",
+        "position": "reviewing",
+        "to": "revising",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false,
+        "review": {
+          "after": [
+            "implementing",
+            "revising"
+          ],
+          "review_of": "delivery",
+          "read_reviews": [],
+          "outcomes": {
+            "pass": "pending_approval",
+            "blocked_external": "pending_approval",
+            "fail_code": "revising",
+            "fail_design": {
+              "human": "pending_approval"
+            }
+          }
+        }
+      },
+      {
+        "flow": "solo",
+        "position": "reviewing",
+        "to": "revising",
+        "normal": false,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false,
+        "dormant": true
+      }
+    ],
+    "ack-note": [
+      {
+        "flow": "full",
+        "position": "closed",
+        "to": "closed",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "full",
+        "position": "designing",
+        "to": "designing",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "full",
+        "position": "implementing",
+        "to": "implementing",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "full",
+        "position": "pending_approval",
+        "to": "pending_approval",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "full",
+        "position": "reviewing",
+        "to": "reviewing",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "full",
+        "position": "revising",
+        "to": "revising",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "direct",
+        "position": "closed",
+        "to": "closed",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "direct",
+        "position": "implementing",
+        "to": "implementing",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "direct",
+        "position": "pending_approval",
+        "to": "pending_approval",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "direct",
+        "position": "reviewing",
+        "to": "reviewing",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "direct",
+        "position": "revising",
+        "to": "revising",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "solo",
+        "position": "closed",
+        "to": "closed",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "solo",
+        "position": "implementing",
+        "to": "implementing",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "solo",
+        "position": "pending_approval",
+        "to": "pending_approval",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "design",
+        "position": "closed",
+        "to": "closed",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "design",
+        "position": "designing",
+        "to": "designing",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "design",
+        "position": "pending_approval",
+        "to": "pending_approval",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "design",
+        "position": "reviewing",
+        "to": "reviewing",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "full",
+        "position": "approved",
+        "to": "approved",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "direct",
+        "position": "approved",
+        "to": "approved",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "solo",
+        "position": "approved",
+        "to": "approved",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "design",
+        "position": "approved",
+        "to": "approved",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      }
+    ],
+    "ordinary-note": [
+      {
+        "flow": "full",
+        "position": "closed",
+        "to": "closed",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "full",
+        "position": "designing",
+        "to": "designing",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "full",
+        "position": "implementing",
+        "to": "implementing",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "full",
+        "position": "pending_approval",
+        "to": "pending_approval",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "full",
+        "position": "reviewing",
+        "to": "reviewing",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "full",
+        "position": "revising",
+        "to": "revising",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "direct",
+        "position": "closed",
+        "to": "closed",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "direct",
+        "position": "implementing",
+        "to": "implementing",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "direct",
+        "position": "pending_approval",
+        "to": "pending_approval",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "direct",
+        "position": "reviewing",
+        "to": "reviewing",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "direct",
+        "position": "revising",
+        "to": "revising",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "solo",
+        "position": "closed",
+        "to": "closed",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "solo",
+        "position": "implementing",
+        "to": "implementing",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "solo",
+        "position": "pending_approval",
+        "to": "pending_approval",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "design",
+        "position": "closed",
+        "to": "closed",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "design",
+        "position": "designing",
+        "to": "designing",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "design",
+        "position": "pending_approval",
+        "to": "pending_approval",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "design",
+        "position": "reviewing",
+        "to": "reviewing",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "full",
+        "position": "approved",
+        "to": "approved",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "direct",
+        "position": "approved",
+        "to": "approved",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "solo",
+        "position": "approved",
+        "to": "approved",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "design",
+        "position": "approved",
+        "to": "approved",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      }
+    ],
+    "close": [
+      {
+        "flow": "full",
+        "position": "closed",
+        "to": "closed",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "full",
+        "position": "designing",
+        "to": "closed",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "full",
+        "position": "implementing",
+        "to": "closed",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "full",
+        "position": "pending_approval",
+        "to": "closed",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": true,
+        "counts_round": false
+      },
+      {
+        "flow": "full",
+        "position": "reviewing",
+        "to": "closed",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "full",
+        "position": "revising",
+        "to": "closed",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "direct",
+        "position": "closed",
+        "to": "closed",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "direct",
+        "position": "implementing",
+        "to": "closed",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "direct",
+        "position": "pending_approval",
+        "to": "closed",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": true,
+        "counts_round": false
+      },
+      {
+        "flow": "direct",
+        "position": "reviewing",
+        "to": "closed",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "direct",
+        "position": "revising",
+        "to": "closed",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "solo",
+        "position": "closed",
+        "to": "closed",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "solo",
+        "position": "implementing",
+        "to": "closed",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "solo",
+        "position": "pending_approval",
+        "to": "closed",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": true,
+        "counts_round": false
+      },
+      {
+        "flow": "design",
+        "position": "closed",
+        "to": "closed",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "design",
+        "position": "designing",
+        "to": "closed",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "design",
+        "position": "pending_approval",
+        "to": "closed",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": true,
+        "counts_round": false
+      },
+      {
+        "flow": "design",
+        "position": "reviewing",
+        "to": "closed",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "full",
+        "position": "approved",
+        "to": "closed",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "direct",
+        "position": "approved",
+        "to": "closed",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "solo",
+        "position": "approved",
+        "to": "closed",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "design",
+        "position": "approved",
+        "to": "closed",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      }
+    ],
+    "closed-absorb": [
+      {
+        "flow": "full",
+        "position": "closed",
+        "to": "closed",
+        "normal": false,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "direct",
+        "position": "closed",
+        "to": "closed",
+        "normal": false,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "solo",
+        "position": "closed",
+        "to": "closed",
+        "normal": false,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "design",
+        "position": "closed",
+        "to": "closed",
+        "normal": false,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      }
+    ],
+    "design-review": [
+      {
+        "flow": "design",
+        "position": "designing",
+        "to": "reviewing",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": true,
+        "delivery": "design"
+      }
+    ],
+    "design-implement": [
+      {
+        "flow": "full",
+        "position": "designing",
+        "to": "implementing",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false,
+        "delivery": "design"
+      }
+    ],
+    "reference-design": [
+      {
+        "flow": "direct",
+        "position": "implementing",
+        "to": "implementing",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "solo",
+        "position": "implementing",
+        "to": "implementing",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      }
+    ],
+    "code-review": [
+      {
+        "flow": "full",
+        "position": "implementing",
+        "to": "reviewing",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": true,
+        "delivery": "code_changes"
+      },
+      {
+        "flow": "direct",
+        "position": "implementing",
+        "to": "reviewing",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": true,
+        "delivery": "code_changes"
+      }
+    ],
+    "solo-code-approval": [
+      {
+        "flow": "solo",
+        "position": "implementing",
+        "to": "pending_approval",
+        "normal": true,
+        "enters_gate": true,
+        "leaves_gate": false,
+        "counts_round": true,
+        "delivery": "code_changes"
+      }
+    ],
+    "review-approval": [
+      {
+        "flow": "full",
+        "position": "reviewing",
+        "to": "pending_approval",
+        "normal": true,
+        "enters_gate": true,
+        "leaves_gate": false,
+        "counts_round": false,
+        "review": {
+          "after": [
+            "implementing",
+            "revising"
+          ],
+          "review_of": "delivery",
+          "read_reviews": [],
+          "outcomes": {
+            "pass": "pending_approval",
+            "blocked_external": "pending_approval",
+            "fail_code": "revising",
+            "fail_design": "designing"
+          }
+        }
+      },
+      {
+        "flow": "direct",
+        "position": "reviewing",
+        "to": "pending_approval",
+        "normal": true,
+        "enters_gate": true,
+        "leaves_gate": false,
+        "counts_round": false,
+        "review": {
+          "after": [
+            "implementing",
+            "revising"
+          ],
+          "review_of": "delivery",
+          "read_reviews": [],
+          "outcomes": {
+            "pass": "pending_approval",
+            "blocked_external": "pending_approval",
+            "fail_code": "revising",
+            "fail_design": {
+              "human": "pending_approval"
+            }
+          }
+        }
+      },
+      {
+        "flow": "design",
+        "position": "reviewing",
+        "to": "pending_approval",
+        "normal": true,
+        "enters_gate": true,
+        "leaves_gate": false,
+        "counts_round": false,
+        "review": {
+          "after": [
+            "designing"
+          ],
+          "review_of": "delivery",
+          "read_reviews": [],
+          "outcomes": {
+            "pass": "pending_approval",
+            "blocked_external": "pending_approval",
+            "fail_code": {
+              "human": "pending_approval"
+            },
+            "fail_design": "designing"
+          }
+        }
+      }
+    ],
+    "review-fail-code": [
+      {
+        "flow": "full",
+        "position": "reviewing",
+        "to": "revising",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false,
+        "review": {
+          "after": [
+            "implementing",
+            "revising"
+          ],
+          "review_of": "delivery",
+          "read_reviews": [],
+          "outcomes": {
+            "pass": "pending_approval",
+            "blocked_external": "pending_approval",
+            "fail_code": "revising",
+            "fail_design": "designing"
+          }
+        }
+      },
+      {
+        "flow": "direct",
+        "position": "reviewing",
+        "to": "revising",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false,
+        "review": {
+          "after": [
+            "implementing",
+            "revising"
+          ],
+          "review_of": "delivery",
+          "read_reviews": [],
+          "outcomes": {
+            "pass": "pending_approval",
+            "blocked_external": "pending_approval",
+            "fail_code": "revising",
+            "fail_design": {
+              "human": "pending_approval"
+            }
+          }
+        }
+      }
+    ],
+    "review-fail-design": [
+      {
+        "flow": "full",
+        "position": "reviewing",
+        "to": "designing",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false,
+        "review": {
+          "after": [
+            "implementing",
+            "revising"
+          ],
+          "review_of": "delivery",
+          "read_reviews": [],
+          "outcomes": {
+            "pass": "pending_approval",
+            "blocked_external": "pending_approval",
+            "fail_code": "revising",
+            "fail_design": "designing"
+          }
+        },
+        "expected_revision": [
+          "implementing"
+        ]
+      },
+      {
+        "flow": "design",
+        "position": "reviewing",
+        "to": "designing",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false,
+        "review": {
+          "after": [
+            "designing"
+          ],
+          "review_of": "delivery",
+          "read_reviews": [],
+          "outcomes": {
+            "pass": "pending_approval",
+            "blocked_external": "pending_approval",
+            "fail_code": {
+              "human": "pending_approval"
+            },
+            "fail_design": "designing"
+          }
+        }
+      }
+    ],
+    "review-human-gate": [
+      {
+        "flow": "full",
+        "position": "closed",
+        "to": "pending_approval",
+        "normal": false,
+        "enters_gate": true,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "full",
+        "position": "designing",
+        "to": "pending_approval",
+        "normal": false,
+        "enters_gate": true,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "full",
+        "position": "implementing",
+        "to": "pending_approval",
+        "normal": false,
+        "enters_gate": true,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "full",
+        "position": "pending_approval",
+        "to": "pending_approval",
+        "normal": false,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "full",
+        "position": "reviewing",
+        "to": "pending_approval",
+        "normal": false,
+        "enters_gate": true,
+        "leaves_gate": false,
+        "counts_round": false,
+        "review": {
+          "after": [
+            "implementing",
+            "revising"
+          ],
+          "review_of": "delivery",
+          "read_reviews": [],
+          "outcomes": {
+            "pass": "pending_approval",
+            "blocked_external": "pending_approval",
+            "fail_code": "revising",
+            "fail_design": "designing"
+          }
+        }
+      },
+      {
+        "flow": "full",
+        "position": "revising",
+        "to": "pending_approval",
+        "normal": false,
+        "enters_gate": true,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "direct",
+        "position": "closed",
+        "to": "pending_approval",
+        "normal": false,
+        "enters_gate": true,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "direct",
+        "position": "implementing",
+        "to": "pending_approval",
+        "normal": false,
+        "enters_gate": true,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "direct",
+        "position": "pending_approval",
+        "to": "pending_approval",
+        "normal": false,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "direct",
+        "position": "reviewing",
+        "to": "pending_approval",
+        "normal": false,
+        "enters_gate": true,
+        "leaves_gate": false,
+        "counts_round": false,
+        "review": {
+          "after": [
+            "implementing",
+            "revising"
+          ],
+          "review_of": "delivery",
+          "read_reviews": [],
+          "outcomes": {
+            "pass": "pending_approval",
+            "blocked_external": "pending_approval",
+            "fail_code": "revising",
+            "fail_design": {
+              "human": "pending_approval"
+            }
+          }
+        }
+      },
+      {
+        "flow": "direct",
+        "position": "revising",
+        "to": "pending_approval",
+        "normal": false,
+        "enters_gate": true,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "solo",
+        "position": "closed",
+        "to": "pending_approval",
+        "normal": false,
+        "enters_gate": true,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "solo",
+        "position": "implementing",
+        "to": "pending_approval",
+        "normal": false,
+        "enters_gate": true,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "solo",
+        "position": "pending_approval",
+        "to": "pending_approval",
+        "normal": false,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "design",
+        "position": "closed",
+        "to": "pending_approval",
+        "normal": false,
+        "enters_gate": true,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "design",
+        "position": "designing",
+        "to": "pending_approval",
+        "normal": false,
+        "enters_gate": true,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "design",
+        "position": "pending_approval",
+        "to": "pending_approval",
+        "normal": false,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "design",
+        "position": "reviewing",
+        "to": "pending_approval",
+        "normal": false,
+        "enters_gate": true,
+        "leaves_gate": false,
+        "counts_round": false,
+        "review": {
+          "after": [
+            "designing"
+          ],
+          "review_of": "delivery",
+          "read_reviews": [],
+          "outcomes": {
+            "pass": "pending_approval",
+            "blocked_external": "pending_approval",
+            "fail_code": {
+              "human": "pending_approval"
+            },
+            "fail_design": "designing"
+          }
+        }
+      },
+      {
+        "flow": "full",
+        "position": "approved",
+        "to": "pending_approval",
+        "normal": false,
+        "enters_gate": true,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "direct",
+        "position": "approved",
+        "to": "pending_approval",
+        "normal": false,
+        "enters_gate": true,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "solo",
+        "position": "approved",
+        "to": "pending_approval",
+        "normal": false,
+        "enters_gate": true,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "design",
+        "position": "approved",
+        "to": "pending_approval",
+        "normal": false,
+        "enters_gate": true,
+        "leaves_gate": false,
+        "counts_round": false
+      }
+    ],
+    "invalid-review": [
+      {
+        "flow": "full",
+        "position": "reviewing",
+        "to": "reviewing",
+        "normal": false,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false,
+        "review": {
+          "after": [
+            "implementing",
+            "revising"
+          ],
+          "review_of": "delivery",
+          "read_reviews": [],
+          "outcomes": {
+            "pass": "pending_approval",
+            "blocked_external": "pending_approval",
+            "fail_code": "revising",
+            "fail_design": "designing"
+          }
+        }
+      },
+      {
+        "flow": "direct",
+        "position": "reviewing",
+        "to": "reviewing",
+        "normal": false,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false,
+        "review": {
+          "after": [
+            "implementing",
+            "revising"
+          ],
+          "review_of": "delivery",
+          "read_reviews": [],
+          "outcomes": {
+            "pass": "pending_approval",
+            "blocked_external": "pending_approval",
+            "fail_code": "revising",
+            "fail_design": {
+              "human": "pending_approval"
+            }
+          }
+        }
+      },
+      {
+        "flow": "design",
+        "position": "reviewing",
+        "to": "reviewing",
+        "normal": false,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false,
+        "review": {
+          "after": [
+            "designing"
+          ],
+          "review_of": "delivery",
+          "read_reviews": [],
+          "outcomes": {
+            "pass": "pending_approval",
+            "blocked_external": "pending_approval",
+            "fail_code": {
+              "human": "pending_approval"
+            },
+            "fail_design": "designing"
+          }
+        }
+      }
+    ],
+    "revision-review": [
+      {
+        "flow": "full",
+        "position": "revising",
+        "to": "reviewing",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": true,
+        "delivery": "revision"
+      },
+      {
+        "flow": "direct",
+        "position": "revising",
+        "to": "reviewing",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": true,
+        "delivery": "revision"
+      }
+    ],
+    "full-initial-revision": [
+      {
+        "flow": "full",
+        "position": "implementing",
+        "to": "reviewing",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": true,
+        "delivery": "revision"
+      }
+    ],
+    "solo-revision-approval": [
+      {
+        "flow": "solo",
+        "position": "implementing",
+        "to": "pending_approval",
+        "normal": true,
+        "enters_gate": true,
+        "leaves_gate": false,
+        "counts_round": true,
+        "delivery": "revision"
+      }
+    ],
+    "approve": [
+      {
+        "flow": "full",
+        "position": "pending_approval",
+        "to": "approved",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": true,
+        "counts_round": false
+      },
+      {
+        "flow": "direct",
+        "position": "pending_approval",
+        "to": "approved",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": true,
+        "counts_round": false
+      },
+      {
+        "flow": "solo",
+        "position": "pending_approval",
+        "to": "approved",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": true,
+        "counts_round": false
+      },
+      {
+        "flow": "design",
+        "position": "pending_approval",
+        "to": "approved",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": true,
+        "counts_round": false
+      }
+    ],
+    "reject-revise": [
+      {
+        "flow": "full",
+        "position": "pending_approval",
+        "to": "revising",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": true,
+        "counts_round": false
+      },
+      {
+        "flow": "direct",
+        "position": "pending_approval",
+        "to": "revising",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": true,
+        "counts_round": false
+      }
+    ],
+    "reject-redesign": [
+      {
+        "flow": "design",
+        "position": "pending_approval",
+        "to": "designing",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": true,
+        "counts_round": false
+      }
+    ],
+    "reject-implement": [
+      {
+        "flow": "solo",
+        "position": "pending_approval",
+        "to": "implementing",
+        "normal": true,
+        "enters_gate": false,
+        "leaves_gate": true,
+        "counts_round": false
+      }
+    ],
+    "out-of-table": [
+      {
+        "flow": "full",
+        "position": "closed",
+        "to": "closed",
+        "normal": false,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "full",
+        "position": "designing",
+        "to": "designing",
+        "normal": false,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "full",
+        "position": "implementing",
+        "to": "implementing",
+        "normal": false,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "full",
+        "position": "pending_approval",
+        "to": "pending_approval",
+        "normal": false,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "full",
+        "position": "reviewing",
+        "to": "reviewing",
+        "normal": false,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "full",
+        "position": "revising",
+        "to": "revising",
+        "normal": false,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "direct",
+        "position": "closed",
+        "to": "closed",
+        "normal": false,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "direct",
+        "position": "implementing",
+        "to": "implementing",
+        "normal": false,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "direct",
+        "position": "pending_approval",
+        "to": "pending_approval",
+        "normal": false,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "direct",
+        "position": "reviewing",
+        "to": "reviewing",
+        "normal": false,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "direct",
+        "position": "revising",
+        "to": "revising",
+        "normal": false,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "solo",
+        "position": "closed",
+        "to": "closed",
+        "normal": false,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "solo",
+        "position": "implementing",
+        "to": "implementing",
+        "normal": false,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "solo",
+        "position": "pending_approval",
+        "to": "pending_approval",
+        "normal": false,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "design",
+        "position": "closed",
+        "to": "closed",
+        "normal": false,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "design",
+        "position": "designing",
+        "to": "designing",
+        "normal": false,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "design",
+        "position": "pending_approval",
+        "to": "pending_approval",
+        "normal": false,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "design",
+        "position": "reviewing",
+        "to": "reviewing",
+        "normal": false,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "full",
+        "position": "approved",
+        "to": "approved",
+        "normal": false,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "direct",
+        "position": "approved",
+        "to": "approved",
+        "normal": false,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "solo",
+        "position": "approved",
+        "to": "approved",
+        "normal": false,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      },
+      {
+        "flow": "design",
+        "position": "approved",
+        "to": "approved",
+        "normal": false,
+        "enters_gate": false,
+        "leaves_gate": false,
+        "counts_round": false
+      }
+    ]
+  },
+  "declaration": {
+    "protocol_version": 1,
+    "id": "development",
+    "roles": [
+      {
+        "id": "architect",
+        "name": "方案作者",
+        "skill": "./architect.md",
+        "default_route": "codex"
+      },
+      {
+        "id": "executor",
+        "name": "实现作者",
+        "skill": "./executor.md",
+        "default_route": "pi"
+      },
+      {
+        "id": "reviewer",
+        "name": "评审者",
+        "skill": "./reviewer.md",
+        "default_route": "codex"
+      }
+    ],
+    "flows": [
+      {
+        "id": "full",
+        "start": "designing",
+        "exception_gate": "pending_approval",
+        "nodes": {
+          "designing": {
+            "kind": "work",
+            "role": "architect",
+            "deliver": [
+              "design"
+            ],
+            "next": "implementing"
+          },
+          "implementing": {
+            "kind": "work",
+            "role": "executor",
+            "deliver": [
+              "code_changes",
+              "revision"
+            ],
+            "next": "reviewing"
+          },
+          "reviewing": {
+            "kind": "review",
+            "role": "reviewer",
+            "outcomes": {
+              "pass": "pending_approval",
+              "blocked_external": "pending_approval",
+              "fail_code": "revising",
+              "fail_design": "designing"
+            },
+            "withdraw": {
+              "role": "executor",
+              "to": "revising"
+            },
+            "after": [
+              "implementing",
+              "revising"
+            ],
+            "review_of": "delivery",
+            "read_reviews": []
+          },
+          "revising": {
+            "kind": "work",
+            "role": "executor",
+            "deliver": [
+              "revision"
+            ],
+            "next": "reviewing"
+          },
+          "pending_approval": {
+            "kind": "gate",
+            "approve": "approved",
+            "reject": "revising"
+          },
+          "closed": {
+            "kind": "closed"
+          },
+          "approved": {
+            "kind": "accepted"
+          }
+        }
+      },
+      {
+        "id": "direct",
+        "start": "implementing",
+        "exception_gate": "pending_approval",
+        "nodes": {
+          "implementing": {
+            "kind": "work",
+            "role": "executor",
+            "deliver": [
+              "code_changes"
+            ],
+            "next": "reviewing",
+            "references": [
+              {
+                "role": "architect",
+                "deliver": "design"
+              }
+            ]
+          },
+          "reviewing": {
+            "kind": "review",
+            "role": "reviewer",
+            "outcomes": {
+              "pass": "pending_approval",
+              "blocked_external": "pending_approval",
+              "fail_code": "revising",
+              "fail_design": {
+                "human": "pending_approval"
+              }
+            },
+            "withdraw": {
+              "role": "executor",
+              "to": "revising"
+            },
+            "after": [
+              "implementing",
+              "revising"
+            ],
+            "review_of": "delivery",
+            "read_reviews": []
+          },
+          "revising": {
+            "kind": "work",
+            "role": "executor",
+            "deliver": [
+              "revision"
+            ],
+            "next": "reviewing"
+          },
+          "pending_approval": {
+            "kind": "gate",
+            "approve": "approved",
+            "reject": "revising"
+          },
+          "closed": {
+            "kind": "closed"
+          },
+          "approved": {
+            "kind": "accepted"
+          }
+        }
+      },
+      {
+        "id": "solo",
+        "start": "implementing",
+        "exception_gate": "pending_approval",
+        "nodes": {
+          "implementing": {
+            "kind": "work",
+            "role": "executor",
+            "deliver": [
+              "code_changes",
+              "revision"
+            ],
+            "next": "pending_approval",
+            "references": [
+              {
+                "role": "architect",
+                "deliver": "design"
+              }
+            ]
+          },
+          "pending_approval": {
+            "kind": "gate",
+            "approve": "approved",
+            "reject": "implementing"
+          },
+          "closed": {
+            "kind": "closed"
+          },
+          "approved": {
+            "kind": "accepted"
+          }
+        }
+      },
+      {
+        "id": "design",
+        "start": "designing",
+        "exception_gate": "pending_approval",
+        "nodes": {
+          "designing": {
+            "kind": "work",
+            "role": "architect",
+            "deliver": [
+              "design"
+            ],
+            "next": "reviewing"
+          },
+          "reviewing": {
+            "kind": "review",
+            "role": "reviewer",
+            "outcomes": {
+              "pass": "pending_approval",
+              "blocked_external": "pending_approval",
+              "fail_code": {
+                "human": "pending_approval"
+              },
+              "fail_design": "designing"
+            },
+            "after": [
+              "designing"
+            ],
+            "review_of": "delivery",
+            "read_reviews": []
+          },
+          "pending_approval": {
+            "kind": "gate",
+            "approve": "approved",
+            "reject": "designing"
+          },
+          "closed": {
+            "kind": "closed"
+          },
+          "approved": {
+            "kind": "accepted"
+          }
+        }
+      }
+    ]
+  }
+}

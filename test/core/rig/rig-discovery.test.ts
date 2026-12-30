@@ -4,21 +4,22 @@ import { spawnSync } from "node:child_process";
 import path from "node:path";
 import os from "node:os";
 import { createServer } from "node:net";
+import { createServer as createHttpServer } from "node:http";
 
 // Virtualize only fixed port occupancy. HTTP/MCP below use real ephemeral
 // servers, so this suite never binds or mutates a developer's live 3001 rig.
 const availability = vi.hoisted(() => vi.fn(async (_port: number) => true));
-vi.mock("../../../src/hub/rig-discovery.js", async importOriginal => {
-  const actual = await importOriginal<typeof import("../../../src/hub/rig-discovery.js")>();
+vi.mock("../../../src/core/rig/discovery.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("../../../src/core/rig/discovery.js")>();
   return { ...actual, resolveUpHub: (url: string, explicit: boolean, root: string, event?: number) =>
     actual.resolveUpHub(url, explicit, root, event, availability) };
 });
 
-import { canonicalRoot, discoverHub, portFree, probeHub, resolveCliHubUrl, resolveRigRoot, resolveUpHub, resolveLegacyLaunchHubUrl, resolveNotifierEventEndpoint } from "../../../src/hub/rig-discovery.js";
-import { startServer, type RunningServer } from "../../../src/hub/server.js";
-import { hubCreate, hubList } from "../../../src/hub/hub-client.js";
+import { canonicalRoot, discoverHub, portFree, probeHub, resolveCliHubUrl, resolveRigRoot, resolveUpHub, resolveLegacyLaunchHubUrl, resolveNotifierEventEndpoint } from "../../../src/core/rig/discovery.js";
+import { startServer, type RunningServer } from "../../../src/app/server.js";
+import { hubCreate, hubList } from "../../../src/core/hub-client.js";
 import { main, HANDLERS } from "../../../src/cli.js";
-import { rigLabel } from "../../../src/hub/rig-identity.js";
+import { rigLabel } from "../../../src/core/rig/identity.js";
 
 const cwd = process.cwd();
 const repo = path.resolve(import.meta.dirname, "../../..");
@@ -151,6 +152,51 @@ describe("launch notifier event endpoint resolution", () => {
 });
 
 describe("Hub root handshake", () => {
+  it("reads root and protocol from a live Hub and returns undefined after shutdown", async () => {
+    const server = await start(b);
+    expect(await probeHub(server.url)).toEqual({ root: canonicalRoot(b), workflow_protocol_version: 1 });
+    await server.close();
+    servers.splice(servers.indexOf(server), 1);
+    expect(await probeHub(server.url)).toBeUndefined();
+  });
+
+  it("only requests /identity and preserves responding endpoint classifications", async () => {
+    const paths: string[] = [];
+    let body = "not json";
+    const server = createHttpServer((req, res) => {
+      paths.push(req.url!);
+      res.end(body);
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("missing fixture address");
+    const url = `http://127.0.0.1:${address.port}`;
+    try {
+      for (const invalid of ["not json", "null", "42", "{}", JSON.stringify({ tasks: [] }), JSON.stringify({ hub_root: "relative" })]) {
+        body = invalid;
+        expect(await probeHub(url, realFetch)).toEqual({});
+      }
+      body = JSON.stringify({ hub_root: b, workflow_protocol_version: 1 });
+      expect(await probeHub(url, realFetch)).toEqual({ root: b, workflow_protocol_version: 1 });
+      expect(paths).toEqual(Array(7).fill("/identity"));
+      expect(paths).not.toContain("/state");
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    }
+  });
+
+  it("backs off between transport failures and stops after two attempts", async () => {
+    const starts: number[] = [];
+    const fetchImpl = vi.fn<typeof fetch>(async () => {
+      starts.push(performance.now());
+      throw new TypeError("connection refused");
+    });
+    expect(await probeHub("http://127.0.0.1:3001", fetchImpl)).toBeUndefined();
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(starts[1]! - starts[0]!).toBeGreaterThanOrEqual(90);
+    expect(starts[1]! - starts[0]!).toBeLessThan(1000);
+  });
+
   // Wait for the production timeout signal rather than synthesizing a timeout
   // error, so the retry must use a fresh 800ms budget (including body reads).
   function untilAborted(init?: RequestInit): Promise<never> {
@@ -189,7 +235,7 @@ describe("Hub root handshake", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     expect(await main(["list", "--json", "--url", server.url]), errors).toBe(0);
-    const handshakes = fetchMock.mock.calls.filter(([input]) => new URL(String(input)).pathname === "/state");
+    const handshakes = fetchMock.mock.calls.filter(([input]) => new URL(String(input)).pathname === "/identity");
     expect(handshakes).toHaveLength(2);
     expect(errors).not.toContain("HUB_UNREACHABLE");
   });
@@ -201,9 +247,17 @@ describe("Hub root handshake", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
+    const started = performance.now();
     expect(await main(["list", "--url", "http://127.0.0.1:3001"])).toBe(1);
+    const elapsed = performance.now() - started;
     expect(errors).toContain("HUB_UNREACHABLE");
+    expect(errors).toContain("/identity");
     expect(fetchMock).toHaveBeenCalledTimes(2);
+    if (failure === "timeout") {
+      expect(elapsed).toBeGreaterThanOrEqual(1650);
+      // 2 × 800ms + 100ms, allowing scheduler latency in the integration run.
+      expect(elapsed).toBeLessThan(3000);
+    }
   });
 
   it.each([

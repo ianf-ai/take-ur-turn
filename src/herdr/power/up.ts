@@ -1,6 +1,7 @@
-import { discoverHub, resolveNotifierPort, resolveUpHub } from "../../hub/rig-discovery.js";
+import { WORKER_ROLES, formRole } from '../../hub/role-catalog.js';
+import { discoverHub, resolveNotifierPort, resolveUpHub } from "../../core/rig/discovery.js";
 import { acquireRigStartLock } from "../../core/common/rig-lock.js";
-import { rigLabel, rigEnvironment, unscopedLabel } from "../../hub/rig-identity.js";
+import { rigLabel, rigEnvironment, unscopedLabel } from "../../core/rig/identity.js";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -247,10 +248,10 @@ export async function runHerdrUp(parsed: Extract<ParsedArgs, { command: "up" }>,
       !existsSync(path.join(defaultUserConfigDir(), "workspace.json"))
     ) {
       process.stdout.write(
-        `up: no workspace lineup config found — using built-in defaults (architect=${DEFAULT_ROLES.architect}, executor=${DEFAULT_ROLES.executor}, reviewer=${DEFAULT_ROLES.reviewer})\n`,
+        `up: no workspace lineup config found — using built-in defaults (${WORKER_ROLES.map(role => `${role}=${DEFAULT_ROLES[role]}`).join(', ')})\n`,
       );
       process.stdout.write(
-        `up:   to customize: tut assign <role> <agent>   (the light path — e.g. tut assign executor ${DEFAULT_ROLES.executor}; rewrites one seat)\n`,
+        `up:   to customize: tut assign <role> <agent>   (the light path — e.g. tut assign ${formRole('implementation-initial').id} ${DEFAULT_ROLES[formRole('implementation-initial').id]}; rewrites one seat)\n`,
       );
       process.stdout.write(
         `up:   full control: see README.md → Configuration → Workspace lineup (https://github.com/ianf-ai/take-ur-turn#configuration); save your rig intent to ${path.join(cwd, ".context-hub", "config.json")} (roles and optional naming)\n`,
@@ -465,7 +466,7 @@ export async function runHerdrUp(parsed: Extract<ParsedArgs, { command: "up" }>,
         const waitMs = hubWaitMs();
         if (!(await pollUntil(() => hubHealthy(hubUrl, cwd), waitMs, UP_POLL_INTERVAL_MS))) {
           process.stderr.write(
-            `tut: up: serve pane ${provisioned.paneId} started but ${hubUrl}/state stayed unhealthy for ${waitMs}ms — check the pane\n`,
+            `tut: up: serve pane ${provisioned.paneId} started but ${hubUrl}/identity stayed unhealthy for ${waitMs}ms — check the pane\n`,
           );
           return 1;
         }
@@ -483,7 +484,7 @@ export async function runHerdrUp(parsed: Extract<ParsedArgs, { command: "up" }>,
         // The existing notifier probe bounds this explanation to startup.
         // Repeated up calls during subsequent rounds stay silent, including
         // across CLI processes; no synthetic project record is needed.
-        process.stdout.write("up: project scope is empty — this is normal; executors can start from the task description.\n");
+        process.stdout.write("up: project scope is empty — this is normal; work can start from the task description.\n");
       } else if (projectState === "unseeded") {
         printInvariantsHint(hubUrl);
       }
@@ -566,7 +567,7 @@ export async function runHerdrUp(parsed: Extract<ParsedArgs, { command: "up" }>,
       for (const pane of finalListing.panes) {
         if (pane.label === undefined) continue;
         const label = unscopedLabel(pane.label, cwd);
-        if (label === undefined || !/^(?:tut-(?:hub|notify)|.+\.(?:architect|executor|reviewer))$/.test(label)) continue;
+        if (label === undefined || !(/^tut-(?:hub|notify)$/.test(label) || (label.lastIndexOf('.') > 0 && /^[a-z][a-z0-9_-]*$/.test(label.slice(label.lastIndexOf('.') + 1))))) continue;
         const ids = labels.get(pane.label) ?? [];
         ids.push(pane.pane_id);
         labels.set(pane.label, ids);

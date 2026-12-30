@@ -6,7 +6,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { expect, it } from 'vitest';
 import { Store } from '../../../src/hub/store.js';
-import { startServer } from '../../../src/hub/server.js';
+import { startServer } from '../../../src/app/server.js';
 import { agentProfiles } from '../../../src/agents/registry.js';
 const exec=promisify(execFile),cli=path.resolve('dist/cli.js'),audit=path.resolve('scripts/usage-audit/run.mjs');
 

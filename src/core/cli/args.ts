@@ -1,12 +1,16 @@
+import { WORKER_ROLES, SKILL_ORDER } from '../../hub/role-catalog.js';
 import path from "node:path";
 import { parseAgentBinding } from "../common/config-intent.js";
 import { AgentCommandError, parseAgentInvocation, parseAgentRoute } from "../../protocol/agent-command.js";
 import type { AgentRoute, Cast, CheckoutRoute, Flow } from "../../protocol/types.js";
+import type { ReadViewRequest } from '../../protocol/read-view.js';
 import { DEFAULT_HUB_URL, DEFAULT_EVENT_PORT } from "./shared.js";
 
 // --- parsed shapes (frozen — handlers consume these) -------------------------
 
 export type ParsedArgs =
+  | { command: "version" }
+  | { command: "help"; all: boolean }
   | { command: "agent"; action: "probe" | "setup"; id: string; from?: string }
   | { command: "agent"; action: "add"; id: string; from: string }
   | { command: "agent"; action: "add"; id: string; binding: import("../common/config-intent.js").AgentBinding }
@@ -33,6 +37,7 @@ export type ParsedArgs =
   | { command: "watch"; task_id?: string; url: string; interval: number }
   | {
       command: "create";
+      workflow?: { path: string };
       title: string;
       description: string;
       creator: string;
@@ -46,7 +51,15 @@ export type ParsedArgs =
       command: "publish";
       task_id: string;
       role: string;
-      content_type: string;
+      content_type?: string;
+      intent?: string;
+      outcome?: string;
+      targets?: string[];
+      primaryTarget?: string;
+      catalogVersion?: string;
+      fieldsFile?: string;
+      codeChanged?: boolean;
+      noCodeReason?: string;
       summary: string;
       body?: string;
       payloadFile?: string;
@@ -59,7 +72,7 @@ export type ParsedArgs =
       model?: string;
       url?: string;
     }
-  | { command: "read"; task_id: string; sinceVersion?: number; json: boolean; url?: string }
+  | { command: "read"; task_id: string; sinceVersion?: number; view?: ReadViewRequest; json: boolean; url?: string }
   | { command: "list"; status?: string; json: boolean; url?: string }
   | { command: "status"; json: boolean; url?: string }
   | { command: "stats"; root: string; tasks: string[]; json: boolean }
@@ -81,10 +94,12 @@ export type ParsedArgs =
   | { command: "prune"; task_id: string; by: string; reason: string; archive?: string; url: string }
   | { command: "decide"; task_id: string; decision: "approve" | "reject" | "close"; by: string; reason?: string; url?: string }
   | { command: "ack"; task_id: string; note?: string; url?: string }
-  | { command: "assign"; role: "architect" | "executor" | "reviewer"; agent: AgentRoute }
+  | { command: "assign"; role: string; agent: AgentRoute }
   | { command: "up"; dryRun: boolean; adopt?: boolean; url?: string; eventPort?: number; root?: string }
   | { command: "down"; root?: string }
-  | { command: "skill"; role: SkillRole }
+  | { command: "skill"; role: string; task_id?: string; url?: string }
+  | { command: "workflow"; action: "freeze-existing"; url: string }
+  | { command: "workflow"; action: "relocate-snapshots"; to: 'refs' | 'inline'; task_id?: string; dry_run: boolean; url: string }
   | { command: "init" }
   | { command: "usage"; error?: string };
 
@@ -323,23 +338,23 @@ function parseWatch(args: readonly string[]): ParsedArgs {
   };
 }
 
-const CAST_ROLES = ["architect", "executor", "reviewer"] as const;
+const CAST_ROLES = WORKER_ROLES;
 
 /** Split legacy comma shorthand only at a known role= boundary. */
 function splitCastEntries(raw: string): string[] {
-  const boundary = /,(?=\s*(?:architect|executor|reviewer)=)/u;
+  const boundary = new RegExp(`,(?=\\s*(?:${CAST_ROLES.map(role => role.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})=)`, 'u');
   return raw.split(boundary).map((entry) => entry.trim()).filter((entry) => entry.length > 0);
 }
 
-function parseCastPairs(raw: string): Cast | { error: string } {
+function parseCastPairs(raw: string, custom = false): { cast: Cast } | { error: string } {
   const out: Cast = {};
   for (const pair of splitCastEntries(raw)) {
     const eq = pair.indexOf("=");
     if (eq <= 0) return { error: `--cast entries must be role=agent pairs, got: '${pair}'` };
     const role = pair.slice(0, eq).trim();
     const command = pair.slice(eq + 1).trim();
-    if (!(CAST_ROLES as readonly string[]).includes(role)) {
-      return { error: `--cast role must be architect|executor|reviewer, got: '${role}'` };
+    if (!custom && !(CAST_ROLES as readonly string[]).includes(role)) {
+      return { error: `--cast role must be ${CAST_ROLES.join('|')}, got: '${role}'` };
     }
     if (command.length === 0) return { error: `--cast agent for '${role}' must be non-empty` };
     try {
@@ -350,7 +365,7 @@ function parseCastPairs(raw: string): Cast | { error: string } {
     }
   }
   if (Object.keys(out).length === 0) return { error: `--cast entries must be role=agent pairs, got: '${raw}'` };
-  return out;
+  return { cast: out };
 }
 
 function checkoutPart(value: unknown, field: string): string | undefined | { error: string } {
@@ -450,7 +465,7 @@ function parseCheckoutSpec(
 function parseCreate(args: readonly string[]): ParsedArgs {
   const t = tokenize(args, {
     values: new Set([
-      "title", "description", "creator", "role", "flow", "cast", "checkout",
+      "title", "description", "creator", "role", "flow", "cast", "checkout", "workflow-file",
       "checkout-kind", "checkout-path", "checkout-ref", "worktree", "worktree-path", "worktree-ref", "url",
     ]),
     repeatable: new Set(["cast"]),
@@ -464,17 +479,19 @@ function parseCreate(args: readonly string[]): ParsedArgs {
   if ("error" in creator) return { command: "usage", error: creator.error };
   const role = requireStr(t, "role");
   if ("error" in role) return { command: "usage", error: role.error };
-  // Flow enum: full (default) | direct | solo — mirrors context.create's schema.
+  // Flow enum: full (default) | direct | solo | design — mirrors context.create's schema.
+  const workflowPath = strFlag(t, "workflow-file");
   const flow = strFlag(t, "flow");
-  if (flow !== undefined && flow !== "full" && flow !== "direct" && flow !== "solo") {
-    return { command: "usage", error: `--flow must be full|direct|solo, got: ${flow}` };
+  if (workflowPath !== undefined && flow === undefined) return { command: "usage", error: "--workflow-file requires --flow" };
+  if (workflowPath === undefined && flow !== undefined && flow !== "full" && flow !== "direct" && flow !== "solo" && flow !== "design") {
+    return { command: "usage", error: `--flow must be full|direct|solo|design, got: ${flow}` };
   }
   const castValues = strFlags(t, "cast");
   let cast: Cast | undefined;
   for (const castRaw of castValues) {
-    const parsed = parseCastPairs(castRaw);
+    const parsed = parseCastPairs(castRaw, workflowPath !== undefined);
     if ("error" in parsed) return { command: "usage", error: parsed.error };
-    cast = { ...(cast ?? {}), ...parsed };
+    cast = { ...(cast ?? {}), ...parsed.cast };
   }
   let checkoutSpec = strFlag(t, "checkout") ?? strFlag(t, "worktree");
   if (strFlag(t, "checkout") !== undefined && strFlag(t, "worktree") !== undefined) {
@@ -508,6 +525,7 @@ function parseCreate(args: readonly string[]): ParsedArgs {
   const url = strFlag(t, "url");
   return {
     command: "create",
+    ...(workflowPath !== undefined ? { workflow: { path: workflowPath } } : {}),
     title: title.value,
     description: description.value,
     creator: creator.value,
@@ -524,6 +542,7 @@ function parsePublish(args: readonly string[]): ParsedArgs {
     values: new Set([
       "role", "content-type", "summary", "body", "payload-file", "exit-conditions-file", "verdict",
       "commits", "ref-version", "expected-version", "agent", "model", "url",
+      "intent", "outcome", "targets", "primary-target", "catalog-version", "fields-file", "code-changed", "no-code-reason",
     ]),
   });
   if ("error" in t) return { command: "usage", error: t.error };
@@ -533,8 +552,17 @@ function parsePublish(args: readonly string[]): ParsedArgs {
   if (taskId === undefined) return { command: "usage", error: "publish requires a task_id" };
   const role = requireStr(t, "role");
   if ("error" in role) return { command: "usage", error: role.error };
-  const contentType = requireStr(t, "content-type");
-  if ("error" in contentType) return { command: "usage", error: contentType.error };
+  const intent = strFlag(t, 'intent');
+  const contentType = strFlag(t, 'content-type');
+  if (intent === undefined && contentType === undefined) return { command: 'usage', error: 'publish requires --content-type or --intent' };
+  if (intent !== undefined && ['content-type', 'verdict', 'ref-version'].some(k => strFlag(t, k) !== undefined))
+    return { command: 'usage', error: '--intent is mutually exclusive with --content-type, --verdict and --ref-version' };
+  const intentFlags = ['outcome', 'targets', 'primary-target', 'catalog-version', 'fields-file', 'code-changed', 'no-code-reason'];
+  if (intent === undefined && intentFlags.some(k => strFlag(t, k) !== undefined)) return { command: 'usage', error: 'intent options require --intent' };
+  if (intent !== undefined && ['expected-version', 'catalog-version'].some(k => strFlag(t, k) === undefined))
+    return { command: 'usage', error: '--intent requires --expected-version and --catalog-version from read' };
+  const codeChanged = strFlag(t, 'code-changed');
+  if (codeChanged !== undefined && !['true', 'false'].includes(codeChanged)) return { command: 'usage', error: '--code-changed requires true or false' };
   const summary = requireStr(t, "summary");
   if ("error" in summary) return { command: "usage", error: summary.error };
   const body = strFlag(t, "body");
@@ -562,7 +590,15 @@ function parsePublish(args: readonly string[]): ParsedArgs {
     command: "publish",
     task_id: taskId,
     role: role.value,
-    content_type: contentType.value,
+    ...(contentType !== undefined ? { content_type: contentType } : {}),
+    ...(intent !== undefined ? { intent } : {}),
+    ...(strFlag(t, 'outcome') !== undefined ? { outcome: strFlag(t, 'outcome')! } : {}),
+    ...(strFlag(t, 'targets') !== undefined ? { targets: strFlag(t, 'targets')!.split(',') } : {}),
+    ...(strFlag(t, 'primary-target') !== undefined ? { primaryTarget: strFlag(t, 'primary-target')! } : {}),
+    ...(strFlag(t, 'catalog-version') !== undefined ? { catalogVersion: strFlag(t, 'catalog-version')! } : {}),
+    ...(strFlag(t, 'fields-file') !== undefined ? { fieldsFile: strFlag(t, 'fields-file')! } : {}),
+    ...(codeChanged !== undefined ? { codeChanged: codeChanged === 'true' } : {}),
+    ...(strFlag(t, 'no-code-reason') !== undefined ? { noCodeReason: strFlag(t, 'no-code-reason')! } : {}),
     summary: summary.value,
     ...(body !== undefined ? { body } : {}),
     ...(payloadFile !== undefined ? { payloadFile } : {}),
@@ -578,7 +614,7 @@ function parsePublish(args: readonly string[]): ParsedArgs {
 }
 
 function parseRead(args: readonly string[]): ParsedArgs {
-  const t = tokenize(args, { values: new Set(["since-version", "url"]), bools: JSON_BOOLS });
+  const t = tokenize(args, { values: new Set(["since-version", "url", "view", "position", "versions"]), bools: JSON_BOOLS });
   if ("error" in t) return { command: "usage", error: t.error };
   const extra = extraPositionalError(t, 1);
   if (extra !== undefined) return { command: "usage", error: extra };
@@ -588,11 +624,27 @@ function parseRead(args: readonly string[]): ParsedArgs {
   const sinceErr = flagError(since);
   if (sinceErr !== undefined) return { command: "usage", error: sinceErr };
   const sinceValue = flagValue(since);
+  let view: ReadViewRequest | undefined;
+  const kind = strFlag(t, 'view'), position = strFlag(t, 'position'), versions = strFlag(t, 'versions');
+  if (kind !== undefined || position !== undefined || versions !== undefined) {
+    let error: string | undefined;
+    if (sinceValue !== undefined) error = '--since-version and view flags are mutually exclusive';
+    else if (versions !== undefined) {
+      if (kind !== undefined || position !== undefined) error = '--versions cannot be combined with --view or --position';
+      else if (!/^[1-9]\d*(,[1-9]\d*)*$/.test(versions) || versions.split(',').some(v => !Number.isSafeInteger(Number(v)))) error = '--versions requires positive integers separated by commas';
+      else view = { kind: 'records', versions: [...new Set(versions.split(',').map(Number))].sort((a, b) => a - b) };
+    } else if (kind !== 'turn') error = '--view must be turn; --position requires --view turn';
+    else if (taskId === 'project' && position !== undefined) error = 'project turn view must not have --position';
+    else if (taskId !== 'project' && !position?.trim()) error = 'task turn view requires --position';
+    else view = { kind: 'turn', ...(position !== undefined ? { position } : {}) };
+    if (error) return { command: 'usage', error };
+  }
   const url = strFlag(t, "url");
   return {
     command: "read",
     task_id: taskId,
     ...(sinceValue !== undefined ? { sinceVersion: sinceValue } : {}),
+    ...(view !== undefined ? { view } : {}),
     json: t.bools.has("json"),
     ...(url !== undefined ? { url } : {}),
   };
@@ -612,9 +664,13 @@ function parseList(args: readonly string[]): ParsedArgs {
 }
 
 function parseStatus(args: readonly string[]): ParsedArgs {
-  // --json is boolean-only, anything else is unknown.
-  const t = tokenize(args, { values: new Set(["url"]), bools: JSON_BOOLS });
+  const tasks = args.includes('--tasks');
+  const t = tokenize(args, { values: new Set(tasks ? ['url', 'status'] : ['url']), bools: new Set([...JSON_BOOLS, 'runs', 'tasks']) });
   if ("error" in t) return { command: "usage", error: t.error };
+  if (t.bools.has('tasks') && t.bools.has('runs')) return { command: 'usage', error: '--tasks and --runs are mutually exclusive' };
+  if (t.bools.has('tasks')) return parseList(args.filter(arg => arg !== '--tasks'));
+  // Delegate validation and output for the offline view; --url is task-only.
+  if (t.bools.has('runs')) return parseProcessCommand('ps', args.filter(arg => arg !== '--runs'));
   const extra = extraPositionalError(t, 0);
   if (extra !== undefined) return { command: "usage", error: extra };
   const url = strFlag(t, "url");
@@ -661,14 +717,14 @@ function parseRepairMeta(args: readonly string[]): ParsedArgs {
   const taskId = t.positionals[0];
   if (taskId === undefined) return { command: "usage", error: "repair-meta requires a task_id" };
   const flow = strFlag(t, "flow");
-  if (flow !== undefined && flow !== "full" && flow !== "direct" && flow !== "solo") {
-    return { command: "usage", error: `--flow must be full|direct|solo, got: ${flow}` };
+  if (flow !== undefined && flow !== "full" && flow !== "direct" && flow !== "solo" && flow !== "design") {
+    return { command: "usage", error: `--flow must be full|direct|solo|design, got: ${flow}` };
   }
   let cast: Cast | undefined;
   for (const castRaw of strFlags(t, "cast")) {
     const parsed = parseCastPairs(castRaw);
     if ("error" in parsed) return { command: "usage", error: parsed.error };
-    cast = { ...(cast ?? {}), ...parsed };
+    cast = { ...(cast ?? {}), ...parsed.cast };
   }
   const checkout = parseCheckoutSpec(strFlag(t, "checkout"), undefined, undefined);
   if (checkout !== undefined && "error" in checkout) return { command: "usage", error: checkout.error };
@@ -793,15 +849,15 @@ function parseAssign(args: readonly string[]): ParsedArgs {
   // `--model` must be an agent argument, while the documented quoted form
   // remains equivalent.
   const role = args[0];
-  if (!(CAST_ROLES as readonly string[]).includes(role ?? "")) {
-    return { command: "usage", error: `role must be architect|executor|reviewer, got: ${role ?? "(missing)"}` };
+  if (typeof role !== "string" || !/^[a-z][a-z0-9_-]*$/.test(role)) {
+    return { command: "usage", error: `role must be an identifier, got: ${role ?? "(missing)"}` };
   }
   const command = args.slice(1);
   if (command.length === 0) {
     return { command: "usage", error: "assign requires an agent name" };
   }
   try {
-    return { command: "assign", role: role as "architect" | "executor" | "reviewer", agent: parseAgentInvocation(command, "assign command") };
+    return { command: "assign", role: role as string, agent: parseAgentInvocation(command, "assign command") };
   } catch (e) {
     const message = e instanceof AgentCommandError ? e.message : "invalid command";
     return { command: "usage", error: `assign command is invalid: ${message}` };
@@ -840,21 +896,21 @@ function parseDown(args: readonly string[]): ParsedArgs {
   return { command: "down", ...(root !== undefined ? { root } : {}) };
 }
 
-/** The roles that ship a skill file (skills/<role>.md in the package). */
-export const SKILL_ROLES = ["host", "architect", "executor", "reviewer"] as const;
+/** The roles that ship a skill file (declared by the builtin machine in the package). */
+export const SKILL_ROLES = SKILL_ORDER;
 export type SkillRole = (typeof SKILL_ROLES)[number];
 
 function parseSkill(args: readonly string[]): ParsedArgs {
-  const t = tokenize(args, { values: new Set(), bools: new Set() });
+  const t = tokenize(args, { values: new Set(["task", "url"]), bools: new Set() });
   if ("error" in t) return { command: "usage", error: t.error };
   const extra = extraPositionalError(t, 1);
   if (extra !== undefined) return { command: "usage", error: extra };
   const role = t.positionals[0];
   if (role === undefined) return { command: "usage", error: `skill requires a role: ${SKILL_ROLES.join(" | ")}` };
-  if (!(SKILL_ROLES as readonly string[]).includes(role)) {
+  if (!strFlag(t, "task") && !(SKILL_ROLES as readonly string[]).includes(role)) {
     return { command: "usage", error: `skill role must be ${SKILL_ROLES.join(" | ")}, got: ${role}` };
   }
-  return { command: "skill", role: role as SkillRole };
+  return { command: "skill", role, ...(strFlag(t, "task") ? { task_id: strFlag(t, "task")! } : {}), ...(strFlag(t, "url") ? { url: strFlag(t, "url")! } : {}) };
 }
 
 function parseStats(args: readonly string[]): ParsedArgs {
@@ -873,12 +929,15 @@ function parseInit(args: readonly string[]): ParsedArgs {
 }
 
 /**
- * Internal launcher arguments deliberately bypass the public flag tokenizer:
- * after task_id and role, every remaining token belongs to the agent route
- * and must reach the launcher unchanged.  The launcher entry performs the
- * one allowed legacy-route parse.
+ * After recognizing the public shorthand, internal launcher arguments bypass
+ * the public tokenizer: after task_id and role, every remaining token belongs
+ * to the agent route and must reach the legacy-route parser unchanged.
  */
 function parseLaunch(args: readonly string[]): ParsedArgs {
+  // The public shorthand follows start-next. Explicit role/route arguments,
+  // cleanup and serialized internal invocations retain the permanent door.
+  const shorthand = parseStartNext(args);
+  if (shorthand.command === 'start-next') return shorthand;
   return { command: "launch", args: [...args] };
 }
 
@@ -937,11 +996,33 @@ function parseProcessCommand(command: 'run' | 'ps' | 'attach' | 'stop' | 'repair
 
 /** Pure: argv (without node/script) → parsed command, or a usage result. */
 export function parseArgs(argv: readonly string[]): ParsedArgs {
+  if (argv.length === 1 && (argv[0] === "--version" || argv[0] === "-v")) return { command: "version" };
   const args = [...argv];
   const first = args.shift();
   if (first === undefined) return { command: "usage" };
   const rest = args;
   switch (first) {
+    case "repair": {
+      const [kind, ...repairArgs] = rest;
+      if (kind === 'run') return parseProcessCommand('repair-run', repairArgs);
+      if (kind === 'meta') return parseRepairMeta(repairArgs);
+      if (kind === 'record') return parseRecoverRecord(repairArgs);
+      return { command: 'usage', error: 'repair requires run|meta|record' };
+    }
+    case "help": {
+      const t = tokenize(rest, { values: new Set(), bools: new Set(['all']) });
+      if ('error' in t) return { command: 'usage', error: t.error };
+      const extra = extraPositionalError(t, 0);
+      return extra ? { command: 'usage', error: extra } : { command: 'help', all: t.bools.has('all') };
+    }
+    case "worker": {
+      // Restrict the namespace to agent record/observation APIs; human
+      // decisions and task creation retain their initiating-side entries.
+      if (!['publish', 'read', 'list', 'watch', 'skill'].includes(rest[0] ?? '')) {
+        return { command: 'usage', error: 'worker requires publish|read|list|watch|skill' };
+      }
+      return parseArgs(rest);
+    }
     case "agent": {
       if ((rest[0] === "add" || rest[0] === "setup") && /^[a-z][a-z0-9-]{0,63}$/u.test(rest[1] ?? "")) {
         const from = rest[2] === "--from" && rest.length === 4 ? rest[3]
@@ -990,6 +1071,19 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     case "assign": return parseAssign(rest);
     case "up": return parseUp(rest);
     case "down": return parseDown(rest);
+    case "workflow": {
+      const action = rest[0];
+      if (action !== 'freeze-existing' && action !== 'relocate-snapshots') return { command: 'usage', error: 'workflow requires freeze-existing or relocate-snapshots' };
+      const t = tokenize(rest.slice(1), { values: new Set(action === 'freeze-existing' ? ['url'] : ['url', 'to', 'task']), bools: new Set(action === 'freeze-existing' ? [] : ['dry-run']) });
+      if ('error' in t) return { command: 'usage', error: t.error };
+      if (t.positionals.length) return { command: 'usage', error: 'unexpected workflow arguments' };
+      const url = strFlag(t, 'url') ?? DEFAULT_HUB_URL;
+      if (action === 'freeze-existing') return { command: 'workflow', action, url };
+      const to = strFlag(t, 'to');
+      if (to !== 'refs' && to !== 'inline') return { command: 'usage', error: 'relocate-snapshots requires --to refs|inline' };
+      const task = strFlag(t, 'task');
+      return { command: 'workflow', action, to, dry_run: t.bools.has('dry-run'), ...(task !== undefined ? { task_id: task } : {}), url };
+    }
     case "skill": return parseSkill(rest);
     case "init": return parseInit(rest);
     default: return { command: "usage", error: `unknown command: ${first}` };

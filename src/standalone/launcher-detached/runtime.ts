@@ -1,9 +1,10 @@
+import { verifyWorkflowLaunch } from '../../core/launcher/frozen-workflow.js';
 import {verifySession,selectSession} from '../../agents/public/index.js';
 import {sessionReadServices} from '../../core/run/session-services.js';
 import {encodeContract} from '../../agents/public/index.js';
 /** Run ownership and observation. No log content reads, pane events, or process kills. */
 import { RepeatedDiagnostics, diagnosticLedger } from '../../core/logging/repeated-diagnostics.js';
-import { HubError, hubPublish } from '../../hub/hub-client.js';
+import { HubError, hubPublish, hubRead } from '../../core/hub-client.js';
 import { RunStore, probe, complete, type RunMeta } from '../../core/run/store.js';
 import { startRun, stopRun, StartRunError } from '../../core/run/control.js';
 import { sessionOccupants, taskOccupants, withAdmissionLock } from '../../core/run/admission.js';
@@ -45,11 +46,12 @@ export interface HeadlessRuntimeDeps {
    *  task's Hub state (close/approval/role/attention) or the generation
    *  marker ownership changed while the plan waited for admission. */
   revalidate?: (taskId: string, role: string, attemptId: string) => Promise<void>;
+  verifyWorkflow?: typeof verifyWorkflowLaunch;
   start?: typeof startRun; stop?: typeof stopRun;
 }
 export interface HeadlessObservation {
   now: number; stallMs: number;
-  tasks: ReadonlyMap<string, { status: string; version?: number }>;
+  tasks: ReadonlyMap<string, { status: string; version?: number; state_properties?: import('../../protocol/workflow.js').StateProperties; workflow_snapshot?: import('../../protocol/workflow.js').WorkflowSnapshot }>;
   /** Explicitly supplied only for a successful /state?include=closed snapshot. */
   completeView?: boolean;
   degraded?: ReadonlySet<string>;
@@ -167,65 +169,12 @@ export class HeadlessRuntime {
   runs(): RunMeta[] {
     return this.store.readManyMetas(this.store.list()).flatMap(result => result.kind === 'meta' ? [result.meta] : []);
   }
-  /** Positive run evidence for notes-only recovery. The persisted recovery
-   * marker bounds this to one replacement, including across restarts. */
-  recoverableLaunches(taskId: string, records: readonly ContextRecord[]): ReadonlySet<number> {
-    const inventory = this.store.readManyMetas(this.store.list());
-    if (inventory.some(result => result.kind === 'error' && this.archiveBlocksRecovery(result.id, taskId))) return new Set();
-    const runs = inventory.flatMap(result => result.kind === 'meta' && result.meta.task_id === taskId ? [result.meta] : []);
-    if (runs.some(meta => !complete(meta))) return new Set();
-    const recovered = new Set<number>();
-    for (const record of records) {
-      const marker = launchMarker(record);
-      if (record.task_id !== taskId || marker?.launch_mode !== 'headless' || !marker.attempt_id ||
-          (record.payload.launch as { recovery_of_version?: unknown }).recovery_of_version !== undefined) continue;
-      const matches = runs.filter(meta => meta.headless !== undefined && meta.headless.attempt_id === marker.attempt_id &&
-        meta.headless.role === marker.role && meta.headless.base_version === marker.base_version);
-      if (matches.length !== 1) continue;
-      const meta = matches[0]!;
-      if (meta.status !== 'exited' || !complete(meta) || meta.stop_request || meta.exit_code !== 0 || meta.exit_signal ||
-          (meta.input_delivery && meta.input_delivery.status !== 'complete')) continue;
-      const start = Date.parse(meta.started_at), end = Date.parse(meta.ended_at!);
-      const markedAt = Date.parse(record.timestamp);
-      if (!Number.isFinite(start) || !Number.isFinite(end) || !Number.isFinite(markedAt) || markedAt > start || end < start ||
-          record.version !== marker.base_version + 1) continue;
-      const next = records.filter(r => r.task_id === taskId && r.version > record.version && launchMarker(r)?.role === marker.role)
-        .reduce((upper, r) => Math.min(upper, r.version), Infinity);
-      if (records.some(r => r.task_id === taskId && r.version > marker.base_version && r.version < next && r.role === marker.role && isDelivery(r))) continue;
-      // A note from this worker during this run distinguishes a yielded turn
-      // from an empty exit. Ack, other roles and post-exit notes do not count.
-      if (!records.some(r => r.task_id === taskId && r.version > record.version && r.version < next &&
-          r.role === marker.role && r.content_type === 'note' && r.payload.ack !== true && r.payload.launch === undefined &&
-          Date.parse(r.timestamp) >= start && Date.parse(r.timestamp) <= end)) continue;
-      recovered.add(record.version);
-    }
-    return recovered;
-  }
-  /** Missing meta is not always unknown occupancy: failed startup intents
-   * and settled quarantine are retained audit facts, not live reservations.
-   * A pending intent is relevant only to its proven task; unparseable or
-   * unassignable evidence keeps the conservative recovery veto. */
-  private archiveBlocksRecovery(id: string, taskId: string): boolean {
-    if (this.store.isQuarantined(id)) return false;
-    try {
-      const intent = this.store.readStartIntent(id);
-      return intent.startup !== 'failed' && intent.task_id === taskId;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return true;
-    }
-    try {
-      const intent = this.store.readResumeIntent(id);
-      if (intent.startup === 'failed') return false;
-      const source = this.store.read(intent.from_run_id);
-      return source.task_id === undefined || source.task_id === taskId;
-    } catch { return true; }
-  }
   async mark(plan: HeadlessPlan, via: LaunchVia = 'auto'): Promise<void> {
+    await (this.deps.verifyWorkflow ?? verifyWorkflowLaunch)(plan.hubUrl, plan.task_id, plan.role, plan.workflow, plan.base_version);
     await hubPublish(plan.hubUrl, {task_id:plan.task_id,role:'human',content_type:'note',expected_version:plan.base_version,
       payload:{summary:`launch: ${plan.role} (base v${plan.base_version})`,body:`Recorded headless launch of ${plan.role} via ${via}; attempt_id=${plan.attempt_id}.`,
         launch:{protocol_version:2,role:plan.role,base_version:plan.base_version,via,route:plan.route,route_source:plan.route_source,
-          target_kind:plan.target_kind ?? 'headless-posix',target_digest:plan.target_digest,launch_mode:'headless',attempt_id:plan.attempt_id,trigger_version:plan.trigger_version,
-          ...(plan.recovery_of_version === undefined ? {} : {recovery_of_version:plan.recovery_of_version})}}});
+          target_kind:plan.target_kind ?? 'headless-posix',target_digest:plan.target_digest,launch_mode:'headless',attempt_id:plan.attempt_id,trigger_version:plan.trigger_version}}});
   }
   /** Reserve synchronously before detached handshake, preventing a second writer. */
   launch(plan: HeadlessPlan): void {
@@ -269,6 +218,8 @@ export class HeadlessRuntime {
             throw new AdmissionStale(`plan is stale: ${(e as Error).message}`);
           }
         }
+        try { await (this.deps.verifyWorkflow ?? verifyWorkflowLaunch)(plan.hubUrl, plan.task_id, plan.role, plan.workflow); }
+        catch (error) { throw new AdmissionStale((error as Error).message); }
         const taskBusy = taskOccupants(this.store, plan.task_id);
         if (taskBusy.length > 0) throw new AdmissionCovered(`task ${plan.task_id} already has incomplete run(s): ${taskBusy.map(o => o.run_id).join(', ')}`);
         const identity=plan.ownership.session_identity??plan.sessionPlan?.admission;
@@ -376,7 +327,7 @@ export class HeadlessRuntime {
       if (!applicable(task)) continue;
       try {
         if (this.store.readCompletionCheck(meta)) { this.completions.delete(id); continue; }
-        if (view.tasks.get(task)!.status === 'closed') {
+        if (view.tasks.get(task)!.state_properties?.absorbing === true) {
           const version = view.tasks.get(task)!.version;
           await this.store.claimCompletionCheck(meta, { outcome: 'ignored-closed', ...(version !== undefined ? { evidence_version: version } : {}) });
           this.completions.delete(id);
@@ -403,21 +354,27 @@ export class HeadlessRuntime {
         const next = records.filter(r => r.task_id === task && r.version > base && launchMarker(r)?.role === owned.role && launchMarker(r)!.base_version > base)
           .reduce((upper, r) => Math.min(upper, launchMarker(r)!.base_version), Infinity);
         const delivery = records.find(r => r.task_id === task && r.version > base && r.version <= next && r.role === owned.role && isDelivery(r));
-        const closed = effectiveCloseDecisionVersion(records.filter(r => r.task_id === task));
+        const closed = effectiveCloseDecisionVersion(records.filter(r => r.task_id === task), view.tasks.get(task)?.workflow_snapshot);
         const outcome = closed !== undefined ? 'ignored-closed' : delivery ? 'delivered' : 'missing-delivery-notification-reserved';
         const claimed = await this.store.claimCompletionCheck(meta, { outcome,
           evidence_version: records.reduce((max, r) => r.task_id === task ? Math.max(max, r.version) : max, 0),
           ...(outcome === 'delivered' ? { delivery_version: delivery!.version } : {}) });
         await this.diagnostics.recover(`completion-result:${id}`);
         this.completions.delete(id);
-        if (claimed && outcome === 'missing-delivery-notification-reserved') await this.report(owned, 'stopped-without-publish', meta);
+        if (claimed && outcome === 'missing-delivery-notification-reserved') {
+          const start = Date.parse(meta.started_at), end = Date.parse(meta.ended_at!);
+          const yielded = records.some(r => r.task_id === task && r.version > base && r.version <= next &&
+            r.role === owned.role && r.content_type === 'note' && r.payload.ack !== true && r.payload.launch === undefined &&
+            Date.parse(r.timestamp) >= start && Date.parse(r.timestamp) <= end);
+          await this.report(owned, 'stopped-without-publish', meta, undefined, yielded);
+        }
       } catch (e) { await this.diagnostics.repeat(`completion-result:${id}`, (e as Error).message, `detached completion result check failed run=${id}: ${(e as Error).message}`); }
     }
   }
-  private async observeSilence(owned: Owned, meta: RunMeta, options: { now: number; stallMs: number; tasks: ReadonlyMap<string, { status: string }> }): Promise<void> {
+  private async observeSilence(owned: Owned, meta: RunMeta, options: { now: number; stallMs: number; tasks: ReadonlyMap<string, { status: string; state_properties?: import("../../protocol/workflow.js").StateProperties }> }): Promise<void> {
     const id = meta.run_id;
     if (owned.uncertain || meta.status !== 'running' || meta.root_exited_at || meta.ended_at || meta.stop_request ||
-        !options.tasks.has(owned.task.task_id) || options.tasks.get(owned.task.task_id)!.status === 'closed') {
+        !options.tasks.has(owned.task.task_id) || options.tasks.get(owned.task.task_id)!.state_properties?.absorbing === true) {
       this.silence.delete(id); return;
     }
     try {
@@ -444,8 +401,8 @@ export class HeadlessRuntime {
     if (this.busy(task)) return false;
     const deliveries = records.filter(r => r.task_id === task && r.version > lower && r.version <= upper && isDelivery(r));
     if (!deliveries.length) return true;
-    // Refresh only on a delivery edge. A failed/incomplete inventory is unknown,
-    // never proof of absence (including a lost startup handshake).
+    // Refresh only on a delivery edge. Unreadable metadata remains unknown;
+    // absent metadata is skipped with a degraded diagnostic, never repaired here.
     const runs: RunMeta[] = [];
     let inventory;
     try {
@@ -458,10 +415,18 @@ export class HeadlessRuntime {
     }
     await this.diagnostics.recover('delivery-inventory');
     let failure: unknown;
+    const missing: string[] = [];
     for (const result of inventory) {
       const scope = `delivery-inventory:${result.id}`;
       if (result.kind === 'error') {
         if (this.store.isQuarantined(result.id)) continue;
+        // Only an attributable file absence is tolerated. A protocol/transport
+        // failure (even ENOENT) cannot establish that this archive lacks meta.
+        if (result.origin === 'file' && (result.error as NodeJS.ErrnoException)?.code === 'ENOENT' && this.store.isMetaMissing(result.id)) {
+          missing.push(result.id);
+          await this.diagnostics.recover(scope);
+          continue;
+        }
         // Inventory is rig-wide. An unreadable run cannot be attributed to
         // the task whose delivery happened to trigger this scan.
         await this.diagnostics.repeat(scope, (result.error as Error).message, `detached delivery observation unknown run_id=${result.id}: ${(result.error as Error).message}`);
@@ -471,6 +436,12 @@ export class HeadlessRuntime {
         if (result.meta.task_id === task && result.meta.headless) runs.push(result.meta);
       }
     }
+    const missingScope = 'delivery-inventory-missing-meta';
+    if (missing.length) {
+      missing.sort();
+      await this.diagnostics.repeat(missingScope, JSON.stringify(missing),
+        `detached delivery inventory degraded: skipped_missing_meta=${missing.length}; run_ids=${missing.slice(0, 10).join(',')}${missing.length > 10 ? ',...' : ''}; inspect tut ps`);
+    } else await this.diagnostics.recover(missingScope);
     if (failure !== undefined) throw failure; // Retain the delivery interval.
     if (runs.some(m => !complete(m))) return false;
     for (const record of deliveries) {
@@ -500,15 +471,15 @@ export class HeadlessRuntime {
     }
     return true;
   }
-  closeTask(taskId: string, closeVersion?: number): void {
+  closeTask(taskId: string, closeVersion?: number): Promise<void> {
     const atClose = this.occupied.get(taskId);
-    if (!atClose || this.stopping.has(taskId)) return;
+    if (!atClose || this.stopping.has(taskId)) return Promise.resolve();
     this.stopping.add(taskId);
     // A close arriving during startup waits for that very handshake, outside
     // the compare queue, then uses only the cooperative stop protocol.
     // the consumption is audited to the closed task (best-effort, deduped
     // by audit_id; failures logged, never retried blind, never rollback).
-    void (async () => {
+    return (async () => {
       await Promise.all([...this.starting]);
       // A queued local candidate may have yielded admission to a CLI run.
       // Consume that current reservation, not the candidate captured at close.
@@ -558,7 +529,8 @@ export class HeadlessRuntime {
     try {
       records = await this.deps.read(input.task_id);
       if (input.close_version === undefined) {
-        const confirmed = effectiveCloseDecisionVersion(records);
+        const context = await hubRead(this.deps.hubUrl, input.task_id);
+        const confirmed = effectiveCloseDecisionVersion(records, context.workflow_snapshot);
         if (confirmed !== undefined) input = { ...input, close_version: confirmed };
       }
     } catch (e) {
@@ -578,7 +550,7 @@ export class HeadlessRuntime {
       this.deps.log(`close-stop audit ${input.task_id} unconfirmed (Hub error: ${(e as Error).message}); stop outcome above stands, audit not retried`);
     }
   }
-  private async report(owned: Owned, reason: string, meta?: RunMeta, detail?: string): Promise<void> {
+  private async report(owned: Owned, reason: string, meta?: RunMeta, detail?: string, notifyYield = false): Promise<void> {
     const diagnostic = reason === 'run-unconfirmed' || reason === 'stopped-without-publish';
     // Failure key is shared by spawn/error/root observations of one attempt.
     const key = `headless:${owned.attempt}:${diagnostic ? reason : 'give-up'}`;
@@ -586,7 +558,10 @@ export class HeadlessRuntime {
       await this.notices.once(key,async () => {
         const body = `${owned.task.title}; task_id=${owned.task.task_id}; role=${owned.role}; agent=${owned.agent}; attempt_id=${owned.attempt}; reason=${reason}; received_at=${new Date().toISOString()}${owned.run ? `; run_id=${owned.run}` : ''}${meta?.exit_code !== undefined ? `; exit_code=${meta.exit_code}` : ''}${meta?.exit_signal ? `; signal=${meta.exit_signal}` : ''}${detail ? `; ${detail}` : ''}; inspect tut ps / tut attach${owned.run ? ` ${owned.run}` : ''} and task context; explicitly wake after resolving.`;
         if (diagnostic) {
-          if (await this.diagnostics.claim(key, reason, body)) this.deps.log(body);
+          if (await this.diagnostics.claim(key, reason, body)) {
+            this.deps.log(body);
+            if (notifyYield) await this.deps.send({title:`TUT ${owned.task.task_id}: detached yielded without delivery`,body,task_id:owned.task.task_id});
+          }
           return;
         }
         this.deps.log(body);
@@ -610,12 +585,12 @@ class AdmissionStale extends Error {
 }
 
 function isDelivery(record: ContextRecord): boolean {
-  return ['architect', 'executor', 'reviewer'].includes(record.role) && ['design', 'code_changes', 'revision', 'review'].includes(record.content_type);
+  return typeof record.role === 'string' && record.role !== 'human' && ['design', 'code_changes', 'revision', 'review'].includes(record.content_type);
 }
 interface ObservationMarker { role: string; base_version: number; launch_mode?: string; attempt_id?: string }
 function launchMarker(record: ContextRecord): ObservationMarker | undefined {
   if (record.content_type !== 'note') return;
   const m = record.payload.launch as Partial<ObservationMarker> | undefined;
-  if (!m || !['architect','executor','reviewer'].includes(m.role ?? '') || !Number.isSafeInteger(m.base_version) || m.base_version! < 0 || m.base_version! >= record.version) return;
+  if (!m || !(typeof m.role === 'string' && m.role.length > 0) || !Number.isSafeInteger(m.base_version) || m.base_version! < 0 || m.base_version! >= record.version) return;
   return m as ObservationMarker;
 }

@@ -1,6 +1,6 @@
 import { realpathSync } from "node:fs";
 import path from "node:path";
-import { rigHash } from "../../hub/rig-identity.js";
+import { rigHash } from "../../core/rig/identity.js";
 import { HerdrClient } from "../launcher/legacy-herdr-client.js";
 import { resolvePaneShellDialect, PaneShellError } from "../launcher/shell-renderer.js";
 import type { DoctorContext, DoctorCheck, DoctorStatus } from "../../core/doctor/types.js";

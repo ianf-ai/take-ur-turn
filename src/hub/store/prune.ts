@@ -1,10 +1,13 @@
+import type { RequestMetrics } from "../request-metrics.js";
 /** Internal closed-task disposal. Store supplies the mutation queues. */
 import { constants } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
-import { cp, lstat, mkdir, open, readFile, readdir, realpath, rm } from "node:fs/promises";
+import { cp, lstat, mkdir, open, readFile, readdir, realpath, rm, writeFile, rename, unlink, readlink } from "node:fs/promises";
 import path from "node:path";
 import { ErrorCode } from "../../protocol/types.js";
-import { StoreError, isErrnoException } from "./artifacts.js";
+import { StoreError, isErrnoException, validateMetaArtifact, snapshotCarrier, type TaskMeta } from "./artifacts.js";
+import type { WorkflowSnapshot } from '../../protocol/workflow.js';
+import { canonical } from '../workflow-snapshot.js';
 import type { RecordIO } from "./record-io.js";
 
 export interface PruneTaskInput {
@@ -50,10 +53,12 @@ export async function prunedTaskIds(io: RecordIO): Promise<Set<string>> {
 }
 
 /** Latest identifiable intent per task, separate from permanent ID reservation. */
-export async function pruneEvents(io: RecordIO): Promise<PruneEvent[]> {
+export async function pruneEvents(io: RecordIO, metrics?: RequestMetrics): Promise<PruneEvent[]> {
   let raw: string;
   try {
-    raw = await readFile(path.join(io.tasksDir(), ".pruned.jsonl"), "utf8");
+    const bytes = await readFile(path.join(io.tasksDir(), ".pruned.jsonl"));
+    if (metrics) metrics.values.audit_bytes_read += bytes.length;
+    raw = bytes.toString("utf8");
   } catch (error) {
     if (isErrnoException(error, "ENOENT")) return [];
     throw error;
@@ -98,7 +103,7 @@ async function appendIntent(io: RecordIO, entry: PruneTaskResult): Promise<void>
   }
 }
 
-export async function disposeTask(io: RecordIO, taskId: string, input: PruneTaskInput, beforeRemove: () => void, onIntent: (id: string) => void): Promise<PruneTaskResult> {
+export async function disposeTask(io: RecordIO, taskId: string, input: PruneTaskInput, beforeRemove: () => void, onIntent: (id: string) => void, snapshot?: WorkflowSnapshot): Promise<PruneTaskResult> {
   const source = io.taskDir(taskId);
   const info = await lstat(source);
   if (!info.isDirectory() || info.isSymbolicLink()) {
@@ -118,6 +123,20 @@ export async function disposeTask(io: RecordIO, taskId: string, input: PruneTask
         await cp(path.join(source, name), path.join(archive, name), {
           recursive: true, force: false, errorOnExist: true, verbatimSymlinks: true,
         });
+      }
+      // Compare every copied file before materializing the archived carrier.
+      await verifyCopy(source, archive);
+      const original = await readFile(path.join(source, 'meta.json'));
+      const meta = validateMetaArtifact(JSON.parse(original.toString('utf8')), 'archive meta', taskId);
+      if (meta.workflow_snapshot_ref !== undefined) {
+        if (!snapshot || snapshot.digest !== meta.workflow_snapshot_ref.digest) throw new Error('archive frozen snapshot unavailable');
+        // Source material of this name is evidence too: never overwrite it.
+        await writeFile(path.join(archive, 'meta.reference.json'), original, { flag: 'wx' });
+        const inline = snapshotCarrier(meta, snapshot, 'inline');
+        await atomicArchiveMeta(path.join(archive, 'meta.json'), inline);
+        const verified = validateMetaArtifact(JSON.parse(await readFile(path.join(archive, 'meta.json'), 'utf8')), 'archive meta', taskId);
+        if (canonical(verified) !== canonical(inline) || verified.workflow_snapshot_ref !== undefined ||
+          !(await readFile(path.join(archive, 'meta.reference.json'))).equals(original)) throw new Error('archive verification failed');
       }
     } catch (error) {
       throw new StoreError(ErrorCode.VALIDATION_ERROR, `archive failed; task retained (any partial copy is retained too): ${(error as Error).message}`);
@@ -141,4 +160,23 @@ export async function disposeTask(io: RecordIO, taskId: string, input: PruneTask
     throw new StoreError(ErrorCode.VALIDATION_ERROR, `prune intent recorded but removal failed; inspect task before retrying: ${(error as Error).message}`);
   }
   return entry;
+}
+
+/** Verify regular bytes and symlink identities; archives preserve both. */
+async function verifyCopy(source: string, target: string): Promise<void> {
+  for (const name of await readdir(source)) {
+    const from = path.join(source, name), to = path.join(target, name);
+    const info = await lstat(from);
+    if (info.isDirectory()) await verifyCopy(from, to);
+    else if (info.isSymbolicLink() && await readlink(from) !== await readlink(to)) throw new Error(`archive link differs: ${name}`);
+    else if (info.isFile() && !(await readFile(from)).equals(await readFile(to))) throw new Error(`archive bytes differ: ${name}`);
+  }
+}
+
+async function atomicArchiveMeta(target: string, meta: TaskMeta): Promise<void> {
+  const temporary = `${target}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(temporary, JSON.stringify(meta, null, 2) + '\n', { flag: 'wx' });
+    await rename(temporary, target);
+  } finally { await unlink(temporary).catch(() => undefined); }
 }

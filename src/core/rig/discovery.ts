@@ -1,7 +1,9 @@
+import { assertWorkflowProtocol } from '../../protocol/workflow-consumption.js';
 /** Local Hub identity handshake. Discovery is read-only; only `up` provisions. */
 import { existsSync, realpathSync } from "node:fs";
 import { createServer } from "node:net";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 export function canonicalRoot(root: string): string {
   const absolute = path.resolve(root);
@@ -20,32 +22,40 @@ export function resolveRigRoot(cwd = process.cwd(), env: NodeJS.ProcessEnv = pro
   }
 }
 
-export type HubIdentity = { root?: string };
+export type HubIdentity = { root?: string; workflow_protocol_version?: unknown };
 export async function probeHub(url: string, fetchImpl: typeof fetch = fetch): Promise<HubIdentity | undefined> {
-  // Retry transport failures once to tolerate cold Hub state folding. Each attempt
-  // stays at 800ms: an unresponsive Hub now costs up to ~1.6s instead of ~800ms.
+  // Retry transport failures once, with 100ms backoff to let a busy Hub recover.
+  // Two 800ms budgets (headers and body) plus backoff bound the wait to ~1.7s.
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const response = await fetchImpl(new URL("/state", url), {
+      const response = await fetchImpl(new URL("/identity", url), {
         signal: AbortSignal.timeout(800), headers: { Connection: "close" }, redirect: "manual",
       });
       if (!response.ok) return {};
       const body: unknown = await response.json();
       if (body && typeof body === "object" && "hub_root" in body &&
           typeof body.hub_root === "string" && path.isAbsolute(body.hub_root)) {
-        return { root: canonicalRoot(body.hub_root) };
+        return { root: canonicalRoot(body.hub_root), workflow_protocol_version: (body as { workflow_protocol_version?: unknown }).workflow_protocol_version };
       }
       return {};
     } catch (error) {
       // A responder with invalid JSON is not an offline endpoint.
       if (error instanceof SyntaxError) return {};
       if (attempt === 1) return undefined;
+      await delay(100);
     }
   }
 }
 
 function mismatch(url: string, root: string, identity: HubIdentity): Error {
   return new Error(`foreign hub / workspace mismatch at ${url}: hub_root=${identity.root ?? "unknown (identity handshake missing)"}, expected ${root}. Run 'tut up' in the intended workspace without --url, or use --url for that workspace's hub; upgrade/restart older hubs to expose hub_root.`);
+}
+async function verifyDiscoveredHub(url: string, root: string): Promise<string> {
+  const identity = await probeHub(url);
+  if (identity === undefined) throw new TypeError(`fetch failed: identity handshake unavailable at ${url}/identity`);
+  if (identity.root !== root) throw mismatch(url, root, identity);
+  assertWorkflowProtocol(identity);
+  return url;
 }
 
 const discoveryUrls = Array.from({ length: 100 }, (_, i) => `http://127.0.0.1:${3001 + i * 2}`);
@@ -67,13 +77,13 @@ export async function discoverHub(root: string, urls: readonly string[] = discov
 
 export async function resolveCliHubUrl(url: string, explicit: boolean, root = resolveRigRoot(), urls?: readonly string[]): Promise<string> {
   const identity = await probeHub(url);
-  if (identity?.root === root) return url;
+  if (identity?.root === root) { assertWorkflowProtocol(identity); return url; }
   if (explicit) {
     if (identity) throw mismatch(url, root, identity);
-    throw new TypeError(`fetch failed: identity handshake unavailable at ${url}/state`);
+    throw new TypeError(`fetch failed: identity handshake unavailable at ${url}/identity`);
   }
   const own = await discoverHub(root, urls);
-  if (own) return own;
+  if (own) return verifyDiscoveredHub(own, root);
   throw new Error(`No verified hub for workspace ${root}${identity ? ` (foreign hub at ${url})` : ""}. Run 'tut up' in this workspace to start its own serve/notify pair.`);
 }
 
@@ -81,10 +91,10 @@ export async function resolveCliHubUrl(url: string, explicit: boolean, root = re
  * Hub must first yield to bounded workspace discovery, never supply metadata. */
 export async function resolveLegacyLaunchHubUrl(url: string, root = resolveRigRoot(), explicit = Boolean(process.env.TUT_HUB_URL)): Promise<string> {
   const identity = await probeHub(url);
-  if (identity?.root === root) return url;
+  if (identity?.root === root) { assertWorkflowProtocol(identity); return url; }
   if (!explicit) {
     const own = await discoverHub(root);
-    if (own) return own;
+    if (own) return verifyDiscoveredHub(own, root);
   }
   if (identity?.root) throw new Error(`hub ownership mismatch — ${mismatch(url, root, identity).message}`);
   return url;

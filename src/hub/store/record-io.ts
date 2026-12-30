@@ -1,6 +1,7 @@
 /** Internal file operations. Store owns all mutation admission and queues; callers must use Store. */
 
 import { appendFile, link, lstat, mkdir, readFile, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
+import type { RequestMetrics } from "../request-metrics.js";
 import { type Dirent } from "node:fs";
 import path from "node:path";
 import { ErrorCode, type ContextRecord } from "../../protocol/types.js";
@@ -105,6 +106,11 @@ export class RecordIO {
     return readFile(filePath, "utf8");
   }
 
+  /** Preserve damaged operation state without rewriting its bytes. */
+  preserveFile(source: string, target: string): Promise<void> {
+    return rename(source, target);
+  }
+
   // --- internals -----------------------------------------------------------
 
   tasksDir(): string {
@@ -140,10 +146,12 @@ export class RecordIO {
     }
   }
 
-  async readMeta(taskId: string): Promise<TaskMeta | null> {
+  async readMeta(taskId: string, metrics?: RequestMetrics): Promise<TaskMeta | null> {
     let raw: string;
     try {
-      raw = await readFile(this.metaPath(taskId), "utf8");
+      const bytes = await readFile(this.metaPath(taskId));
+      if (metrics) { metrics.values.meta_files_read++; metrics.values.meta_bytes_read += bytes.length; }
+      raw = bytes.toString("utf8");
     } catch (e) {
       if (isErrnoException(e, "ENOENT")) return null;
       throw e;
@@ -157,10 +165,14 @@ export class RecordIO {
    * partial JSON.
    */
   async writeMeta(taskId: string, meta: TaskMeta): Promise<void> {
-    const target = this.metaPath(taskId);
+    await this.writeJson(this.metaPath(taskId), meta);
+  }
+
+  /** Mutable operation state; records still use exclusive publication. */
+  async writeJson(target: string, value: unknown): Promise<void> {
     const temp = tempPathFor(target);
     try {
-      await writeFile(temp, JSON.stringify(meta, null, 2) + "\n", "utf8");
+      await writeFile(temp, JSON.stringify(value, null, 2) + "\n", "utf8");
       await rename(temp, target);
     } catch (e) {
       await unlink(temp).catch(() => undefined); // best-effort temp cleanup
@@ -196,8 +208,9 @@ export class RecordIO {
    * tolerance readRecords always had (a vanished task reads as an empty
    * sequence, never an error).
    */
-  async taskDirNames(taskId: string): Promise<string[]> {
+  async taskDirNames(taskId: string, metrics?: RequestMetrics): Promise<string[]> {
     try {
+      if (metrics) metrics.values.task_dir_scans++;
       return await readdir(this.taskDir(taskId));
     } catch (e) {
       if (isErrnoException(e, "ENOENT")) return [];
@@ -233,6 +246,7 @@ export class RecordIO {
   async readNamedRecordsPaired(
     taskId: string,
     names: readonly string[],
+    metrics?: RequestMetrics,
   ): Promise<Array<{ name: string; record: ContextRecord }>> {
     const sorted = [...names].sort((a, b) => (recordFileVersion(a) ?? 0) - (recordFileVersion(b) ?? 0));
     const paired: Array<{ name: string; record: ContextRecord }> = [];
@@ -245,6 +259,7 @@ export class RecordIO {
         let bytes: Buffer;
         try {
           bytes = await readFile(filePath);
+          if (metrics) { metrics.values.record_files_read++; metrics.values.record_bytes_read += bytes.length; }
         } catch (e) {
           throw new StoreError(ErrorCode.VALIDATION_ERROR, `cannot read record ${filePath}: ${(e as Error).message}`);
         }
@@ -256,7 +271,7 @@ export class RecordIO {
           parseError = e; // broken JSON OR structurally invalid — either way unusable as-is
         }
         if (record === null) {
-          record = await recoveredRecordFor(this, taskId, name, version, bytes);
+          record = await recoveredRecordFor(this, taskId, name, version, bytes, metrics);
           if (record === null) {
             const detail = parseError instanceof StoreError
               ? parseError.message
@@ -287,15 +302,17 @@ export class RecordIO {
   }
 
   /** readNamedRecordsPaired without the names (consumers that never reuse). */
-  async readNamedRecords(taskId: string, names: readonly string[]): Promise<ContextRecord[]> {
-    return (await this.readNamedRecordsPaired(taskId, names)).map((p) => p.record);
+  async readNamedRecords(taskId: string, names: readonly string[], metrics?: RequestMetrics): Promise<ContextRecord[]> {
+    return (await this.readNamedRecordsPaired(taskId, names, metrics)).map((p) => p.record);
   }
 
   /** Parse recovery.jsonl (absent file → []). Malformed lines are skipped: a line that cannot parse can satisfy no digest check. A manifest that exists but cannot be READ (permissions, a directory squatting on the name) is a diagnosable storage error, not an empty manifest — it becomes VALIDATION_ERROR so the task reports degraded with the cause instead of silently ignoring its registrations. */
-  async readRecoveryEntries(taskId: string): Promise<RecoveryEntry[]> {
+  async readRecoveryEntries(taskId: string, metrics?: RequestMetrics): Promise<RecoveryEntry[]> {
     let raw: string;
     try {
-      raw = await readFile(path.join(this.taskDir(taskId), "recovery.jsonl"), "utf8");
+      const bytes = await readFile(path.join(this.taskDir(taskId), "recovery.jsonl"));
+      if (metrics) metrics.values.recovery_bytes_read += bytes.length;
+      raw = bytes.toString("utf8");
     } catch (e) {
       if (isErrnoException(e, "ENOENT")) return [];
       throw new StoreError(
@@ -382,8 +399,9 @@ export async function recoveredRecordFor(
   fileName: string,
   version: number,
   corruptBytes: Buffer,
+  metrics?: RequestMetrics,
 ): Promise<ContextRecord | null> {
-  const entries = await io.readRecoveryEntries(taskId);
+  const entries = await io.readRecoveryEntries(taskId, metrics);
   let match: RecoveryEntry | undefined;
   for (const entry of entries) {
     if (entry.file === fileName) match = entry; // last registration stands
@@ -393,6 +411,7 @@ export async function recoveredRecordFor(
   let copyBytes: Buffer;
   try {
     copyBytes = await io.readBytes(path.join(io.taskDir(taskId), match.recovered_file));
+    if (metrics) metrics.values.recovery_bytes_read += copyBytes.length;
   } catch {
     return null;
   }

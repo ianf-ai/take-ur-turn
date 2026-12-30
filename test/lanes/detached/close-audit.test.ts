@@ -1,3 +1,4 @@
+import { fixtureSnapshot } from '../../helpers/frozen-workflow.js';
 import { reapFixtureRuns } from '../../helpers/fixture-reaper.js';
 import { writeNodeExecutable } from '../../helpers/executable.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -8,10 +9,10 @@ import { RunStore, type HeadlessOwnership } from '../../../src/core/run/store.js
 import { startRun, stopRun } from '../../../src/core/run/control.js';
 import { HeadlessRuntime } from '../../../src/standalone/launcher-detached/runtime.js';
 import { createHeadlessRevalidate } from '../../../src/core/notifier/notifier.js';
-import { effectiveCloseDecisionVersion, closeStopAuditId, hasCloseStopAudit } from '../../../src/core/run/close-audit.js';
+import { effectiveCloseDecisionVersion, closeStopAuditId, hasCloseStopAudit, publishCloseStopAudit } from '../../../src/core/run/close-audit.js';
 import type { ContextRecord } from '../../../src/protocol/types.js';
-import { startServer, type RunningServer } from '../../../src/hub/server.js';
-import { hubCreate, hubRead, hubPublish, hubDecide } from '../../../src/hub/hub-client.js';
+import { startServer, type RunningServer } from '../../../src/app/server.js';
+import { hubCreate, hubRead, hubPublish, hubDecide } from '../../../src/core/hub-client.js';
 
 // Source modules exercise policy; the actual detached supervisor is the built
 // same-package module used in installed execution (never a PATH tut).
@@ -52,16 +53,22 @@ describe('the effective close version is the one that CLOSED the task', () => {
   function decision(version: number): ContextRecord { return { version, task_id: 't', role: 'human', content_type: 'decision', timestamp: 't', payload: { summary: 's', body: 'b', decision: 'close', by: 'test-user' } }; }
   function note(version: number): ContextRecord { return { version, task_id: 't', role: 'human', content_type: 'note', timestamp: 't', payload: { summary: 's', body: 'b' } }; }
   it('the FIRST close wins; later idempotent closes and notes never displace it', () => {
-    expect(effectiveCloseDecisionVersion([decision(2)])).toBe(2);
-    expect(effectiveCloseDecisionVersion([decision(2), note(3), decision(5), note(6), decision(9)])).toBe(2);
-    expect(effectiveCloseDecisionVersion([note(1)])).toBeUndefined();
+    expect(effectiveCloseDecisionVersion([decision(2)], fixtureSnapshot())).toBe(2);
+    expect(effectiveCloseDecisionVersion([decision(2), note(3), decision(5), note(6), decision(9)], fixtureSnapshot())).toBe(2);
+    expect(effectiveCloseDecisionVersion([note(1)], fixtureSnapshot())).toBeUndefined();
+  });
+  it('legacy accepted approval is terminal without causing absorbing cleanup', () => {
+    const record=(version:number,role:string,content_type:string,payload={})=>({version,task_id:'t',role,content_type,timestamp:'t',payload:{summary:'fixture',body:'actual legacy evidence',...payload}});
+    const accepted=[record(1,'architect','design'),record(2,'executor','code_changes'),record(3,'reviewer','review',{verdict:'pass'}),record(4,'human','decision',{decision:'approve'})];
+    expect(effectiveCloseDecisionVersion(accepted,fixtureSnapshot())).toBeUndefined();
+    expect(effectiveCloseDecisionVersion([...accepted,decision(5)],fixtureSnapshot())).toBe(5);
   });
   it('audit_id and dedup stay stable across later repeated closes', () => {
-    const input = { task_id: 't', close_version: effectiveCloseDecisionVersion([decision(2), note(3), decision(5)])!, run: { run_id: 'r1' } };
+    const input = { task_id: 't', close_version: effectiveCloseDecisionVersion([decision(2), note(3), decision(5)], fixtureSnapshot())!, run: { run_id: 'r1' } };
     const auditId = closeStopAuditId(input);
     expect(auditId).toBe('close-stop:v2:r1');
     const laterView = [decision(2), note(3), decision(5), note(7)];
-    const rederived = closeStopAuditId({ ...input, close_version: effectiveCloseDecisionVersion(laterView)! });
+    const rederived = closeStopAuditId({ ...input, close_version: effectiveCloseDecisionVersion(laterView, fixtureSnapshot())! });
     expect(rederived).toBe(auditId);
     const auditNote: ContextRecord = { version: 8, task_id: 't', role: 'human', content_type: 'note', timestamp: 't', payload: { summary: 's', body: 'b', operation: 'close-stop', audit_id: auditId } };
     expect(hasCloseStopAudit(laterView.concat([auditNote]), auditId)).toBe(true);
@@ -72,13 +79,14 @@ describe('the effective close version is the one that CLOSED the task', () => {
     const store = new RunStore(r);
     const created = await hubCreate(server.url, { title: 'two closes', description: 'b', creator: 'test-user', role: 'executor' });
     await hubDecide(server.url, { task_id: created.task_id, decision: 'close', by: 'test-user' });
-    const firstClose = effectiveCloseDecisionVersion((await hubRead(server.url, created.task_id)).versions);
+    const firstRead = await hubRead(server.url, created.task_id);
+    const firstClose = effectiveCloseDecisionVersion(firstRead.versions, firstRead.workflow_snapshot);
     expect(firstClose).toBeDefined();
     await hubDecide(server.url, { task_id: created.task_id, decision: 'close', by: 'someone-else' });
     const agent = fixtureAgent(r);
     const runId = await spawnManaged(store, agent, r, created.task_id, 'executor');
     const logs: string[] = [];
-    const runtime = new HeadlessRuntime(r, {
+    const runtime = new HeadlessRuntime(r, { verifyWorkflow:async()=>{},
       stop: builtControl.stopRun, send: async () => {}, log: line => logs.push(line),
       read: async id => (await hubRead(server.url, id)).versions, hubUrl: server.url,
     });
@@ -109,7 +117,7 @@ describe('close-stop audit (real Hub integration)', () => {
     const runId = await spawnManaged(store, agent, r, created.task_id, 'executor');
 
     const logs: string[] = [];
-    const runtime = new HeadlessRuntime(r, {
+    const runtime = new HeadlessRuntime(r, { verifyWorkflow:async()=>{},
       start: builtControl.startRun, stop: builtControl.stopRun,
       send: async () => {}, log: line => logs.push(line),
       read: async id => (await hubRead(server.url, id)).versions,
@@ -148,7 +156,7 @@ describe('close-stop audit (real Hub integration)', () => {
     const agent = fixtureAgent(r);
     const runId = await spawnManaged(store, agent, r, created.task_id, 'executor');
     const logs: string[] = [];
-    const runtime = new HeadlessRuntime(r, {
+    const runtime = new HeadlessRuntime(r, { verifyWorkflow:async()=>{},
       stop: builtControl.stopRun, send: async () => {}, log: line => logs.push(line),
       read: async id => (await hubRead(server.url, id)).versions, hubUrl: server.url,
     });
@@ -172,7 +180,7 @@ describe('close-stop audit (real Hub integration)', () => {
     const held = heldAgent(r, 'done-agent'); const agent = held.agent;
     const runId = await builtControl.startRun(store, [agent], r, created.task_id, { headless: ownership('executor', created.task_id) });
     const logs: string[] = [];
-    const runtime = new HeadlessRuntime(r, {
+    const runtime = new HeadlessRuntime(r, { verifyWorkflow:async()=>{},
       stop: builtControl.stopRun, send: async () => {}, log: line => logs.push(line),
       read: async id => (await hubRead(server.url, id)).versions, hubUrl: server.url,
     });
@@ -193,7 +201,7 @@ describe('close-stop audit (real Hub integration)', () => {
     const agent = fixtureAgent(r);
     const runId = await spawnManaged(store, agent, r, 'offline-task', 'executor');
     const logs: string[] = [];
-    const runtime = new HeadlessRuntime(r, {
+    const runtime = new HeadlessRuntime(r, { verifyWorkflow:async()=>{},
       stop: builtControl.stopRun, send: async () => {}, log: line => logs.push(line),
       read: async () => { throw new Error('hub down'); },
       hubUrl: 'http://127.0.0.1:1',
@@ -218,7 +226,7 @@ describe('syncNew discovers CLI-started managed resumes', () => {
     const logs: string[] = [];
     const start = vi.fn(builtControl.startRun);
     const stop = vi.fn(builtControl.stopRun);
-    const runtime = new HeadlessRuntime(r, { start, stop, send: async () => {}, log: line => logs.push(line),
+    const runtime = new HeadlessRuntime(r, { verifyWorkflow:async()=>{}, start, stop, send: async () => {}, log: line => logs.push(line),
       read: async id => (await hubRead(server.url, id)).versions, hubUrl: server.url });
     runtime.restore();
     const local = ownership('executor', task);
@@ -293,7 +301,7 @@ describe('syncNew discovers CLI-started managed resumes', () => {
     const agent = fixtureAgent(r);
     const logs: string[] = [];
     const stop = vi.fn(builtControl.stopRun);
-    const runtime = new HeadlessRuntime(r, {
+    const runtime = new HeadlessRuntime(r, { verifyWorkflow:async()=>{},
       stop, send: async () => {}, log: line => logs.push(line),
       read: async id => (await hubRead(server.url, id)).versions, hubUrl: server.url,
     });
@@ -331,7 +339,7 @@ describe('closure: the production revalidate factory (state+log consistency)', (
     await expect(revalidate(created.task_id, 'executor', 'attempt-x')).rejects.toThrow(/unreadable, cannot confirm gate freshness/);
     // And through the runtime: zero spawn, skip logged, no give-up noise.
     const logs: string[] = []; const started: string[] = [];
-    const runtime = new HeadlessRuntime(r, {
+    const runtime = new HeadlessRuntime(r, { verifyWorkflow:async()=>{},
       start: (async (...args: unknown[]) => { started.push(String(args.length)); throw new Error('must not spawn'); }) as unknown as typeof startRun,
       send: async () => {}, log: line => logs.push(line), read: async () => [],
       revalidate,
@@ -358,7 +366,7 @@ describe('closure: the production revalidate factory (state+log consistency)', (
       },
       readLog: async (taskId: string) => (await hubRead(server.url, taskId)).versions,
     });
-    await expect(revalidate(created.task_id, 'executor', 'attempt-y')).rejects.toThrow(/closed|close decision|consistent gate/);
+    await expect(revalidate(created.task_id, 'executor', 'attempt-y')).rejects.toThrow(/closed|close decision|consistent gate|workflow position/);
     expect(stateReads).toBeGreaterThanOrEqual(1);
   });
 
@@ -386,7 +394,7 @@ describe('seat takeover: a pending intent takes over a COMPLETED seat in the sam
     const created = await hubCreate(server.url, { title: 'seat handover', description: 'b', creator: 'test-user', role: 'executor', flow: 'direct' });
     const held = heldAgent(r, 'short-agent'); const shortAgent = held.agent;
     const logs: string[] = [];
-    const runtime = new HeadlessRuntime(r, {
+    const runtime = new HeadlessRuntime(r, { verifyWorkflow:async()=>{},
       stop: builtControl.stopRun, send: async () => {}, log: line => logs.push(line),
       read: async id => (await hubRead(server.url, id)).versions, hubUrl: server.url,
     });
@@ -423,7 +431,7 @@ describe('an adopted pending intent that becomes KNOWN-FAILED releases the seat'
     const pending = store.create();
     await store.writeStartIntent(pending, { task_id: 'failed-intent-task', headless: own, cwd: r, startup: 'pending' });
     const logs: string[] = [];
-    const runtime = new HeadlessRuntime(r, { send: async () => {}, log: line => logs.push(line), read: async () => [] });
+    const runtime = new HeadlessRuntime(r, { verifyWorkflow:async()=>{}, send: async () => {}, log: line => logs.push(line), read: async () => [] });
     runtime.syncNew();
     expect(runtime.busy('failed-intent-task')).toBe(true);
     // The handshake resolves as KNOWN-FAILED (startRun's failure path rewrites the intent).
@@ -434,7 +442,7 @@ describe('an adopted pending intent that becomes KNOWN-FAILED releases the seat'
     // A fresh auto candidate for the task is no longer blocked by the ghost seat.
     const agent = fixtureAgent(r);
     const started: string[] = [];
-    const launchy = new HeadlessRuntime(r, {
+    const launchy = new HeadlessRuntime(r, { verifyWorkflow:async()=>{},
       start: (async (...args: Parameters<typeof startRun>) => { const id = await builtControl.startRun(...args); started.push(id); return id; }) as typeof startRun,
       send: async () => {}, log: () => {}, read: async () => [],
     });
@@ -456,7 +464,7 @@ describe('online-created pending startup intents enter ownership via syncNew', (
     const store = new RunStore(r);
     const created = await hubCreate(server.url, { title: 'intent sync', description: 'b', creator: 'test-user', role: 'executor' });
     const logs: string[] = [];
-    const runtime = new HeadlessRuntime(r, {
+    const runtime = new HeadlessRuntime(r, { verifyWorkflow:async()=>{},
       stop: builtControl.stopRun, send: async () => {}, log: line => logs.push(line),
       read: async id => (await hubRead(server.url, id)).versions, hubUrl: server.url,
     });
@@ -487,7 +495,7 @@ describe('online-created pending startup intents enter ownership via syncNew', (
     const pending = store.create();
     await store.writeStartIntent(pending, { task_id: 'late-meta-task', headless: own, cwd: r, startup: 'pending' });
     const logs: string[] = [];
-    const runtime = new HeadlessRuntime(r, { send: async () => {}, log: line => logs.push(line), read: async () => [] });
+    const runtime = new HeadlessRuntime(r, { verifyWorkflow:async()=>{}, send: async () => {}, log: line => logs.push(line), read: async () => [] });
     runtime.restore();
     expect(runtime.busy('late-meta-task')).toBe(true);
     // The handshake completes: meta appears with the SAME attempt id.
@@ -524,7 +532,7 @@ describe('auto launch admission', () => {
     // Simulate a manual resume marker from ANOTHER attempt landing while the
     // auto plan waits for the admission lock.
     await hubPublish(server.url, { task_id: created.task_id, role: 'human', content_type: 'note', payload: { summary: 'launch', body: 'b', launch: { protocol_version: 2, role: 'executor', base_version: 0, via: 'manual', route: { agent, args: [] }, route_source: 'task-cast', target_kind: 'headless-posix', launch_mode: 'headless', attempt_id: '11111111-2222-3333-4444-555555555555', trigger_version: 0 } } });
-    const runtime = new HeadlessRuntime(r, {
+    const runtime = new HeadlessRuntime(r, { verifyWorkflow:async()=>{},
       start: (async (...args: Parameters<typeof startRun>) => { const id = await realStart(...args); started.push(id); return id; }) as typeof startRun,
       send: async () => {}, log: line => logs.push(line),
       read: async id => (await hubRead(server.url, id)).versions, hubUrl: server.url,
@@ -594,7 +602,7 @@ describe('auto launch admission', () => {
     const runId = await spawnManaged(store, agent, r, 'covered-task', 'executor');
     const messages: { title: string }[] = []; const logs: string[] = [];
     const started: string[] = [];
-    const runtime = new HeadlessRuntime(r, {
+    const runtime = new HeadlessRuntime(r, { verifyWorkflow:async()=>{},
       start: async (...args: Parameters<typeof startRun>) => { started.push(args[2]); return builtControl.startRun(...args); },
       send: async msg => { messages.push(msg); }, log: line => logs.push(line),
       read: async id => (await hubRead(server.url, id)).versions, hubUrl: server.url,
@@ -615,3 +623,18 @@ describe('auto launch admission', () => {
 });
 
 void startRun; void vi;
+
+it('concurrent CLI/Notifier audit writers append exactly one note from the same observed version',async()=>{
+ const r=root(),server=await startServer({root:path.join(r,'.context-hub'),port:0});servers.push(server);
+ const task=await hubCreate(server.url,{title:'concurrent audit',description:'scope',creator:'test',role:'human',flow:'solo'});
+ await hubPublish(server.url,{task_id:task.task_id,role:'executor',content_type:'code_changes',payload:{summary:'delivery',body:'actual fixture delivery'}});
+ await hubDecide(server.url,{task_id:task.task_id,decision:'approve',by:'test'});
+ const read=await hubRead(server.url,task.task_id),version=effectiveCloseDecisionVersion(read.versions,read.workflow_snapshot)!;
+ const input={task_id:task.task_id,close_version:version,failure:'publisher concurrency fixture: no stop attempted'};
+ const outcomes=await Promise.all([publishCloseStopAudit(server.url,input,read.versions),publishCloseStopAudit(server.url,input,read.versions)]);
+ expect(outcomes.filter(outcome=>outcome.skipped)).toHaveLength(1);
+ const after=await hubRead(server.url,task.task_id),audits=after.versions.filter(record=>record.payload.operation==='close-stop');
+ expect(audits).toHaveLength(1);expect(audits[0]!.payload.ref_version).toBe(version);
+ expect(audits[0]!.payload.body).toContain('decision(approve)');
+ expect(audits[0]!.payload.body).toContain('no stop attempted');
+});

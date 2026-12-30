@@ -1,3 +1,4 @@
+import { withFrozenPlanTask } from '../../helpers/frozen-workflow.js';
 import { mkdtemp, mkdir, writeFile, symlink, rm, stat, utimes } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -83,7 +84,7 @@ describe('workspace profile catalogs',()=>{
  it.skipIf(process.platform==='win32')('plans against the owning Hub even with a foreign cwd and a worktree checkout',async()=>{
   const root=await rig(),checkout=await rig(),bin=path.join(root,'sample-agent');
   await put(root,'sample.json',candidate());await writeFile(bin,'#!/bin/sh\nexit 0\n',{mode:0o700});
-  const plan=await buildHeadlessPlan({task:{task_id:'probe',title:'probe',version:0,flow:'direct',cast:{executor:{agent:bin,args:['--auto']}},checkout:{kind:'worktree',path:checkout}},role:'executor',records:[],hubRoot:root,hubUrl:'http://127.0.0.1:1',eventUrl:'http://127.0.0.1:1',env:{},launchCheckout:'rig'});
+  const plan=await buildHeadlessPlan(await withFrozenPlanTask({task:{task_id:'probe',title:'probe',version:0,flow:'direct',cast:{executor:{agent:bin,args:['--auto']}},checkout:{kind:'worktree',path:checkout}},role:'executor',records:[],hubRoot:root,hubUrl:'http://127.0.0.1:1',eventUrl:'http://127.0.0.1:1',env:{},launchCheckout:'rig'}));
   expect(plan.profile?.id).toBe('sample-agent');expect(plan.env.PWD).toBe(checkout);expect(plan.argv[0]).toBe(bin);
  });
 });

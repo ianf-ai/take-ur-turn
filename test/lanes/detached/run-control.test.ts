@@ -1,12 +1,16 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, closeSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, closeSync, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { RunStore, type RunMeta } from '../../../src/core/run/store.js';
+import { RunStore, complete, probe, validateMeta, type RunMeta } from '../../../src/core/run/store.js';
 import { stopRun, attachRun } from '../../../src/core/run/control-posix.js';
 import { StopController } from '../../../src/core/run/stop-controller.js';
 import { CONTROL_PROTOCOL, STOP_SCOPE, type RootExit } from '../../../src/core/run/protocol.js';
 import { Writable } from 'node:stream';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { reevaluateStop } from '../../../src/core/run/stop-reevaluation.js';
+import { HeadlessRuntime } from '../../../src/standalone/launcher-detached/runtime.js';
 
 // These are injected POSIX-controller tests: no real process is signaled.
 // Select that contract explicitly even on Windows; native Windows controller
@@ -154,4 +158,119 @@ it('reclaims only provably dead locks, with no changes to live/corrupt locks', a
   const live = JSON.stringify({ pid: process.pid, token: 'live' }); writeFileSync(file, live);
   await expect(store.lock(id, 'meta', 20)).rejects.toThrow('in-progress'); expect(readFileSync(file, 'utf8')).toBe(live);
   writeFileSync(file, '{broken'); await expect(store.lock(id, 'meta', 20)).rejects.toThrow('cannot verify'); expect(readFileSync(file, 'utf8')).toBe('{broken');
+});
+
+/** Match the incident: unknown seals the stop, then the root exits 105 ms
+ * later and the supervisor commits terminal timestamps without changing it. */
+async function sealedIncomplete(ended = true, rootExited = true) {
+  const f = await fixture(); const e = environment(f);
+  e.setGroup(null); await e.controller.step();
+  await f.store.updateMeta(f.id, m => {
+    const at = new Date(Date.parse(m.stop_request!.result!.completed_at) + 105).toISOString();
+    return { ...m, ...(ended ? { ended_at: at } : {}), ...(rootExited ? { root_exited_at: at, exit_code: 0 } : {}) };
+  });
+  return f;
+}
+function archive(f: Awaited<ReturnType<typeof fixture>>) {
+  const file = path.join(f.store.directory(f.id), 'meta.json');
+  return { bytes: readFileSync(file, 'utf8'), ino: statSync(file).ino, mtime: statSync(file).mtimeMs };
+}
+it('re-evaluates a sealed unknown stop from later disk evidence and preserves the original result and request', async () => {
+  const f = await sealedIncomplete(); const before = f.store.read(f.id);
+  expect(before.stop_request!.result).toMatchObject({ success: false, root_exited: false, group_alive: null, error: 'process group liveness unknown' });
+  expect(complete(before)).toBe(false);
+  const alive = vi.fn(() => false);
+  const stopped = await stopRun(f.store, f.id, { probe: alive });
+  expect(stopped).toMatchObject({ success: true, requested: false, result: expect.stringContaining('reevaluated') });
+  expect(alive.mock.calls).toEqual([[-before.pgid]]);
+  const after = f.store.read(f.id);
+  expect(after).toEqual({ ...before, stop_request: { ...before.stop_request!, reevaluation: {
+    reevaluated_at: expect.any(String), reevaluated_by: expect.stringContaining(`:pid=${process.pid}`), group_alive: false,
+    result_ref: { request_id: before.stop_request!.id, completed_at: before.stop_request!.result!.completed_at },
+  } } });
+  expect(after.stop_request!.result).toEqual(before.stop_request!.result);
+  expect(complete(after)).toBe(true);
+  const saved = archive(f); alive.mockClear();
+  expect((await stopRun(f.store, f.id, { probe: alive })).success).toBe(true);
+  expect(archive(f)).toEqual(saved); expect(alive).not.toHaveBeenCalled();
+});
+it.each([
+  [false, true, false], [true, false, false], [true, true, null], [true, true, true],
+] as const)('leaves sealed incomplete metadata untouched (ended=%s, root-exit=%s, group=%s)', async (ended, rootExited, group) => {
+  const f = await sealedIncomplete(ended, rootExited); const before = archive(f);
+  const alive = vi.fn(() => group);
+  expect(await stopRun(f.store, f.id, { probe: alive })).toMatchObject({ success: false, requested: false });
+  expect(archive(f)).toEqual(before); expect(complete(f.store.read(f.id))).toBe(false);
+  expect(f.store.read(f.id).stop_request!.reevaluation).toBeUndefined();
+  if (!ended || !rootExited) expect(alive).not.toHaveBeenCalled();
+});
+it('serializes concurrent re-evaluations and retains the first proof without repeating the probe', async () => {
+  const f = await sealedIncomplete(); const before = f.store.read(f.id); const alive = vi.fn(() => false);
+  const results = await Promise.all([stopRun(f.store, f.id, { probe: alive }), reevaluateStop(f.store, before, alive)]);
+  expect(results[0].success).toBe(true); expect(complete(results[1])).toBe(true);
+  expect(results[0].meta.stop_request).toEqual(results[1].stop_request);
+  expect(alive).toHaveBeenCalledTimes(1);
+  expect(f.store.read(f.id).stop_request!.result).toEqual(before.stop_request!.result);
+});
+it('rechecks exit evidence and run identity under lock before probing or appending a re-evaluation', async () => {
+  const f = await sealedIncomplete(); const initial = f.store.read(f.id); const alive = vi.fn(() => false);
+  await f.store.updateMeta(f.id, m => { const { ended_at, ...rest } = m; return rest; });
+  const saved = archive(f);
+  expect(complete(await reevaluateStop(f.store, initial, alive))).toBe(false);
+  expect(archive(f)).toEqual(saved); expect(alive).not.toHaveBeenCalled();
+  await f.store.updateMeta(f.id, m => ({ ...m, ended_at: initial.ended_at!, started_at: '2026-01-01T00:00:00Z' }));
+  await expect(reevaluateStop(f.store, initial, alive)).rejects.toThrow('run identity changed');
+  expect(alive).not.toHaveBeenCalled();
+});
+it('does not acknowledge an append that failed to persist and rejects re-evaluation proofs with mismatched references', async () => {
+  const f = await sealedIncomplete(); const before = archive(f);
+  const write = vi.spyOn(f.store, 'updateMeta').mockRejectedValueOnce(new Error('disk failed'));
+  await expect(stopRun(f.store, f.id, { probe: () => false })).rejects.toThrow('disk failed');
+  expect(archive(f)).toEqual(before); expect(complete(f.store.read(f.id))).toBe(false); write.mockRestore();
+  const valid = (await stopRun(f.store, f.id, { probe: () => false })).meta;
+  const proof = valid.stop_request!.reevaluation!;
+  for (const reevaluation of [
+    { ...proof, group_alive: null }, { ...proof, reevaluated_at: 'invalid' }, { ...proof, reevaluated_by: '' },
+    { ...proof, result_ref: { ...proof.result_ref, request_id: 'b'.repeat(32) } },
+    { ...proof, result_ref: { ...proof.result_ref, completed_at: '2026-01-01T00:00:00Z' } },
+  ]) {
+    const bad = { ...valid, stop_request: { ...valid.stop_request!, reevaluation } } as RunMeta;
+    expect(complete(bad)).toBe(false); expect(() => validateMeta(bad, f.id)).toThrow('invalid stop reevaluation');
+  }
+  expect(complete({ ...valid, control_protocol: 'windows-console-v1' })).toBe(false);
+  expect(complete({ ...valid, control_protocol: 'future-protocol' })).toBe(false);
+});
+it('releases the detached runtime seat only after the sealed run acquires re-evaluation evidence', async () => {
+  const f = await sealedIncomplete();
+  await f.store.updateMeta(f.id, m => ({ ...m, task_id: 'sealed-task', headless: {
+    schema: 1, role: 'executor', attempt_id: crypto.randomUUID(), base_version: 0, trigger_version: 0,
+    route: { agent: 'codex', args: [] }, route_source: 'task-cast', session_reason: 'fixture',
+  } }));
+  const runtime = new HeadlessRuntime(f.store.hubRoot, { read: async () => [], send: async () => {}, log: () => {} });
+  runtime.restore(); expect(runtime.busy('sealed-task')).toBe(true);
+  await runtime.observe(); expect(runtime.busy('sealed-task')).toBe(true);
+  await stopRun(f.store, f.id, { probe: () => false });
+  expect((await runtime.observe()).ended).toEqual(['sealed-task']); expect(runtime.busy('sealed-task')).toBe(false);
+});
+it.skipIf(hostPlatform === 'win32')('tut attach stays read-only and returns success only after the archived incomplete stop is re-evaluated', async () => {
+  const f = await sealedIncomplete(); expect(probe(-f.meta.pgid)).toBe(false);
+  const before = f.store.read(f.id).stop_request!.result;
+  const tail = 'sealed stop log\nfinal tail🙂';
+  const fd = f.store.openLog(f.id, true);
+  try { writeFileSync(fd, tail); } finally { closeSync(fd); }
+  const invoke = (command: 'attach' | 'stop') => promisify(execFile)(process.execPath, [path.resolve('dist/cli.js'), command, f.id], {
+    cwd: f.store.hubRoot, env: { ...process.env, TUT_HUB_ROOT: f.store.hubRoot, TUT_HUB_URL: 'http://127.0.0.1:1' }, timeout: 5000,
+  });
+  const incomplete = archive(f);
+  await expect(invoke('attach')).rejects.toMatchObject({ code: 1, stdout: tail,
+    stderr: expect.stringContaining('stop incomplete: process group liveness unknown') });
+  expect(archive(f)).toEqual(incomplete); expect(complete(f.store.read(f.id))).toBe(false);
+  expect(readFileSync(f.store.logPath(f.id), 'utf8')).toBe(tail);
+  expect((await invoke('stop')).stdout).toContain('reevaluated');
+  expect(f.store.read(f.id).stop_request!.result).toEqual(before); expect(complete(f.store.read(f.id))).toBe(true);
+  const saved = archive(f);
+  expect(await invoke('attach')).toMatchObject({ stdout: tail, stderr: '' });
+  expect(archive(f)).toEqual(saved); expect(f.store.read(f.id).stop_request!.result).toEqual(before);
+  expect(readFileSync(f.store.logPath(f.id), 'utf8')).toBe(tail);
+  await invoke('stop'); expect(archive(f)).toEqual(saved);
 });

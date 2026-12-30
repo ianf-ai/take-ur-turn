@@ -1,0 +1,215 @@
+{
+  "protocol_version": 1,
+  "id": "development",
+  "roles": [
+    {
+      "id": "architect",
+      "name": "方案作者",
+      "skill": "./architect.md",
+      "default_route": "codex"
+    },
+    {
+      "id": "executor",
+      "name": "实现作者",
+      "skill": "./executor.md",
+      "default_route": "pi"
+    },
+    {
+      "id": "reviewer",
+      "name": "评审者",
+      "skill": "./reviewer.md",
+      "default_route": "codex"
+    }
+  ],
+  "flows": [
+    {
+      "id": "full",
+      "start": "designing",
+      "exception_gate": "pending_approval",
+      "nodes": {
+        "designing": {
+          "kind": "work",
+          "role": "architect",
+          "deliver": [
+            "design"
+          ],
+          "next": "implementing"
+        },
+        "implementing": {
+          "kind": "work",
+          "role": "executor",
+          "deliver": [
+            "code_changes",
+            "revision"
+          ],
+          "next": "reviewing"
+        },
+        "reviewing": {
+          "kind": "review",
+          "role": "reviewer",
+          "outcomes": {
+            "pass": "pending_approval",
+            "blocked_external": "pending_approval",
+            "fail_code": "revising",
+            "fail_design": "designing"
+          },
+          "withdraw": {
+            "role": "executor",
+            "to": "revising"
+          },
+          "after": [
+            "implementing",
+            "revising"
+          ],
+          "review_of": "delivery",
+          "read_reviews": []
+        },
+        "revising": {
+          "kind": "work",
+          "role": "executor",
+          "deliver": [
+            "revision"
+          ],
+          "next": "reviewing"
+        },
+        "pending_approval": {
+          "kind": "gate",
+          "approve": "closed",
+          "reject": "revising"
+        },
+        "closed": {
+          "kind": "closed"
+        }
+      }
+    },
+    {
+      "id": "direct",
+      "start": "implementing",
+      "exception_gate": "pending_approval",
+      "nodes": {
+        "implementing": {
+          "kind": "work",
+          "role": "executor",
+          "deliver": [
+            "code_changes"
+          ],
+          "next": "reviewing",
+          "references": [
+            {
+              "role": "architect",
+              "deliver": "design"
+            }
+          ]
+        },
+        "reviewing": {
+          "kind": "review",
+          "role": "reviewer",
+          "outcomes": {
+            "pass": "pending_approval",
+            "blocked_external": "pending_approval",
+            "fail_code": "revising",
+            "fail_design": {
+              "human": "pending_approval"
+            }
+          },
+          "withdraw": {
+            "role": "executor",
+            "to": "revising"
+          },
+          "after": [
+            "implementing",
+            "revising"
+          ],
+          "review_of": "delivery",
+          "read_reviews": []
+        },
+        "revising": {
+          "kind": "work",
+          "role": "executor",
+          "deliver": [
+            "revision"
+          ],
+          "next": "reviewing"
+        },
+        "pending_approval": {
+          "kind": "gate",
+          "approve": "closed",
+          "reject": "revising"
+        },
+        "closed": {
+          "kind": "closed"
+        }
+      }
+    },
+    {
+      "id": "solo",
+      "start": "implementing",
+      "exception_gate": "pending_approval",
+      "nodes": {
+        "implementing": {
+          "kind": "work",
+          "role": "executor",
+          "deliver": [
+            "code_changes",
+            "revision"
+          ],
+          "next": "pending_approval",
+          "references": [
+            {
+              "role": "architect",
+              "deliver": "design"
+            }
+          ]
+        },
+        "pending_approval": {
+          "kind": "gate",
+          "approve": "closed",
+          "reject": "implementing"
+        },
+        "closed": {
+          "kind": "closed"
+        }
+      }
+    },
+    {
+      "id": "design",
+      "start": "designing",
+      "exception_gate": "pending_approval",
+      "nodes": {
+        "designing": {
+          "kind": "work",
+          "role": "architect",
+          "deliver": [
+            "design"
+          ],
+          "next": "reviewing"
+        },
+        "reviewing": {
+          "kind": "review",
+          "role": "reviewer",
+          "outcomes": {
+            "pass": "pending_approval",
+            "blocked_external": "pending_approval",
+            "fail_code": {
+              "human": "pending_approval"
+            },
+            "fail_design": "designing"
+          },
+          "after": [
+            "designing"
+          ],
+          "review_of": "delivery",
+          "read_reviews": []
+        },
+        "pending_approval": {
+          "kind": "gate",
+          "approve": "closed",
+          "reject": "designing"
+        },
+        "closed": {
+          "kind": "closed"
+        }
+      }
+    }
+  ]
+}

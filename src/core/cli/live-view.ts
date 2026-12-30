@@ -1,6 +1,6 @@
 /** tut live-view --layout <json-file> — . The read-only seat grid. */
 import { readFileSync } from 'node:fs';
-import { resolveRigRoot } from '../../hub/rig-discovery.js';
+import { resolveRigRoot } from '../rig/discovery.js';
 import { RunStore } from '../run/store.js';
 import { LiveView } from './live-view/view.js';
 import type { ParsedArgs } from './args.js';

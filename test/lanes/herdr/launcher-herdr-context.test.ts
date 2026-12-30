@@ -1,3 +1,5 @@
+import { frozenTask, frozenState } from '../../helpers/frozen-workflow.js';
+vi.mock('../../../src/core/launcher/frozen-workflow.js', async original => (await import('../../helpers/frozen-workflow.js')).workflowUnitMocks(await original()));
 import { EventEmitter } from "node:events";
 import type { ChildProcess } from "node:child_process";
 import { PassThrough } from "node:stream";
@@ -452,7 +454,7 @@ describe("Herdr anchor and execution context", () => {
 describe("manual and automatic launch owning intent", () => {
   it.each(["current", "worktree"] as const)("freezes the same rig route/display and refuses corrupt rig config for %s", async kind => {
     const { TuiLane } = await import("../../../src/herdr/notifier/tui-lane.js");
-    const { rigLabel } = await import("../../../src/hub/rig-identity.js");
+    const { rigLabel } = await import("../../../src/core/rig/identity.js");
     const { runStartNextTui } = await import("../../../src/herdr/launcher/start-next.js");
     const target = await import("../../../src/core/launcher/target-resolver.js");
     const launch = await import("../../../src/core/launcher/launch.js");
@@ -481,15 +483,15 @@ describe("manual and automatic launch owning intent", () => {
     const autoMark = vi.fn(async () => ({ version: 1 }));
     const autoSpawn = vi.fn(async (_invocation: import("../../../src/protocol/types.js").LaunchInvocation) => "planned");
     const failed = vi.fn(async (..._args: unknown[]) => {});
-    const task: import("../../../src/core/notifier/shared-contracts.js").StateTask = {
+    const task: import("../../../src/core/notifier/shared-contracts.js").StateTask = frozenTask({
       task_id: "intent-fixture", title: "fixture", status: "implementing", waiting_for: "agent:executor", needs_attention: false, updated_at: "2026-11-01T00:00:00Z", version: 0, flow: "direct",
       checkout: kind === "current" ? { kind: "current" } : { kind: "worktree", path: checkoutRoot },
-    };
+    });
     const lane = new TuiLane({ url: "http://127.0.0.1:1", interval: 5, eventPort: 1, stallTimeoutMin: 30 }, rigRoot, {
       snapshot: new Map([[task.task_id, task]]), log: () => {}, sendAll: async () => {}, fullLog: async () => [], autoLaunchFailed: failed,
       autoLaunchSkipped: async () => {}, deferNoteWake: () => {}, requestCompare: async () => {}, markProgress: () => {},
     }, {
-      now: () => 0, fetchState: async () => ({ flow_mode: "auto", tasks: [task] }), markLaunched: autoMark,
+      now: () => 0, fetchState: async () => (frozenState({ flow_mode: "auto", tasks: [task] })), markLaunched: autoMark,
       launch: async () => { throw new Error("unexpected legacy launch"); }, launchInvocation: autoSpawn, cleanupPanes: async () => {},
       listAnchorPanes: async () => panes,
       resolveTargetWithSource: async (_id, role, _root, snapshot) => {

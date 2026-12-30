@@ -1,6 +1,6 @@
 // These tests isolate provisioning/probes; real endpoint selection has its own integration suite.
-vi.mock("../../../src/hub/rig-discovery.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../../src/hub/rig-discovery.js")>()),
+vi.mock("../../../src/core/rig/discovery.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../src/core/rig/discovery.js")>()),
   resolveUpHub: async (url: string, _explicit: boolean, _root: string, eventPort?: number) => ({ url, eventPort: eventPort ?? 3002 }),
   discoverHub: async () => undefined,
 }));
@@ -16,13 +16,13 @@ import { once } from "node:events";
 // The seed hint reads the project scope through the hub-client layer; mock
 // ONLY hubRead (the up handler's one hub-client call) so the hint branches are
 // drivable without a live MCP endpoint — the same pattern as test/integration/cli/cli.test.ts.
-vi.mock("../../../src/hub/hub-client.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../../src/hub/hub-client.js")>()),
+vi.mock("../../../src/core/hub-client.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../src/core/hub-client.js")>()),
   hubRead: vi.fn(),
 }));
 
 import { herdrPaneList, main, parseArgs } from "../../../src/cli.js";
-import { hubRead, HubError, type HubReadResult } from "../../../src/hub/hub-client.js";
+import { hubRead, HubError, type HubReadResult } from "../../../src/core/hub-client.js";
 import type { ContextRecord } from "../../../src/protocol/types.js";
 
 // tut up — parse layer first; behavior tests below drive the real
@@ -168,7 +168,7 @@ function stubFetch(impl: (url: string) => Promise<Response>): ReturnType<typeof 
 }
 
 /**
- * Log-aware probes: /state turns healthy (flow_mode + tasks shape) once the
+ * Log-aware probes: /identity turns healthy (absolute hub_root) once the
  * fixture log shows the serve pane command was run; /agent-event answers the
  * notifier's real 405 (+ Allow: POST, the probe feature) once the notify
  * command was run — simulating the spawned panes coming up.
@@ -176,7 +176,7 @@ function stubFetch(impl: (url: string) => Promise<Response>): ReturnType<typeof 
 function logAwareProbes(logPath: string): (url: string) => Promise<Response> {
   return (url) => {
     const logged = readLog(logPath);
-    if (url.includes(":3001/state")) {
+    if (url.includes(":3001/identity")) {
       return logged.includes(" serve") ? Promise.resolve(responseJson({ flow_mode: "manual", tasks: [] })) : refused();
     }
     if (url.includes(":3002/agent-event")) {
@@ -333,6 +333,7 @@ describe("tut up (behavior)", () => {
       const code = await runUp(["up"]);
 
       expect(code).toBe(1);
+      expect(io.out().split('\n')[0]).toBe(`tut ${JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf8')).version}`);
       expect(io.err()).toContain("running from src layout");
       expect(io.err()).toContain("npm run build");
       expect(io.err()).toContain("dist/cli.js is the provision target");
@@ -439,7 +440,7 @@ describe("tut up (behavior)", () => {
     process.chdir(project);
     // hub down until its pane reruns serve; notify probe healthy from the start
     stubFetch((url) =>
-      url.includes(":3001/state")
+      url.includes(":3001/identity")
         ? readLog(logPath).includes(" serve")
           ? Promise.resolve(responseJson({ flow_mode: "manual", tasks: [] }))
           : refused()
@@ -471,7 +472,7 @@ describe("tut up (behavior)", () => {
     // log-aware (405 once the rerun is logged) — the success report waits
     // for the port to answer, a pane run alone is no longer enough.
     stubFetch((url) => {
-      if (url.includes(":3001/state")) return Promise.resolve(responseJson({ flow_mode: "manual", tasks: [] }));
+      if (url.includes(":3001/identity")) return Promise.resolve(responseJson({ flow_mode: "manual", tasks: [] }));
       if (url.includes(":3002/agent-event")) {
         return readLog(logPath).includes("pane run w6:p1")
           ? Promise.resolve(new Response("no", { status: 405, headers: { Allow: "POST" } }))
@@ -504,7 +505,7 @@ describe("tut up (behavior)", () => {
     // Log-aware event probe: the fresh pane's notifier binds once its run
     // line is logged (the success report is gated on the probe).
     stubFetch((url) => {
-      if (url.includes(":3001/state")) return Promise.resolve(responseJson({ flow_mode: "manual", tasks: [] }));
+      if (url.includes(":3001/identity")) return Promise.resolve(responseJson({ flow_mode: "manual", tasks: [] }));
       if (url.includes(":3002/agent-event")) {
         return readLog(logPath).includes("pane run FIX:p1")
           ? Promise.resolve(new Response("no", { status: 405, headers: { Allow: "POST" } }))
@@ -595,7 +596,7 @@ describe("tut up (behavior)", () => {
     ]);
     process.chdir(project);
     stubFetch((url) =>
-      url.includes(":3001/state")
+      url.includes(":3001/identity")
         ? Promise.resolve(responseJson({ flow_mode: "manual", tasks: [] }))
         : Promise.resolve(new Response("no", { status: 405, headers: { Allow: "POST" } })),
     );
@@ -677,12 +678,12 @@ describe("tut up (behavior)", () => {
   });
 
 
-  it("shape checks: 2xx /state without flow_mode+tasks and a non-405 event port both count as down", async () => {
+  it("shape checks: 2xx /identity without an absolute hub_root and a non-405 event port both count as down", async () => {
     const { project, logPath, self } = makeProject(true);
     useFixtureHerdr(logPath);
     process.chdir(project);
     stubFetch((url) =>
-      url.includes(":3001/state")
+      url.includes(":3001/identity")
         ? Promise.resolve(responseJson({ tasks: [] })) // 200 but not our hub's shape
         : Promise.resolve(new Response("no", { status: 404 })), // port answers, wrong service
     );
@@ -703,7 +704,7 @@ describe("tut up (behavior)", () => {
     useFixtureHerdr(logPath);
     process.chdir(project);
     stubFetch((url) =>
-      url.includes(":3001/state")
+      url.includes(":3001/identity")
         ? Promise.resolve(responseJson({ flow_mode: "manual", tasks: [] })) // hub fine
         : Promise.resolve(new Response("no", { status: 405 })), // bare 405, no Allow header
     );
@@ -748,7 +749,7 @@ describe("tut up (behavior)", () => {
     useFixtureHerdr(logPath); // herdr usable, no preset panes
     process.chdir(project);
     stubFetch((url) =>
-      url.includes(":3001/state")
+      url.includes(":3001/identity")
         ? Promise.resolve(responseJson({ flow_mode: "manual", tasks: [] }))
         : Promise.resolve(new Response("no", { status: 405, headers: { Allow: "POST" } })),
     );
@@ -766,12 +767,12 @@ describe("tut up (behavior)", () => {
     }
   });
 
-  it("waits for /state after provisioning serve; staying unhealthy exits 1 before notify provisioning", async () => {
+  it("waits for /identity after provisioning serve; staying unhealthy exits 1 before notify provisioning", async () => {
     const { project, logPath, self } = makeProject(true);
     useFixtureHerdr(logPath);
     process.env.TUT_UP_HUB_WAIT_MS = "300"; // shorten the 10s default (per-call knob)
     process.chdir(project);
-    stubFetch(() => refused()); // /state never turns healthy
+    stubFetch(() => refused()); // /identity never turns healthy
     const io = captureIo();
     try {
       const code = await runUp(["up"]);
@@ -799,7 +800,7 @@ describe("tut up invariants-seed hint", () => {
   /** Hub-healthy, notify-healthy probes (the idempotent scenario). */
   function healthyProbes(): (url: string) => Promise<Response> {
     return (url) =>
-      url.includes(":3001/state")
+      url.includes(":3001/identity")
         ? Promise.resolve(responseJson({ flow_mode: "manual", tasks: [] }))
         : Promise.resolve(new Response("no", { status: 405, headers: { Allow: "POST" } }));
   }
@@ -931,7 +932,7 @@ describe("tut up invariants-seed hint", () => {
       { pane_id: "w9:p1", label: "review" },
     ]);
     process.chdir(project);
-    stubFetch((url) => url.includes(":3001/state")
+    stubFetch((url) => url.includes(":3001/identity")
       ? Promise.resolve(responseJson({ flow_mode: "manual", tasks: [] })) : refused());
     let io = captureIo();
     try {
@@ -1011,7 +1012,7 @@ describe("tut up --url (non-default local hub)", () => {
 
       expect(code).toBe(0);
       // The probe went to the override hub, never to the default 3001.
-      expect(seen).toContain("http://127.0.0.1:3101/state");
+      expect(seen).toContain("http://127.0.0.1:3101/identity");
       expect(seen.some((u) => u.startsWith("http://127.0.0.1:3001"))).toBe(false);
       // Printed pane commands target the override: serve binds the parsed
       // port, notify polls the override url.
@@ -1036,7 +1037,7 @@ describe("tut up --url (non-default local hub)", () => {
     const seen: string[] = [];
     stubFetch((url) => {
       seen.push(url);
-      if (url.includes(":3101/state")) {
+      if (url.includes(":3101/identity")) {
         return Promise.resolve(responseJson({ flow_mode: "manual", tasks: [] }));
       }
       if (url.includes(":3002/agent-event")) {
@@ -1085,7 +1086,7 @@ describe("up service commands through the pane dialect renderer", () => {
     process.chdir(project);
     useFixtureHerdr(logPath);
     process.env.TUT_PANE_SHELL = "powershell5";
-    stubFetch((url) => (url.includes("/state") || url.includes("/agent-event") ? refused() : refused()));
+    stubFetch((url) => (url.includes("/identity") || url.includes("/agent-event") ? refused() : refused()));
     const io = captureIo();
     try {
       const code = await runUp(["up", "--dry-run"]);
@@ -1290,7 +1291,7 @@ describe("up --event-port full chain (render/probe same source)", () => {
     const seen: string[] = [];
     stubFetch((url) => {
       seen.push(url);
-      if (url.includes(":3001/state")) return Promise.resolve(responseJson({ flow_mode: "manual", tasks: [] }));
+      if (url.includes(":3001/identity")) return Promise.resolve(responseJson({ flow_mode: "manual", tasks: [] }));
       if (url.includes(":3105/agent-event")) {
         return Promise.resolve(new Response("no", { status: 405, headers: { Allow: "POST" } }));
       }
@@ -1315,7 +1316,7 @@ describe("up --event-port full chain (render/probe same source)", () => {
     useFixtureHerdr(logPath); // no preset panes → notify provisioning plans
     process.chdir(project);
     stubFetch((url) => {
-      if (url.includes(":3001/state")) return Promise.resolve(responseJson({ flow_mode: "manual", tasks: [] }));
+      if (url.includes(":3001/identity")) return Promise.resolve(responseJson({ flow_mode: "manual", tasks: [] }));
       if (url.includes(":3002/agent-event")) {
         return Promise.resolve(new Response("no", { status: 405, headers: { Allow: "POST" } }));
       }
@@ -1373,7 +1374,7 @@ describe("up occupied notify pane", () => {
 
   function occupiedProbes(): (url: string) => Promise<Response> {
     return (url) => {
-      if (url.includes(":3001/state")) return Promise.resolve(responseJson({ flow_mode: "manual", tasks: [] }));
+      if (url.includes(":3001/identity")) return Promise.resolve(responseJson({ flow_mode: "manual", tasks: [] }));
       if (url.includes(":3002/agent-event")) {
         return Promise.resolve(new Response("no", { status: 405, headers: { Allow: "POST" } }));
       }
@@ -1430,7 +1431,7 @@ describe("up occupied notify pane", () => {
     useFixtureHerdr(logPath, OCCUPIED_FIXTURE);
     process.chdir(project);
     stubFetch((url) => {
-      if (url.includes(":3001/state")) return Promise.resolve(responseJson({ flow_mode: "manual", tasks: [] }));
+      if (url.includes(":3001/identity")) return Promise.resolve(responseJson({ flow_mode: "manual", tasks: [] }));
       if (url.includes(":3002/agent-event") || url.includes(":3105/agent-event")) {
         return Promise.resolve(new Response("no", { status: 405, headers: { Allow: "POST" } }));
       }
@@ -1459,7 +1460,7 @@ describe("up occupied notify pane", () => {
     // The event port never answers — the pane is occupied or the notifier
     // died; either way `pane run` "succeeded" without a listener.
     stubFetch((url) =>
-      url.includes(":3001/state")
+      url.includes(":3001/identity")
         ? Promise.resolve(responseJson({ flow_mode: "manual", tasks: [] }))
         : refused(),
     );
@@ -1491,7 +1492,7 @@ describe("up occupied notify pane", () => {
     process.env.TUT_UP_NOTIFY_WAIT_MS = "300";
     process.chdir(project);
     stubFetch((url) =>
-      url.includes(":3001/state")
+      url.includes(":3001/identity")
         ? Promise.resolve(responseJson({ flow_mode: "manual", tasks: [] }))
         : refused(), // 3002 AND the moved 3105 never answer
     );
@@ -1517,7 +1518,7 @@ describe("up occupied notify pane", () => {
     useFixtureHerdr(logPath, [{ pane_id: "w5:p1", label: scopedFixture("tut-hub", fixtureRoot), tab_id: "w5:t2" }]);
     process.chdir(project);
     stubFetch((url) => {
-      if (url.includes(":3001/state")) return Promise.resolve(responseJson({ flow_mode: "manual", tasks: [] }));
+      if (url.includes(":3001/identity")) return Promise.resolve(responseJson({ flow_mode: "manual", tasks: [] }));
       if (url.includes(":3105/agent-event")) {
         // the fresh pane's notifier binds once its command ran
         return readLog(logPath).includes(" notify --event-port 3105")
@@ -1594,7 +1595,7 @@ describe("up final diagnostics", () => {
       await once(owner.stdout, "data");
       const record = JSON.stringify({ pid: owner.pid, started_at: new Date().toISOString() });
       writeFileSync(lock, record);
-      const fetch = stubFetch(async (url) => url.includes("/state")
+      const fetch = stubFetch(async (url) => url.includes("/identity")
         ? responseJson({ flow_mode: "manual", tasks: [] })
         : new Response("", { status: 405, headers: { Allow: "POST" } }));
       expect(await runUp(dryRun ? ["up", "--dry-run"] : ["up"])).toBe(dryRun ? 0 : 1);
@@ -1627,7 +1628,7 @@ describe("up final diagnostics", () => {
       process.env.TUT_HERDR_PANES = JSON.stringify([
         { pane_id: "winner", label: scoped }, { pane_id: "loser", label: scoped },
       ]);
-      return url.includes("/state")
+      return url.includes("/identity")
         ? responseJson({ flow_mode: "manual", tasks: [] })
         : new Response("", { status: 405, headers: { Allow: "POST" } });
     });
@@ -1660,7 +1661,7 @@ describe("up final diagnostics", () => {
           { pane_id: `foreign-two-${label}`, label: scopedFixture(label, other.project) },
         ]),
       );
-      return url.includes("/state")
+      return url.includes("/identity")
         ? responseJson({ flow_mode: "manual", tasks: [] })
         : new Response("", { status: 405, headers: { Allow: "POST" } });
     });
@@ -1678,7 +1679,7 @@ describe("up final diagnostics", () => {
     const { project, logPath } = makeProject(true);
     process.chdir(project);
     useFixtureHerdr(logPath, []);
-    stubFetch(async (url) => url.includes("/state")
+    stubFetch(async (url) => url.includes("/identity")
       ? responseJson({ flow_mode: "manual", tasks: [] })
       : new Response("", { status: 405, headers: { Allow: "POST" } }));
     const io = captureIo();
@@ -1773,6 +1774,7 @@ describe("up power.mode guard", () => {
     const io = captureIo();
     try {
       expect(await runUp(["up"])).toBe(1);
+      expect(io.out().split('\n')[0]).toBe(`tut ${JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf8')).version}`);
       expect(io.out()).not.toContain("host relay label"); // herdr presentation never ran
       expect(io.err()).toContain("stayed unhealthy");
       expect(readLog(logPath)).toBe(""); // not one herdr invocation

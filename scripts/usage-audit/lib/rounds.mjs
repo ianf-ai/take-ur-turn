@@ -1,15 +1,26 @@
+import { checkedWorkflow } from '../../../dist/protocol/workflow-consumption.js';
 import '../../../dist/app/agents.js';
 import { normalizeUsageAgent, usageReadable } from '../../../dist/agents/public/usage.js';
 import { instant } from './sessions.mjs';
 import { auditPath } from './paths.mjs';
-const deliveries = { architect: ['design'], executor: ['code_changes','revision'], reviewer: ['review'] };
 export function extract(task, root, options = {}) {
+  const workflow = checkedWorkflow(task);
+  const roles = new Set(workflow.roles.map(role => role.id));
+  const deliveries = new Map();
+  const add = (role, types) => deliveries.set(role, new Set([...(deliveries.get(role) ?? []), ...types]));
+  for (const position of workflow.catalog.positions.filter(position => position.flow === workflow.flow)) {
+    const node = position.node;
+    if (node.kind === 'work') {
+      add(node.role, node.deliver);
+      for (const reference of node.references ?? []) add(reference.role, [reference.deliver]);
+    } else if (node.kind === 'review') add(node.role, ['review']);
+  }
   const rounds = [], pending = new Map(), launched = new Set();
   let ordinal = 0;
   const cwd = task.checkout?.kind === 'worktree' ? auditPath(options).resolve(root, task.checkout.path) : root;
   for (const r of [...task.versions].sort((a,b) => a.version-b.version)) {
     const m = r.payload?.launch;
-    if (r.content_type === 'note' && m && deliveries[m.role] && Number.isInteger(m.base_version) && m.base_version < r.version) {
+    if (r.content_type === 'note' && m && roles.has(m.role) && Number.isInteger(m.base_version) && m.base_version < r.version) {
       ordinal++;
       launched.add(m.role);
       const previous = pending.get(m.role);
@@ -39,7 +50,7 @@ export function extract(task, root, options = {}) {
     // of that session, not additional rounds (e.g. scope note then review).
     // Keep legacy missing-launch diagnostics for formal deliveries of roles
     // with no launch history; ordinary unlaunched notes are not worker runs.
-    if (!launch && (launched.has(r.role) || !deliveries[r.role]?.includes(r.content_type))) continue;
+    if (!launch && (launched.has(r.role) || !deliveries.get(r.role)?.has(r.content_type))) continue;
     pending.delete(r.role);
     const round = { ...(launch ?? { task_id: task.task_id, role: r.role, cwd, problem: 'missing_launch' }), delivery_version: r.version, ts: r.timestamp };
     round.agent ??= r.agent;

@@ -1,3 +1,5 @@
+import { matchStep } from '../../hub/state-machine.js';
+import type { WorkflowSnapshot } from '../../protocol/workflow.js';
 /**
  * Close-stop audit: the consumer-side audit note appended to
  * the CLOSED task after the Notifier's closeTask consumed decision(close) by
@@ -19,7 +21,7 @@
  * double-audit. Hub failures are best-effort: logged locally, never retried
  * blind, and never roll back the decision or the stop result.
  */
-import { hubPublish } from "../../hub/hub-client.js";
+import { hubPublish, hubRead } from "../hub-client.js";
 import type { ContextRecord } from "../../protocol/types.js";
 import type { RunMeta } from "./store.js";
 
@@ -41,6 +43,7 @@ export interface CloseStopAuditInput {
   task_id: string;
   /** Version of the effective decision(close) record, when confirmed. */
   close_version?: number;
+  close_decision?: string;
   run?: { run_id: string; attempt_id?: string };
   /** The final run meta, when a run was observed. */
   meta?: RunMeta;
@@ -68,7 +71,7 @@ export function closeStopAuditPayload(input: CloseStopAuditInput): {
   const scope = windows ? 'root-and-owned-job' : 'root-and-original-group';
   const descendants = windows ? 'job-members-only' : 'not-performed';
   const lines = [
-    "System stop audit recorded by tut after consuming decision(close): the owned run was stopped through the existing cooperative stop protocol.",
+    `System stop audit recorded by tut after consuming ${input.close_decision ? `decision(${input.close_decision})` : "a confirmed absorbing transition (decision unconfirmed)"}: the cooperative stop outcome is recorded below from the observed evidence.`,
     "This is an operation audit, not a human authorization, decision, ack, or launch; it does not reopen or advance the task.",
     "",
     `task_id=${input.task_id}`,
@@ -143,28 +146,19 @@ export function hasCloseStopAudit(records: readonly ContextRecord[], auditId: st
  *  from any state, so every later close is an idempotent re-decision that
  *  caused no transition). Later closes must never displace the effective
  *  one: audit_id/ref_version pin the causal stop. */
-export function effectiveCloseDecisionVersion(records: readonly ContextRecord[]): number | undefined {
-  let version: number | undefined;
-  for (const record of records) {
-    if (record.content_type === "decision" && (record.payload as { decision?: unknown }).decision === "close") {
-      version = version === undefined ? record.version : Math.min(version, record.version);
-    }
+export function effectiveCloseDecisionVersion(records: readonly ContextRecord[], snapshot?: WorkflowSnapshot): number | undefined {
+  if (!snapshot) return undefined;
+  let status = snapshot.initial[snapshot.flow]!;
+  for (const record of [...records].sort((left, right) => left.version - right.version)) {
+    const next = matchStep(status, record, snapshot.flow, snapshot).to ?? status;
+    if (!snapshot.states[snapshot.flow]![status]!.absorbing && snapshot.states[snapshot.flow]![next]!.absorbing) return record.version;
+    status = next;
   }
-  return version;
+  return undefined;
 }
 
-/** @deprecated Use effectiveCloseDecisionVersion — kept temporarily for
- *  source compatibility; returns the LATEST close, which is wrong for audit
- *  causality when repeated closes exist. */
-export function latestCloseDecisionVersion(records: readonly ContextRecord[]): number | undefined {
-  let version: number | undefined;
-  for (const record of records) {
-    if (record.content_type === "decision" && (record.payload as { decision?: unknown }).decision === "close") {
-      version = Math.max(version ?? 0, record.version);
-    }
-  }
-  return version;
-}
+/** @deprecated The causal transition requires the frozen task workflow. */
+export const latestCloseDecisionVersion = effectiveCloseDecisionVersion;
 
 export interface CloseStopPublishDeps {
   /** Publishes the note (injectable; default = one-shot hubPublish). */
@@ -179,19 +173,32 @@ export async function publishCloseStopAudit(
   records: readonly ContextRecord[],
   deps: CloseStopPublishDeps = {},
 ): Promise<{ skipped: true } | { skipped: false; version: number }> {
+  const causal = records.find(record => record.version === input.close_version);
+  const decision = causal?.payload.decision;
+  if (typeof decision === 'string') input = { ...input, close_decision: decision };
   const auditId = closeStopAuditId(input);
   if (hasCloseStopAudit(records, auditId)) return { skipped: true };
   const publish = deps.publish ?? hubPublish;
-  const result = await publish(hubUrl, {
-    task_id: input.task_id,
-    role: "human",
-    content_type: "note",
-    // agent=tut marks the system writer without impersonating a human author.
-    agent: "tut",
-    payload: {
-      ...closeStopAuditPayload(input),
-      ...(input.close_version !== undefined ? { ref_version: input.close_version } : {}),
-    },
-  });
-  return { skipped: false, version: result.version };
+  try {
+    const result = await publish(hubUrl, {
+      task_id: input.task_id,
+      role: "human",
+      content_type: "note",
+      // agent=tut marks the system writer without impersonating a human author.
+      agent: "tut",
+      ...(records.length ? { expected_version: records.reduce((version,record)=>Math.max(version,record.version),0) } : {}),
+      payload: {
+        ...closeStopAuditPayload(input),
+        ...(input.close_version !== undefined ? { ref_version: input.close_version } : {}),
+      },
+    });
+    return { skipped: false, version: result.version };
+  } catch (error) {
+    if ((error as {code?:string}).code !== 'VERSION_CONFLICT') throw error;
+    // The rejected append wrote nothing. Observe the winning writer once;
+    // never replay an audit blindly after any unrelated write or transport failure.
+    const latest = await hubRead(hubUrl, input.task_id);
+    if (hasCloseStopAudit(latest.versions, auditId)) return { skipped: true };
+    throw error;
+  }
 }

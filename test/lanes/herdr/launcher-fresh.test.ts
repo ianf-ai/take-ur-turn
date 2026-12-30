@@ -1,3 +1,4 @@
+import { fixtureExecFile, fixtureHubUrl } from '../../helpers/launch-hub.js';
 import { birthPane } from '../../../src/herdr/launcher/birth.js';
 import { scopedFixture, agentFixture } from "../../rig-fixtures.js";
 // Fresh-session launcher coverage:
@@ -19,7 +20,7 @@ const SCRIPTS_DIR = path.resolve(import.meta.dirname, "../../../scripts");
 const LAUNCH_ARGS = [path.resolve(import.meta.dirname, "../../../dist/cli.js"), "launch"];
 const FIXTURE_BIN = path.join(path.resolve(import.meta.dirname, "../../.."), "test", "bin");
 const NODE_DIR = path.dirname(process.execPath);
-const runLaunch = promisify(execFile);
+const runLaunch = fixtureExecFile;
 
 // Hermetic workspace chain: a fixture L1 project root
 // (all-pi roster, default naming) pinned via TUT_PROJECT_ROOT, and an empty
@@ -38,13 +39,15 @@ afterAll(() => {
   rmSync(EMPTY_L2, { recursive: true, force: true });
 });
 
-const HUB_PANE = { pane_id: "w11:p2", label: scopedFixture("tut-hub", "/repo"), workspace_id: "w11", cwd: "/repo", tab_id: "w11:t2", agent_status: "idle" };
-const NOTIFY_PANE = { pane_id: "w11:p4", label: scopedFixture("tut-notify", "/repo"), workspace_id: "w11", cwd: "/repo", tab_id: "w11:t3", agent_status: "idle" };
+const HUB_ROOT = mkdtempSync(path.join(os.tmpdir(), 'tut-fresh-hub-'));
+afterAll(()=>rmSync(HUB_ROOT,{recursive:true,force:true}));
+const HUB_PANE = { pane_id: "w11:p2", label: scopedFixture("tut-hub", `${HUB_ROOT}`), workspace_id: "w11", cwd: `${HUB_ROOT}`, tab_id: "w11:t2", agent_status: "idle" };
+const NOTIFY_PANE = { pane_id: "w11:p4", label: scopedFixture("tut-notify", `${HUB_ROOT}`), workspace_id: "w11", cwd: `${HUB_ROOT}`, tab_id: "w11:t3", agent_status: "idle" };
 
 // Screen fixtures remain available to detect accidental screen-based delivery.
 // Delivery confirmation v2 uses pane-list status observations only.
 const PROMPT_MARK =
-  "轮到你了（role: architect）：请用 轮到你了（role: executor）：请用 轮到你了（role: reviewer）：请用 开始本轮工作，完成后发布相应记录（context.publish）。";
+  "轮到你了（role: architect，position: designing）：请用 轮到你了（role: executor，position: implementing）：请用 轮到你了（role: reviewer，position: reviewing）：请用 开始本轮工作，完成后发布相应记录（context.publish）。";
 const BORN_SCREENS = JSON.stringify(["", "", "pi ready", "pi ready", "pi ready", "pi ready", `pi ready ▎${PROMPT_MARK}`, "working"]);
 const CONT_SCREENS = JSON.stringify(["idle seat", `idle seat ▎${PROMPT_MARK}`, "working"]);
 
@@ -77,7 +80,7 @@ const expectAgentRun = (lines: string[], pane: string, target: { executable: str
   expect(line).toContain(`'${executable}'`);
   for (const arg of target.args) expect(line).toContain(`'${arg}'`);
   for (const [key, value] of Object.entries(target.env)) expect(line).toContain(`'${key}=${value}'`);
-  expect(line).toContain("cd -- '/repo'");
+  expect(line).toContain(`cd -- '${HUB_ROOT}'`);
 
 };
 
@@ -88,7 +91,7 @@ const env = (panes: unknown[], extra: Record<string, string> = {}, dryRun = fals
   ...process.env, TUT_PANE_SHELL: "posix",
   PATH: [FIXTURE_BIN, NODE_DIR, "/usr/bin", "/bin"].join(path.delimiter),
   TUT_HERDR_PANES: JSON.stringify(panes),
-  TUT_HUB_ROOT: "/repo",
+  TUT_HUB_ROOT: `${HUB_ROOT}`,
   TUT_HUB_URL: "http://127.0.0.1:1", // deterministic: hub down → file chain + stderr note
   TUT_PROJECT_ROOT: CHAIN_ROOT,
   TUT_USER_CONFIG_DIR: EMPTY_L2,
@@ -136,8 +139,8 @@ async function runLogged(
 describe('born settling through the real legacy compat chain', () => {
   it.each([false, true])('waits for idle before input (fresh=%s)', async fresh => {
     const r = await runLogged([...(fresh ? ['--fresh'] : []), 't1', 'executor', 'pi'], [HUB_PANE,
-      ...(fresh ? [{ pane_id: 'w11:p6', label: scopedFixture('t1.executor', '/repo'),
-        workspace_id: 'w11', cwd: '/repo', agent_status: 'working' }] : [])], {
+      ...(fresh ? [{ pane_id: 'w11:p6', label: scopedFixture('t1.executor', `${HUB_ROOT}`),
+        workspace_id: 'w11', cwd: `${HUB_ROOT}`, agent_status: 'working' }] : [])], {
       TUT_HERDR_AGENT_STATUS_SCRIPT: JSON.stringify(['working', 'working', 'working', 'idle', 'working']),
       TUT_BASELINE_READY_TIMEOUT_MS: '3000', TUT_STATUS_POLL_MS: '20', TUT_STATUS_FLIP_TIMEOUT_MS: '1000',
     });
@@ -154,8 +157,8 @@ describe('born settling through the real legacy compat chain', () => {
   });
   it('continuation working still reads once and immediately sends text and Enter', async () => {
     const r = await runLogged(['t1', 'executor', 'pi'], [HUB_PANE,
-      { pane_id: 'w11:p6', label: scopedFixture('t1.executor', '/repo'), workspace_id: 'w11',
-        cwd: '/repo', agent_status: 'working' }]);
+      { pane_id: 'w11:p6', label: scopedFixture('t1.executor', `${HUB_ROOT}`), workspace_id: 'w11',
+        cwd: `${HUB_ROOT}`, agent_status: 'working' }]);
     expect(r.code, r.stderr).toBe(0);
     expectDelivered(r.lines, 'w11:p6', true);
     expect(r.lines.every(line => !/^pane (run|close|rename)/u.test(line))).toBe(true);
@@ -164,8 +167,8 @@ describe('born settling through the real legacy compat chain', () => {
   });
   it.each([false, true])('dry-run describes the selected branch (continuation=%s)', async continuation => {
     const r = await runLogged(['t1', 'executor', 'pi'], [HUB_PANE,
-      ...(continuation ? [{ pane_id: 'w11:p6', label: scopedFixture('t1.executor', '/repo'),
-        workspace_id: 'w11', cwd: '/repo', agent_status: 'working' }] : [])], {}, true);
+      ...(continuation ? [{ pane_id: 'w11:p6', label: scopedFixture('t1.executor', `${HUB_ROOT}`),
+        workspace_id: 'w11', cwd: `${HUB_ROOT}`, agent_status: 'working' }] : [])], {}, true);
     expect(r.code, r.stderr).toBe(0);
     expect(r.stdout).toContain(continuation ? 'continuation: first classifiable baseline, working sends immediately'
       : 'born: after working wait for idle, timeout uses final probe (unknown or invalid: no input)');
@@ -183,8 +186,8 @@ describe("birth anchor: tut-hub → tut-notify → TUT_SPLIT_BASE → loud fail"
             TUT_HERDR_READ_SCRIPT: BORN_SCREENS,
     });
     expect(r.code).toBe(0);
-    expect(r.lines).toContain("tab create --workspace w11 --cwd /repo --label TUT executor --no-focus");
-    expect(r.lines).toContain(scopedFixture("pane rename FIX:root1 t1.executor", "/repo")); // pane label: fixed addressing key
+    expect(r.lines).toContain(`tab create --workspace w11 --cwd ${HUB_ROOT} --label TUT executor --no-focus`);
+    expect(r.lines).toContain(scopedFixture("pane rename FIX:root1 t1.executor", `${HUB_ROOT}`)); // pane label: fixed addressing key
     // The foreign workspace/cwd must not leak into the birth.
     expect(r.lines.some((l) => l.includes("wP") || l.includes("/other/project"))).toBe(false);
   });
@@ -194,7 +197,7 @@ describe("birth anchor: tut-hub → tut-notify → TUT_SPLIT_BASE → loud fail"
             TUT_HERDR_READ_SCRIPT: BORN_SCREENS,
     });
     expect(r.code).toBe(0);
-    expect(r.lines).toContain("tab create --workspace w11 --cwd /repo --label TUT executor --no-focus");
+    expect(r.lines).toContain(`tab create --workspace w11 --cwd ${HUB_ROOT} --label TUT executor --no-focus`);
   });
 
   it("falls back to $TUT_SPLIT_BASE (escape hatch) when no system pane matches", async () => {
@@ -222,8 +225,8 @@ describe("birth anchor: tut-hub → tut-notify → TUT_SPLIT_BASE → loud fail"
   });
 
   it("live no-anchor exits before reaping stale task panes or delivering continuation", async () => {
-    const stale = { pane_id: "wP:stale", label: scopedFixture("t1.architect", "/repo"), workspace_id: "wP", cwd: "/other/project", agent_status: "done" };
-    const continuation = { pane_id: "wP:continuation", label: scopedFixture("t1.executor", "/repo"), workspace_id: "wP", cwd: "/other/project", agent_status: "idle" };
+    const stale = { pane_id: "wP:stale", label: scopedFixture("t1.architect", `${HUB_ROOT}`), workspace_id: "wP", cwd: "/other/project", agent_status: "done" };
+    const continuation = { pane_id: "wP:continuation", label: scopedFixture("t1.executor", `${HUB_ROOT}`), workspace_id: "wP", cwd: "/other/project", agent_status: "idle" };
     const r = await runLogged(["t1", "executor", "pi"], [stale, continuation]);
     expect(r.code).toBe(1);
     expect(r.stderr).toContain("no anchor pane found");
@@ -242,17 +245,17 @@ describe("birth anchor: tut-hub → tut-notify → TUT_SPLIT_BASE → loud fail"
         ...process.env, TUT_PANE_SHELL: "posix",
         PATH: [bin, NODE_DIR, "/usr/bin", "/bin"].join(path.delimiter),
         TUT_DRY_RUN: "1",
-        TUT_HUB_ROOT: "/repo",
+        TUT_HUB_ROOT: `${HUB_ROOT}`,
   TUT_HUB_URL: "http://127.0.0.1:1",
         TUT_PROJECT_ROOT: CHAIN_ROOT, // hermetic chain even without herdr
         TUT_USER_CONFIG_DIR: EMPTY_L2,
       };
       const { stdout } = await runLaunch(process.execPath, [...LAUNCH_ARGS, "t2", "reviewer", "pi"], { env: noHerdr });
       expect(stdout).toContain("DRY-RUN: birth: herdr tab create --workspace <workspace> --cwd <cwd> --label TUT reviewer --no-focus");
-      expect(stdout).toContain(scopedFixture("DRY-RUN: birth: herdr pane rename <root> t2.reviewer", "<hub-root>")); // pane label fixed
-      expect(stdout).toContain(scopedFixture("(agent 'pi', label 't2.reviewer')", "<hub-root>"));
+      expect(stdout).toContain(scopedFixture("DRY-RUN: birth: herdr pane rename <root> t2.reviewer", HUB_ROOT)); // pane label fixed
+      expect(stdout).toContain(scopedFixture("(agent 'pi', label 't2.reviewer')", HUB_ROOT));
       // Preview advertises the status baseline for the single attempt.
-      expect(stdout).toContain(scopedFixture("DRY-RUN: status-before <label:t2.reviewer> via herdr pane list", "<hub-root>"));
+      expect(stdout).toContain(scopedFixture("DRY-RUN: status-before <label:t2.reviewer> via herdr pane list", HUB_ROOT));
     } finally {
       rmSync(bin, { recursive: true, force: true });
     }
@@ -265,11 +268,11 @@ describe("round hand-off: role change births fresh (narrowed reap)", () => {
   it("architect (idle, non-continuity) reaped (original behavior); the LIVE executor seat is KEPT (narrowing); prompt goes ONLY to the new pane", async () => {
     const panes = [
       HUB_PANE,
-      { pane_id: "w11:p5", label: scopedFixture("t1.architect", "/repo"), workspace_id: "w11", cwd: "/repo", agent_status: "idle" },
-      { pane_id: "w11:p6", label: scopedFixture("t1.executor", "/repo"), workspace_id: "w11", cwd: "/repo", agent_status: "idle" },
+      { pane_id: "w11:p5", label: scopedFixture("t1.architect", `${HUB_ROOT}`), workspace_id: "w11", cwd: `${HUB_ROOT}`, agent_status: "idle" },
+      { pane_id: "w11:p6", label: scopedFixture("t1.executor", `${HUB_ROOT}`), workspace_id: "w11", cwd: `${HUB_ROOT}`, agent_status: "idle" },
       // A bare agent-name pane (the task's architect agent) — with the
       // kickoff namespace retired, TUT mechanisms never touch these.
-      { pane_id: "w11:p8", label: "pi", workspace_id: "w11", cwd: "/repo", agent_status: "idle" },
+      { pane_id: "w11:p8", label: "pi", workspace_id: "w11", cwd: `${HUB_ROOT}`, agent_status: "idle" },
     ];
     const r = await runLogged(["t1", "reviewer", "pi"], panes, {
             TUT_HERDR_READ_SCRIPT: BORN_SCREENS,
@@ -280,8 +283,8 @@ describe("round hand-off: role change births fresh (narrowed reap)", () => {
     expect(r.stderr).toContain("live continuity work seat"); // visible choice, pane log auditable
     expect(r.lines).not.toContain("pane close w11:p8"); // bare agent pane — out of scope
     // The fresh birth happened for the new role, adopt-root complete.
-    expect(r.lines).toContain("tab create --workspace w11 --cwd /repo --label TUT reviewer --no-focus");
-    expect(r.lines).toContain(scopedFixture("pane rename FIX:root1 t1.reviewer", "/repo"));
+    expect(r.lines).toContain(`tab create --workspace w11 --cwd ${HUB_ROOT} --label TUT reviewer --no-focus`);
+    expect(r.lines).toContain(scopedFixture("pane rename FIX:root1 t1.reviewer", `${HUB_ROOT}`));
     // The prompt went ONLY to the newborn pane — never the surviving seat.
     const sends = r.lines.filter((l) => l.startsWith("pane send-text FIX:root1 轮到你了"));
     expect(sends).toHaveLength(1);
@@ -292,7 +295,7 @@ describe("round hand-off: role change births fresh (narrowed reap)", () => {
   it("prefix hygiene: a task_id that prefixes another task's id does NOT match its panes (and never continues into them)", async () => {
     const panes = [
       HUB_PANE,
-      { pane_id: "w11:p9", label: scopedFixture("t1-long.executor", "/repo"), workspace_id: "w11", cwd: "/repo", agent_status: "idle" },
+      { pane_id: "w11:p9", label: scopedFixture("t1-long.executor", `${HUB_ROOT}`), workspace_id: "w11", cwd: `${HUB_ROOT}`, agent_status: "idle" },
     ];
     const r = await runLogged(["t1", "executor", "pi"], panes, {
             TUT_HERDR_READ_SCRIPT: BORN_SCREENS,
@@ -300,7 +303,7 @@ describe("round hand-off: role change births fresh (narrowed reap)", () => {
     expect(r.code).toBe(0);
     expect(r.stderr).not.toContain("same-role continuation"); // t1-long.executor ≠ t1.executor (exact label)
     expect(r.lines).not.toContain("pane close w11:p9"); // "t1." ≠ "t1-long." — slug alphabet has no dots
-    expect(r.lines).toContain("tab create --workspace w11 --cwd /repo --label TUT executor --no-focus");
+    expect(r.lines).toContain(`tab create --workspace w11 --cwd ${HUB_ROOT} --label TUT executor --no-focus`);
   });
 });
 
@@ -308,7 +311,7 @@ describe("same-role continuation: live `<T>.<role>` seat + continuity role → d
   it("idle executor seat (revision scene): no reap, no birth, no gate — closed-loop delivery straight in", async () => {
     const r = await runLogged(["t1", "executor", "pi"], [
       HUB_PANE,
-      { pane_id: "w11:p6", label: scopedFixture("t1.executor", "/repo"), workspace_id: "w11", cwd: "/repo", agent_status: "idle" },
+      { pane_id: "w11:p6", label: scopedFixture("t1.executor", `${HUB_ROOT}`), workspace_id: "w11", cwd: `${HUB_ROOT}`, agent_status: "idle" },
     ], { TUT_HERDR_READ_SCRIPT: CONT_SCREENS });
     expect(r.code).toBe(0);
     expect(r.stderr).toContain("same-role continuation — delivering to existing pane w11:p6");
@@ -320,7 +323,7 @@ describe("same-role continuation: live `<T>.<role>` seat + continuity role → d
     ).toBe(false);
     const sends = r.lines.filter((l) => l.startsWith("pane send-text w11:p6 轮到你了"));
     expect(sends).toHaveLength(1);
-    expect(sends[0]).toMatch(/^pane send-text w11:p6 轮到你了（role: executor）/);
+    expect(sends[0]).toMatch(/^pane send-text w11:p6 轮到你了（role: executor，position: implementing）/);
     // NO gate: the snapshot read sits directly before the send-text (a born
     // pane would show the 4-read boot/paint gate sequence instead).
     const sendIdx = r.lines.findIndex((l) => l.startsWith("pane send-text w11:p6"));
@@ -331,7 +334,7 @@ describe("same-role continuation: live `<T>.<role>` seat + continuity role → d
   it("idle reviewer seat likewise (re-review scene)", async () => {
     const r = await runLogged(["t1", "reviewer", "pi"], [
       HUB_PANE,
-      { pane_id: "w11:p3", label: scopedFixture("t1.reviewer", "/repo"), workspace_id: "w11", cwd: "/repo", agent_status: "idle" },
+      { pane_id: "w11:p3", label: scopedFixture("t1.reviewer", `${HUB_ROOT}`), workspace_id: "w11", cwd: `${HUB_ROOT}`, agent_status: "idle" },
     ], { TUT_HERDR_READ_SCRIPT: CONT_SCREENS });
     expect(r.code).toBe(0);
     expect(r.stderr).toContain("same-role continuation — delivering to existing pane w11:p3");
@@ -343,7 +346,7 @@ describe("same-role continuation: live `<T>.<role>` seat + continuity role → d
     for (const status of ["working", "blocked"]) {
       const r = await runLogged(["t1", "executor", "pi"], [
         HUB_PANE,
-        { pane_id: "w11:p6", label: scopedFixture("t1.executor", "/repo"), workspace_id: "w11", cwd: "/repo", agent_status: status },
+        { pane_id: "w11:p6", label: scopedFixture("t1.executor", `${HUB_ROOT}`), workspace_id: "w11", cwd: `${HUB_ROOT}`, agent_status: status },
       ], { TUT_HERDR_READ_SCRIPT: CONT_SCREENS });
       expect(r.code).toBe(0);
       expect(r.stderr).toContain("same-role continuation — delivering to existing pane w11:p6");
@@ -357,7 +360,7 @@ describe("same-role continuation: live `<T>.<role>` seat + continuity role → d
       ["t1", "executor", "pi"],
       [
         HUB_PANE,
-        { pane_id: "w11:p6", label: scopedFixture("t1.executor", "/repo"), workspace_id: "w11", cwd: "/repo", agent_status: "idle" },
+        { pane_id: "w11:p6", label: scopedFixture("t1.executor", `${HUB_ROOT}`), workspace_id: "w11", cwd: `${HUB_ROOT}`, agent_status: "idle" },
       ],
       {},
       true,
@@ -376,18 +379,18 @@ describe("narrowed reap (birth branch): continuity seats survive, corpses and no
       ["t1", "reviewer", "pi"],
       [
         HUB_PANE,
-        { pane_id: "w11:p5", label: scopedFixture("t1.architect", "/repo"), workspace_id: "w11", cwd: "/repo", agent_status: "working" },
-        { pane_id: "w11:p6", label: scopedFixture("t1.executor", "/repo"), workspace_id: "w11", cwd: "/repo", agent_status: "done" }, // turn-complete, process alive — protected
-        { pane_id: "w11:p7", label: scopedFixture("t1.reviewer", "/repo"), workspace_id: "w11", cwd: "/repo" }, // agent_status missing = dead
+        { pane_id: "w11:p5", label: scopedFixture("t1.architect", `${HUB_ROOT}`), workspace_id: "w11", cwd: `${HUB_ROOT}`, agent_status: "working" },
+        { pane_id: "w11:p6", label: scopedFixture("t1.executor", `${HUB_ROOT}`), workspace_id: "w11", cwd: `${HUB_ROOT}`, agent_status: "done" }, // turn-complete, process alive — protected
+        { pane_id: "w11:p7", label: scopedFixture("t1.reviewer", `${HUB_ROOT}`), workspace_id: "w11", cwd: `${HUB_ROOT}` }, // agent_status missing = dead
       ],
       { TUT_HERDR_READ_SCRIPT: BORN_SCREENS },
     );
     expect(r.code).toBe(0);
-    expect(r.stderr).toContain(scopedFixture("pane 't1.architect' (w11:p5) still working", "/repo")); // the original working-skip semantics survive
+    expect(r.stderr).toContain(scopedFixture("pane 't1.architect' (w11:p5) still working", `${HUB_ROOT}`)); // the original working-skip semantics survive
     expect(r.lines).not.toContain("pane close w11:p5");
     expect(r.lines).not.toContain("pane close w11:p6"); // done = turn-complete seat, continuity protects it
     expect(r.lines).toContain("pane close w11:p7"); // missing-field corpse likewise
-    expect(r.lines).toContain("tab create --workspace w11 --cwd /repo --label TUT reviewer --no-focus"); // birth proceeded
+    expect(r.lines).toContain(`tab create --workspace w11 --cwd ${HUB_ROOT} --label TUT reviewer --no-focus`); // birth proceeded
   });
 
   it("TUT_CONTINUITY_ROLES=\"\" restores the full reap (escape/test knob)", async () => {
@@ -395,15 +398,15 @@ describe("narrowed reap (birth branch): continuity seats survive, corpses and no
       ["t1", "reviewer", "pi"],
       [
         HUB_PANE,
-        { pane_id: "w11:p5", label: scopedFixture("t1.architect", "/repo"), workspace_id: "w11", cwd: "/repo", agent_status: "idle" },
-        { pane_id: "w11:p6", label: scopedFixture("t1.executor", "/repo"), workspace_id: "w11", cwd: "/repo", agent_status: "idle" },
+        { pane_id: "w11:p5", label: scopedFixture("t1.architect", `${HUB_ROOT}`), workspace_id: "w11", cwd: `${HUB_ROOT}`, agent_status: "idle" },
+        { pane_id: "w11:p6", label: scopedFixture("t1.executor", `${HUB_ROOT}`), workspace_id: "w11", cwd: `${HUB_ROOT}`, agent_status: "idle" },
       ],
       { TUT_CONTINUITY_ROLES: "", TUT_HERDR_READ_SCRIPT: BORN_SCREENS },
     );
     expect(r.code).toBe(0);
     expect(r.lines).toContain("pane close w11:p5"); // full reap: every non-working pane of the task
     expect(r.lines).toContain("pane close w11:p6");
-    expect(r.lines).toContain("tab create --workspace w11 --cwd /repo --label TUT reviewer --no-focus");
+    expect(r.lines).toContain(`tab create --workspace w11 --cwd ${HUB_ROOT} --label TUT reviewer --no-focus`);
   });
 });
 
@@ -413,18 +416,18 @@ describe("--fresh (explicit outside perspective) + addressing-key guard", () => 
       ["--fresh", "t1", "executor", "pi"],
       [
         HUB_PANE,
-        { pane_id: "w11:p6", label: scopedFixture("t1.executor", "/repo"), workspace_id: "w11", cwd: "/repo", agent_status: "idle" },
-        { pane_id: "w11:p9", label: scopedFixture("t1.executor", "/repo"), workspace_id: "w11", cwd: "/repo", agent_status: "working" },
+        { pane_id: "w11:p6", label: scopedFixture("t1.executor", `${HUB_ROOT}`), workspace_id: "w11", cwd: `${HUB_ROOT}`, agent_status: "idle" },
+        { pane_id: "w11:p9", label: scopedFixture("t1.executor", `${HUB_ROOT}`), workspace_id: "w11", cwd: `${HUB_ROOT}`, agent_status: "working" },
       ],
       { TUT_HERDR_READ_SCRIPT: BORN_SCREENS },
     );
     expect(r.code).toBe(0);
-    expect(r.stderr).toContain(scopedFixture("--fresh — force-closing panes labeled 't1.executor'", "/repo"));
+    expect(r.stderr).toContain(scopedFixture("--fresh — force-closing panes labeled 't1.executor'", `${HUB_ROOT}`));
     expect(r.stderr).not.toContain("same-role continuation"); // fresh bypasses continuation by design
     expect(r.lines).toContain("pane close w11:p6"); // idle seat
     expect(r.lines).toContain("pane close w11:p9"); // working seat — the explicit choice authorizes it
-    expect(r.lines).toContain("tab create --workspace w11 --cwd /repo --label TUT executor --no-focus");
-    expect(r.lines).toContain(scopedFixture("pane rename FIX:root1 t1.executor", "/repo"));
+    expect(r.lines).toContain(`tab create --workspace w11 --cwd ${HUB_ROOT} --label TUT executor --no-focus`);
+    expect(r.lines).toContain(scopedFixture("pane rename FIX:root1 t1.executor", `${HUB_ROOT}`));
     expect(r.lines.some((l) => l.startsWith("pane read"))).toBe(false); // readiness gate — born pane
     const sends = r.lines.filter((l) => l.startsWith("pane send-text FIX:root1 轮到你了"));
     expect(sends).toHaveLength(1);
@@ -439,7 +442,7 @@ describe("--fresh (explicit outside perspective) + addressing-key guard", () => 
     expect(r.code).toBe(0);
     expect(r.stderr).toContain("--fresh");
     expect(r.lines.some((l) => l.startsWith("pane close"))).toBe(false);
-    expect(r.lines).toContain("tab create --workspace w11 --cwd /repo --label TUT reviewer --no-focus");
+    expect(r.lines).toContain(`tab create --workspace w11 --cwd ${HUB_ROOT} --label TUT reviewer --no-focus`);
   });
 
   it("guard: a live `<T>.<role>` survivor of the reap aborts loudly — never a second pane under the same label", async () => {
@@ -449,7 +452,7 @@ describe("--fresh (explicit outside perspective) + addressing-key guard", () => 
       ["t1", "executor", "pi"],
       [
         HUB_PANE,
-        { pane_id: "w11:p6", label: scopedFixture("t1.executor", "/repo"), workspace_id: "w11", cwd: "/repo", agent_status: "working" },
+        { pane_id: "w11:p6", label: scopedFixture("t1.executor", `${HUB_ROOT}`), workspace_id: "w11", cwd: `${HUB_ROOT}`, agent_status: "working" },
       ],
       { TUT_CONTINUITY_ROLES: "" },
     );
@@ -468,9 +471,9 @@ describe("--cleanup <task_id>: unconditional reap, best-effort", () => {
   it("closes this task's round panes even when working (live continuity seats included — the task is closed); bare agent panes are never touched; exit 0", async () => {
     const panes = [
       HUB_PANE,
-      { pane_id: "w11:p5", label: scopedFixture("t9.executor", "/repo"), workspace_id: "w11", cwd: "/repo", agent_status: "working" },
-      { pane_id: "w11:p6", label: scopedFixture("t9.reviewer", "/repo"), workspace_id: "w11", cwd: "/repo", agent_status: "idle" }, // live continuity seat
-      { pane_id: "w11:p8", label: "pi", workspace_id: "w11", cwd: "/repo", agent_status: "idle" }, // bare agent pane
+      { pane_id: "w11:p5", label: scopedFixture("t9.executor", `${HUB_ROOT}`), workspace_id: "w11", cwd: `${HUB_ROOT}`, agent_status: "working" },
+      { pane_id: "w11:p6", label: scopedFixture("t9.reviewer", `${HUB_ROOT}`), workspace_id: "w11", cwd: `${HUB_ROOT}`, agent_status: "idle" }, // live continuity seat
+      { pane_id: "w11:p8", label: "pi", workspace_id: "w11", cwd: `${HUB_ROOT}`, agent_status: "idle" }, // bare agent pane
     ];
     const r = await runLogged(["--cleanup", "t9"], panes);
     expect(r.code).toBe(0);
@@ -483,17 +486,17 @@ describe("--cleanup <task_id>: unconditional reap, best-effort", () => {
   it("a pane close failure is a warning, not a failure (decide must succeed regardless)", async () => {
     const panes = [
       HUB_PANE,
-      { pane_id: "w11:p5", label: scopedFixture("t9.reviewer", "/repo"), workspace_id: "w11", cwd: "/repo", agent_status: "idle" },
+      { pane_id: "w11:p5", label: scopedFixture("t9.reviewer", `${HUB_ROOT}`), workspace_id: "w11", cwd: `${HUB_ROOT}`, agent_status: "idle" },
     ];
     const r = await runLogged(["--cleanup", "t9"], panes, { TUT_HERDR_FAIL: "pane:close" });
     expect(r.code).toBe(0);
-    expect(r.stderr).toContain(scopedFixture("pane close w11:p5 (label 't9.reviewer') failed — continuing", "/repo"));
+    expect(r.stderr).toContain(scopedFixture("pane close w11:p5 (label 't9.reviewer') failed — continuing", `${HUB_ROOT}`));
   });
 
   it("a pane-list rejection warns with an action and still exits 0 without claiming full cleanup", async () => {
     const r = await runLogged(["--cleanup", "t9"], [
       HUB_PANE,
-      { pane_id: "w11:p5", label: scopedFixture("t9.reviewer", "/repo"), workspace_id: "w11", cwd: "/repo", agent_status: "idle" },
+      { pane_id: "w11:p5", label: scopedFixture("t9.reviewer", `${HUB_ROOT}`), workspace_id: "w11", cwd: `${HUB_ROOT}`, agent_status: "idle" },
     ], { TUT_HERDR_FAIL: "pane:list" });
     expect(r.code).toBe(0);
     expect(r.lines).toEqual(["pane list"]);
@@ -507,7 +510,7 @@ describe("--cleanup <task_id>: unconditional reap, best-effort", () => {
   it("an unusable non-JSON pane list warns with the parse reason and still exits 0", async () => {
     const r = await runLogged(["--cleanup", "t9"], [
       HUB_PANE,
-      { pane_id: "w11:p5", label: scopedFixture("t9.reviewer", "/repo"), workspace_id: "w11", cwd: "/repo", agent_status: "idle" },
+      { pane_id: "w11:p5", label: scopedFixture("t9.reviewer", `${HUB_ROOT}`), workspace_id: "w11", cwd: `${HUB_ROOT}`, agent_status: "idle" },
     ], { TUT_HERDR_PANES_RAW: "not json\n" });
     expect(r.code).toBe(0);
     expect(r.lines).toEqual(["pane list"]);
@@ -520,8 +523,8 @@ describe("--cleanup <task_id>: unconditional reap, best-effort", () => {
     const panes = [
       HUB_PANE,
       NOTIFY_PANE,
-      { pane_id: "w11:p1", label: "", workspace_id: "w11", cwd: "/repo", agent_status: "idle" }, // human's
-      { pane_id: "w11:p7", label: scopedFixture("t8.executor", "/repo"), workspace_id: "w11", cwd: "/repo", agent_status: "idle" }, // another task
+      { pane_id: "w11:p1", label: "", workspace_id: "w11", cwd: `${HUB_ROOT}`, agent_status: "idle" }, // human's
+      { pane_id: "w11:p7", label: scopedFixture("t8.executor", `${HUB_ROOT}`), workspace_id: "w11", cwd: `${HUB_ROOT}`, agent_status: "idle" }, // another task
     ];
     const r = await runLogged(["--cleanup", "t9"], panes);
     expect(r.code).toBe(0);
@@ -545,7 +548,7 @@ describe("self-update suppression: the agent run command disables startup update
     });
     expect(r.code).toBe(0);
     expectAgentRun(r.lines, "FIX:root1", { executable: "codex", args: ["-c", "check_for_update_on_startup=false"], env: {} });
-    expect(r.lines).toContain(scopedFixture("pane rename FIX:root1 t1.executor", "/repo"));
+    expect(r.lines).toContain(scopedFixture("pane rename FIX:root1 t1.executor", `${HUB_ROOT}`));
     expectDelivered(r.lines, "FIX:root1");
   });
 
@@ -609,7 +612,7 @@ describe("self-update suppression: the agent run command disables startup update
   it("dry-run preview shows the suppressed run command", async () => {
     const r = await runLogged(["t1", "executor", "codex"], [HUB_PANE], {}, true);
     expect(r.code).toBe(0);
-    expect(r.stdout).toContain(agentFixture("DRY-RUN: birth: herdr pane run <root> cd -- '/repo' && 'codex' '-c' 'check_for_update_on_startup=false'", "/repo", "http://127.0.0.1:1"));
+    expect(r.stdout).toContain(agentFixture(`DRY-RUN: birth: herdr pane run <root> cd -- '${HUB_ROOT}' && 'codex' '-c' 'check_for_update_on_startup=false'`, `${HUB_ROOT}`, `${fixtureHubUrl(HUB_ROOT)}`));
   });
 });
 
@@ -623,7 +626,7 @@ describe("adopt-root fallback: anchored split sequence when root adoption fails"
     // the fixture) — the fallback must close it (root-pane hygiene).
     const panes = [
       HUB_PANE,
-      { pane_id: "FIX:root1", label: "", workspace_id: "w11", cwd: "/repo", tab_id: "FIX:t1", agent_status: "idle" },
+      { pane_id: "FIX:root1", label: "", workspace_id: "w11", cwd: `${HUB_ROOT}`, tab_id: "FIX:t1", agent_status: "idle" },
     ];
     const r = await runLogged(["t1", "executor", "pi"], panes, {
       TUT_HERDR_FAIL: "pane:rename:1",
@@ -633,12 +636,12 @@ describe("adopt-root fallback: anchored split sequence when root adoption fails"
     });
     expect(r.code).toBe(0);
     expect(r.stderr).toContain("falling back to the anchored split sequence");
-    expect(r.lines).toContain("tab create --workspace w11 --cwd /repo --label TUT executor --no-focus");
+    expect(r.lines).toContain(`tab create --workspace w11 --cwd ${HUB_ROOT} --label TUT executor --no-focus`);
     expect(r.lines).toContain("pane close FIX:root1"); // failed adoption root removed
-    expect(r.lines).toContain("pane split w11:p2 --direction right --no-focus --cwd /repo" + " --env TUT_HUB_ROOT=/repo --env TUT_HUB_URL=http://127.0.0.1:1 --env TUT_EVENT_PORT_URL=http://127.0.0.1:1/agent-event"); // anchored split
+    expect(r.lines).toContain(`pane split w11:p2 --direction right --no-focus --cwd ${HUB_ROOT}` + ` --env TUT_HUB_ROOT=${HUB_ROOT} --env TUT_HUB_URL=${fixtureHubUrl(HUB_ROOT)} --env TUT_EVENT_PORT_URL=http://127.0.0.1:1/agent-event`); // anchored split
     expect(r.lines).toContain("pane move FIX:p1 --tab FIX:t1 --split down");
     // the fallback tab's stray panes are swept — FIX:root1 matches again (idempotent close, same target)
-    expect(r.lines).toContain(scopedFixture("pane rename FIX:p1 t1.executor", "/repo"));
+    expect(r.lines).toContain(scopedFixture("pane rename FIX:p1 t1.executor", `${HUB_ROOT}`));
     expectAgentRun(r.lines, "FIX:p1", { executable: "pi", args: [], env: { PI_SKIP_VERSION_CHECK: "1" } });
     expectDelivered(r.lines, "FIX:p1");
   });
@@ -647,7 +650,7 @@ describe("adopt-root fallback: anchored split sequence when root adoption fails"
     const r = await runLogged(["t1", "executor", "pi"], [HUB_PANE], { TUT_HERDR_FAIL: "tab:create" });
     expect(r.code).toBe(1);
     expect(r.stderr).toContain("herdr tab create returned no tab id");
-    expect(r.lines).toContain("pane split w11:p2 --direction right --no-focus --cwd /repo" + " --env TUT_HUB_ROOT=/repo --env TUT_HUB_URL=http://127.0.0.1:1 --env TUT_EVENT_PORT_URL=http://127.0.0.1:1/agent-event"); // anchored anyway
+    expect(r.lines).toContain(`pane split w11:p2 --direction right --no-focus --cwd ${HUB_ROOT}` + ` --env TUT_HUB_ROOT=${HUB_ROOT} --env TUT_HUB_URL=${fixtureHubUrl(HUB_ROOT)} --env TUT_EVENT_PORT_URL=http://127.0.0.1:1/agent-event`); // anchored anyway
   });
 });
 
@@ -660,7 +663,7 @@ describe("tab create exit 0 + unparseable output: tab list recovery, no second c
     // create would orphan the first tab (the registered accident).
     const r = await runLogged(["t1", "executor", "pi"], [
       HUB_PANE,
-      { pane_id: "FIX:root1", label: "", workspace_id: "w11", cwd: "/repo", tab_id: "FIX:t1", agent_status: "idle" },
+      { pane_id: "FIX:root1", label: "", workspace_id: "w11", cwd: `${HUB_ROOT}`, tab_id: "FIX:t1", agent_status: "idle" },
     ], {
       TUT_HERDR_TAB_CREATE_RAW: "created a tab (human-readable, not JSON)",
       TUT_HERDR_TABS: JSON.stringify([{ label: "TUT executor", tab_id: "FIX:t1" }]),
@@ -672,7 +675,7 @@ describe("tab create exit 0 + unparseable output: tab list recovery, no second c
     expect(r.stderr).toContain("tab id recovered via tab list ('FIX:t1')");
     // Root discovery fell to channel 2 (pane list by tab_id) and the birth
     // sequence completed on the recovered tab's root pane.
-    expect(r.lines).toContain(scopedFixture("pane rename FIX:root1 t1.executor", "/repo"));
+    expect(r.lines).toContain(scopedFixture("pane rename FIX:root1 t1.executor", `${HUB_ROOT}`));
     expectAgentRun(r.lines, "FIX:root1", { executable: "pi", args: [], env: { PI_SKIP_VERSION_CHECK: "1" } });
     expectDelivered(r.lines, "FIX:root1");
   });
@@ -697,8 +700,8 @@ describe("tab create exit 0 + unparseable output: tab list recovery, no second c
     // and reclaim the pristine single-root tab instead.
     const r = await runLogged(["t1", "executor", "pi"], [
       HUB_PANE,
-      { pane_id: "FIX:fx1", label: scopedFixture("other-task.executor", "/repo"), workspace_id: "w11", cwd: "/other", tab_id: "FIX:t9", agent_status: "working" },
-      { pane_id: "FIX:root1", label: "", workspace_id: "w11", cwd: "/repo", tab_id: "FIX:t1", agent_status: "idle" },
+      { pane_id: "FIX:fx1", label: scopedFixture("other-task.executor", `${HUB_ROOT}`), workspace_id: "w11", cwd: "/other", tab_id: "FIX:t9", agent_status: "working" },
+      { pane_id: "FIX:root1", label: "", workspace_id: "w11", cwd: `${HUB_ROOT}`, tab_id: "FIX:t1", agent_status: "idle" },
     ], {
       TUT_HERDR_TAB_CREATE_RAW: "created a tab",
       TUT_HERDR_TABS: JSON.stringify([
@@ -710,7 +713,7 @@ describe("tab create exit 0 + unparseable output: tab list recovery, no second c
     expect(r.code).toBe(0);
     expect(r.lines.filter((l) => l.startsWith("tab create"))).toHaveLength(1);
     expect(r.stderr).toContain("tab id recovered via tab list ('FIX:t1')");
-    expect(r.lines).toContain(scopedFixture("pane rename FIX:root1 t1.executor", "/repo"));
+    expect(r.lines).toContain(scopedFixture("pane rename FIX:root1 t1.executor", `${HUB_ROOT}`));
     expect(r.lines.some((l) => l.startsWith("pane rename FIX:fx1"))).toBe(false); // the foreign pane is untouched
     expect(r.lines.some((l) => l.startsWith("pane close FIX:fx1"))).toBe(false);
     expectAgentRun(r.lines, "FIX:root1", { executable: "pi", args: [], env: { PI_SKIP_VERSION_CHECK: "1" } });
@@ -720,7 +723,7 @@ describe("tab create exit 0 + unparseable output: tab list recovery, no second c
   it("only a foreign LIVE tab matches → recovery refuses, never adopts (no second create either)", async () => {
     const r = await runLogged(["t1", "executor", "pi"], [
       HUB_PANE,
-      { pane_id: "FIX:fx1", label: scopedFixture("other-task.executor", "/repo"), workspace_id: "w11", cwd: "/other", tab_id: "FIX:t9", agent_status: "working" },
+      { pane_id: "FIX:fx1", label: scopedFixture("other-task.executor", `${HUB_ROOT}`), workspace_id: "w11", cwd: "/other", tab_id: "FIX:t9", agent_status: "working" },
     ], {
       TUT_HERDR_TAB_CREATE_RAW: "created a tab",
       TUT_HERDR_TABS: JSON.stringify([{ label: "TUT executor", tab_id: "FIX:t9" }]),
@@ -738,7 +741,7 @@ describe("tab create exit 0 + unparseable output: tab list recovery, no second c
     // pristine (unlabeled) root qualifies as “root 为空”.
     const r = await runLogged(["t1", "executor", "pi"], [
       HUB_PANE,
-      { pane_id: "FIX:fx1", label: scopedFixture("other-task.executor", "/repo"), workspace_id: "w11", cwd: "/other", tab_id: "FIX:t9", agent_status: "done" },
+      { pane_id: "FIX:fx1", label: scopedFixture("other-task.executor", `${HUB_ROOT}`), workspace_id: "w11", cwd: "/other", tab_id: "FIX:t9", agent_status: "done" },
     ], {
       TUT_HERDR_TAB_CREATE_RAW: "created a tab",
       TUT_HERDR_TABS: JSON.stringify([{ label: "TUT executor", tab_id: "FIX:t9" }]),
@@ -752,7 +755,7 @@ describe("tab create exit 0 + unparseable output: tab list recovery, no second c
   it("an unlabeled single root whose agent is not idle is never adopted", async () => {
     const r = await runLogged(["t1", "executor", "pi"], [
       HUB_PANE,
-      { pane_id: "FIX:busy", label: "", workspace_id: "w11", cwd: "/repo", tab_id: "FIX:t9", agent_status: "working" },
+      { pane_id: "FIX:busy", label: "", workspace_id: "w11", cwd: `${HUB_ROOT}`, tab_id: "FIX:t9", agent_status: "working" },
     ], {
       TUT_HERDR_TAB_CREATE_RAW: "created a tab",
       TUT_HERDR_TABS: JSON.stringify([{ label: "TUT executor", tab_id: "FIX:t9" }]),
@@ -788,13 +791,13 @@ describe("tab create exit 0 + unparseable output: tab list recovery, no second c
 // result shape at the client seam; POSIX retains the real signaled-child path.
 async function interruptedBirthFixture(recover: boolean): Promise<void> {
   const calls: string[] = []; let stderr = '';
-  const pane = await birthPane({ anchor: HUB_PANE, birthCwd: '/repo', tabLabel: 'TUT executor',
-    paneLabel: scopedFixture('t1.executor', '/repo'), commandText: 'fixture command',
+  const pane = await birthPane({ anchor: HUB_PANE, birthCwd: `${HUB_ROOT}`, tabLabel: 'TUT executor',
+    paneLabel: scopedFixture('t1.executor', `${HUB_ROOT}`), commandText: 'fixture command',
     stderr: line => { stderr += line; }, client: { command: async args => {
       calls.push(args.join(' '));
       if (args[0] === 'tab' && args[1] === 'create') return { code: null, signal: 'SIGTERM', stdout: '', stderr: '' };
       const data = args[0] === 'tab' ? { tabs: recover ? [{ label: 'TUT executor', tab_id: 'FIX:t1' }] : [] }
-        : { panes: [{ pane_id: 'FIX:root1', label: '', workspace_id: 'w11', cwd: '/repo', tab_id: 'FIX:t1', agent_status: 'idle' }] };
+        : { panes: [{ pane_id: 'FIX:root1', label: '', workspace_id: 'w11', cwd: `${HUB_ROOT}`, tab_id: 'FIX:t1', agent_status: 'idle' }] };
       return { code: 0, signal: null, stdout: JSON.stringify(data), stderr: '' };
     } },
   });
@@ -803,7 +806,7 @@ async function interruptedBirthFixture(recover: boolean): Promise<void> {
   expect(stderr).toContain('signal SIGTERM');
   if (recover) {
     expect(pane).toBe('FIX:root1');
-    expect(calls).toContain(scopedFixture('pane rename FIX:root1 t1.executor', '/repo'));
+    expect(calls).toContain(scopedFixture('pane rename FIX:root1 t1.executor', `${HUB_ROOT}`));
     expect(calls).toContain('pane run FIX:root1 fixture command');
     expect(stderr).toContain('tab id recovered via tab list');
   } else {
@@ -820,7 +823,7 @@ describe("tab create signal termination: recover or refuse, never blindly duplic
     if (process.platform === "win32") return interruptedBirthFixture(true);
     const r = await runLogged(["t1", "executor", "pi"], [
       HUB_PANE,
-      { pane_id: "FIX:root1", label: "", workspace_id: "w11", cwd: "/repo", tab_id: "FIX:t1", agent_status: "idle" },
+      { pane_id: "FIX:root1", label: "", workspace_id: "w11", cwd: `${HUB_ROOT}`, tab_id: "FIX:t1", agent_status: "idle" },
     ], {
       TUT_HERDR_TAB_CREATE_SIGNAL: "SIGTERM",
       TUT_HERDR_TABS: JSON.stringify([{ label: "TUT executor", tab_id: "FIX:t1" }]),
@@ -829,7 +832,7 @@ describe("tab create signal termination: recover or refuse, never blindly duplic
     expect(r.code).toBe(0);
     expect(r.lines.filter((l) => l.startsWith("tab create"))).toHaveLength(1);
     expect(r.lines).toContain("tab list --workspace w11");
-    expect(r.lines).toContain(scopedFixture("pane rename FIX:root1 t1.executor", "/repo"));
+    expect(r.lines).toContain(scopedFixture("pane rename FIX:root1 t1.executor", `${HUB_ROOT}`));
     expectAgentRun(r.lines, "FIX:root1", { executable: "pi", args: [], env: { PI_SKIP_VERSION_CHECK: "1" } });
     expectDelivered(r.lines, "FIX:root1");
     expect(r.stderr).toContain("signal SIGTERM");
@@ -859,7 +862,7 @@ describe("fallback root cleanup survives pane-list lag (bounded retry + post-run
     // the first 4 list calls serve the stale view (no FIX:root2).
     const r = await runLogged(["t1", "executor", "pi"], [
       HUB_PANE,
-      { pane_id: "FIX:root2", label: "", workspace_id: "w11", cwd: "/repo", tab_id: "FIX:t2", agent_status: "idle" },
+      { pane_id: "FIX:root2", label: "", workspace_id: "w11", cwd: `${HUB_ROOT}`, tab_id: "FIX:t2", agent_status: "idle" },
     ], {
       TUT_HERDR_FAIL: "tab:create:1",
       TUT_HERDR_PANES_LAG: JSON.stringify([HUB_PANE]), // stale view: the new tab's root is invisible
@@ -880,9 +883,9 @@ describe("fallback root cleanup survives pane-list lag (bounded retry + post-run
     const listsBeforeClose = r.lines.slice(0, closeIdx).filter((l) => l === "pane list").length;
     expect(listsBeforeClose).toBeGreaterThanOrEqual(5);
     // The fallback sequence itself completed.
-    expect(r.lines).toContain("pane split w11:p2 --direction right --no-focus --cwd /repo" + " --env TUT_HUB_ROOT=/repo --env TUT_HUB_URL=http://127.0.0.1:1 --env TUT_EVENT_PORT_URL=http://127.0.0.1:1/agent-event");
+    expect(r.lines).toContain(`pane split w11:p2 --direction right --no-focus --cwd ${HUB_ROOT}` + ` --env TUT_HUB_ROOT=${HUB_ROOT} --env TUT_HUB_URL=${fixtureHubUrl(HUB_ROOT)} --env TUT_EVENT_PORT_URL=http://127.0.0.1:1/agent-event`);
     expect(r.lines).toContain("pane move FIX:p1 --tab FIX:t2 --split down");
-    expect(r.lines).toContain(scopedFixture("pane rename FIX:p1 t1.executor", "/repo"));
+    expect(r.lines).toContain(scopedFixture("pane rename FIX:p1 t1.executor", `${HUB_ROOT}`));
     expectDelivered(r.lines, "FIX:p1");
   });
 });

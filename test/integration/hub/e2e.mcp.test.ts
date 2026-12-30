@@ -18,7 +18,7 @@ import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
-import { startServer, type RunningServer } from "../../../src/hub/server.js";
+import { startServer, type RunningServer } from "../../../src/app/server.js";
 
 let tmp: string;
 let root: string;
@@ -128,11 +128,11 @@ describe("e2e: direct fail_design human gate", () => {
     client = await connectClient();
     await assertGate(); // cold replay must preserve the same warning and gate
     expect((await call(client, "context.decide", { task_id, decision, by: "tester" })).json?.status)
-      .toBe(decision === "approve" ? "approved" : decision === "reject" ? "revising" : "closed");
+      .toBe(decision === "approve" ? "closed" : decision === "reject" ? "revising" : "closed");
     if (decision === "reject") {
       expect((await publish("revision", { ref_version: 5 }, "executor")).json?.status).toBe("reviewing");
       expect((await publish("review", { verdict: "pass", ref_version: 6 }, "reviewer")).json?.status).toBe("pending_approval");
-      expect((await call(client, "context.decide", { task_id, decision: "approve", by: "tester" })).json?.status).toBe("approved");
+      expect((await call(client, "context.decide", { task_id, decision: "approve", by: "tester" })).json?.status).toBe("closed");
     }
     if (decision !== "close") await call(client, "context.decide", { task_id, decision: "close", by: "tester" });
     const state = await (await fetch(`${baseUrl}/state?include=closed`)).json() as { tasks: Array<Record<string, unknown>> };
@@ -245,8 +245,8 @@ describe("e2e: full lifecycle over HTTP (end-to-end acceptance walk)", () => {
       by: "alice",
     });
     expect(approve.isError).toBe(false);
-    expect(approve.json).toEqual({ task_id: taskId, status: "approved" });
-    expect(await readStatus(client, taskId)).toBe("approved");
+    expect(approve.json).toMatchObject({ task_id: taskId, status: "closed" });
+    expect(await readStatus(client, taskId)).toBe("closed");
 
     // --- decide close → closed ----------------------------------------------------
     const close = await call(client, "context.decide", {
@@ -256,7 +256,7 @@ describe("e2e: full lifecycle over HTTP (end-to-end acceptance walk)", () => {
       reason: "accepted and merged",
     });
     expect(close.isError).toBe(false);
-    expect(close.json).toEqual({ task_id: taskId, status: "closed" });
+    expect(close.json).toMatchObject({ task_id: taskId, status: "closed" });
     expect(await readStatus(client, taskId)).toBe("closed");
 
     // --- final read: the complete record sequence, versions 1..7 ------------------

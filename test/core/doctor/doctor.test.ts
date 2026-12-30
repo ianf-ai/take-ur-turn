@@ -1,5 +1,5 @@
-import * as rig from "../../../src/hub/rig-identity.js";
-import { probeNotifierEvidence } from "../../../src/hub/rig-discovery.js";
+import * as rig from "../../../src/core/rig/identity.js";
+import { probeNotifierEvidence } from "../../../src/core/rig/discovery.js";
 import { HerdrClient } from "../../../src/herdr/launcher/legacy-herdr-client.js";
 // tut doctor (0.7.0) — report-only environment & assembly self-check.
 // Module-stage discipline: the doctor module is exercised through runDoctor
@@ -17,6 +17,7 @@ import path from "node:path";
 
 import { AgentTargetError } from "../../../src/core/launcher/target-resolver.js";
 import { Store } from "../../../src/hub/store.js";
+import { STATE_DIAGNOSTIC_FIELDS } from "../../../src/protocol/state-diagnostics.js";
 import {
   renderDoctorReport,
   runDoctor,
@@ -743,7 +744,7 @@ describe("doctor vs Store classification consistency (shared validators)", () =>
         task_id: "meta-bad-flow", title: "t", created_at: "x", updated_at: "x", version: 1, flow: "bogus",
       }),
     });
-    await expectDamageSeenByBoth(rootA, "meta-bad-flow", /flow must be full, direct, or solo.*class A damage/us);
+    await expectDamageSeenByBoth(rootA, "meta-bad-flow", /flow must be full, direct, solo, or design.*class A damage/us);
 
     const rootB = healthyRoot();
     writeTask(rootB, "meta-bad-cast", {
@@ -1328,4 +1329,77 @@ it.each(['argv','stdin'] as const)('checks already persisted legacy %s declarati
  const refused=await runDoctor({...baseOptions(root),resolveTarget:async command=>{seen.push(command);return RESOLVED_TARGET_OK as never;}});
  expect(seen).toEqual([]);expect(check(refused,'agents').status).toBe('fail');
  expect(readFileSync(path.join(root,'config.json'),'utf8')).toBe(invalid);
+});
+
+it("accepts design flow in both the Hub snapshot and storage diagnostics", async () => {
+  const root = healthyRoot();
+  const store = new Store(root);
+  const created = await store.createTask({ title: "plan only", description: "plan only", creator: "test", role: "human", flow: "design" });
+  const opts = baseOptions(root);
+  opts.fetchImpl = healthyFetch({ flow_mode: "manual", tasks: [{ ...created, flow: "design", waiting_for: "agent:architect", needs_attention: false }] });
+  const report = await runDoctor(opts);
+  expect(check(report, "hub").status).toBe("ok");
+  expect(check(report, "storage").status).toBe("ok");
+  expect(report.ok).toBe(true);
+});
+
+
+describe('doctor server build measurements', () => {
+  it('takes state and server metrics from one request, keeping client time separate', async () => {
+    const opts = baseOptions(healthyRoot());
+    const fetcher = healthyFetch({ flow_mode: 'manual', tasks: [], state_diagnostics: {
+      version: 1, state_build_ms: 4.5, store_build_ms: 3, meta_bytes_read: 123,
+    } });
+    const requests: string[] = [];
+    opts.fetchImpl = (async (input, init) => { requests.push(urlOf(input)); return fetcher(input, init); }) as typeof fetch;
+    const hub = check(await runDoctor(opts), 'hub');
+    expect(requests.filter(url => new URL(url).pathname === '/state')).toEqual(['http://127.0.0.1:3001/state?diagnostics=1']);
+    expect(hub.state_diagnostics).toEqual({ version: 1, state_build_ms: 4.5, store_build_ms: 3, meta_bytes_read: 123 });
+    expect(hub.client_elapsed_ms).toBeGreaterThanOrEqual(0);
+    expect(hub.details).toContain('state_build_ms=5');
+    expect(hub.details).toContain('record_bytes_read=unavailable');
+  });
+
+  it('groups every metric once and rounds only displayed milliseconds', async () => {
+    const opts = baseOptions(healthyRoot());
+    const diagnostics = {version:1,...Object.fromEntries(STATE_DIAGNOSTIC_FIELDS.map((key,i)=>[key,key.endsWith('_ms')?49.11062499973923:i]))};
+    opts.fetchImpl = healthyFetch({flow_mode:'manual',tasks:[],state_diagnostics:diagnostics});
+    const report=await runDoctor(opts),hub=check(report,'hub');
+    expect(hub.state_diagnostics).toEqual(diagnostics);
+    const text=renderDoctorReport(report);
+    expect(text).not.toMatch(/\d+\.\d+\s*\(request|49\.11062499973923/);
+    const countStart=hub.details.indexOf('counts:'),byteStart=hub.details.indexOf('bytes:'),timeStart=hub.details.indexOf('timings (ms):');
+    expect(countStart).toBeGreaterThanOrEqual(0);expect(byteStart).toBeGreaterThan(countStart);expect(timeStart).toBeGreaterThan(byteStart);
+    for(const key of STATE_DIAGNOSTIC_FIELDS) {
+      const matches=hub.details.filter(line=>line.startsWith(key+'='));
+      expect(matches).toHaveLength(1);
+      const index=hub.details.indexOf(matches[0]!);
+      if(key.endsWith('_ms')){expect(index).toBeGreaterThan(timeStart);expect(matches[0]).toBe(key+'=49');}
+      else if(key.includes('_bytes_')){expect(index).toBeGreaterThan(byteStart);expect(index).toBeLessThan(timeStart);}
+      else{expect(index).toBeGreaterThan(countStart);expect(index).toBeLessThan(byteStart);}
+    }
+    expect(hub.details.filter(line=>line.startsWith('client_elapsed_ms='))).toEqual([`client_elapsed_ms=${Math.round(hub.client_elapsed_ms!)} (request + download + parse)`]);
+  });
+
+  it.each([undefined, null, [], { version: 2, state_build_ms: 0 }])('reports unavailable for older/invalid metrics %j', async state_diagnostics => {
+    const opts = baseOptions(healthyRoot());
+    opts.fetchImpl = healthyFetch({ flow_mode: 'manual', tasks: [], state_diagnostics });
+    const hub = check(await runDoctor(opts), 'hub');
+    expect(hub.status).toBe('ok');
+    expect(hub.state_diagnostics).toBeUndefined();
+    expect(hub.details).toContain('server build metrics unavailable');
+  });
+
+  it('does not turn malformed optional metrics into zeros or a hub failure', async () => {
+    const opts = baseOptions(healthyRoot());
+    opts.fetchImpl = healthyFetch({ flow_mode: 'manual', tasks: [], state_diagnostics: {
+      version: 1, state_build_ms: -1, store_build_ms: '3', meta_bytes_read: 2.5,
+      snapshot_cache_hits: null, tasks_returned: 0,
+    } });
+    const hub = check(await runDoctor(opts), 'hub');
+    expect(hub.status).toBe('ok');
+    expect(hub.state_diagnostics).toEqual({ version: 1, tasks_returned: 0 });
+    expect(hub.details).toContain('state_build_ms=unavailable');
+    expect(hub.details).toContain('meta_bytes_read=unavailable');
+  });
 });

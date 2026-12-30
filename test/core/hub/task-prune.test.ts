@@ -4,7 +4,7 @@ import * as fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { createRequestHandler } from '../../../src/hub/http.js';
+import { createRequestHandler } from '../../../src/app/http.js';
 import { Notifier, type StateResponse } from '../../../src/core/notifier/notifier.js';
 import type { RecordIO } from '../../../src/hub/store/record-io.js';
 import type { FoldCache } from '../../../src/hub/store/fold-cache.js';
@@ -71,6 +71,7 @@ describe('closed-task prune Store boundary', () => {
 
   it('copies every task byte, including sidecars and nested material, before audit/removal', async () => {
     const id = await closed();
+    await store.relocateSnapshots({ to: 'inline', task_id: id });
     mkdirSync(path.join(directory(id), 'nested'));
     writeFileSync(path.join(directory(id), 'nested', 'bytes'), Buffer.from([0, 255, 42]));
     writeFileSync(path.join(directory(id), 'usage.json'), '{"fixture":true}\n');
@@ -86,6 +87,10 @@ describe('closed-task prune Store boundary', () => {
   it.each(['implementing', 'approved'] as const)('refuses %s without trusting a forged closed metadata cache', async status => {
     const { task_id: id } = await store.createTask({ title: 'active', description: 'fixture', creator: 'test', role: 'human', flow: 'solo' });
     if (status === 'approved') {
+      const legacyFile = path.join(directory(id), 'meta.json');
+      const legacyMeta = JSON.parse(readFileSync(legacyFile, 'utf8')); delete legacyMeta.workflow_snapshot; delete legacyMeta.workflow_snapshot_ref;
+      writeFileSync(legacyFile, JSON.stringify(legacyMeta)); // pre-switch fixture
+      await store.freezeExisting();
       await store.append(id, { role: 'executor', content_type: 'code_changes', payload: { summary: 'code', body: 'fixture' } });
       await store.append(id, { role: 'human', content_type: 'decision', payload: { summary: 'approve', body: 'fixture', decision: 'approve' } });
     }
@@ -146,9 +151,9 @@ describe('closed-task prune Store boundary', () => {
     await expect(store.pruneTask(id, input)).rejects.toThrow(/cannot append prune manifest; task retained/);
     rmSync(manifest(), { recursive: true });
     const actualOpen = actualFs.open;
-    vi.mocked(fs.open).mockImplementationOnce(async (...args) => {
+    vi.mocked(fs.open).mockImplementation(async (...args) => {
       const file = await actualOpen(...args);
-      vi.spyOn(file, 'sync').mockRejectedValueOnce(new Error('sync fault'));
+      if (args[0] === manifest()) vi.spyOn(file, 'sync').mockRejectedValueOnce(new Error('sync fault'));
       return file;
     });
     await expect(store.pruneTask(id, input)).rejects.toThrow(/sync fault/);
@@ -344,4 +349,31 @@ describe.each(['manual', 'auto'] as const)('prune observation consistency (%s)',
       expect(observer.readLog).not.toHaveBeenCalled(); expect(observer.launch).not.toHaveBeenCalled();
     } finally { await observer.notifier.close(); }
   });
+});
+
+it('archives ref tasks as independent inline tasks and preserves original reference/record bytes', async () => {
+  const id = await closed('self contained');
+  const originalMeta = readFileSync(path.join(directory(id), 'meta.json'));
+  const originalRead = await store.readTask(id);
+  const originalTree = tree(directory(id));
+  const archiveHub = path.join(tmp, 'archive hub');
+  const result = await store.pruneTask(id, { ...input, archive: path.join(archiveHub, 'tasks') });
+  expect(readFileSync(path.join(result.archive!, 'meta.reference.json'))).toEqual(originalMeta);
+  const archivedMeta = JSON.parse(readFileSync(path.join(result.archive!, 'meta.json'), 'utf8'));
+  expect(archivedMeta.workflow_snapshot_ref).toBeUndefined();
+  expect(archivedMeta.workflow_snapshot).toEqual(originalRead.workflow_snapshot);
+  const archiveTree = tree(result.archive!);
+  for (const [name, bytes] of Object.entries(originalTree)) if (name !== 'meta.json') expect(archiveTree[name]).toEqual(bytes);
+  expect(await new Store(archiveHub, { readOnly: true }).readTask(id)).toEqual(originalRead);
+  expect(existsSync(path.join(archiveHub, 'workflow-snapshots'))).toBe(false);
+});
+
+it('refuses to overwrite source meta.reference.json and keeps active meta and audit unchanged', async () => {
+  const id = await closed('archive conflict');
+  writeFileSync(path.join(directory(id), 'meta.reference.json'), 'existing evidence\r\n');
+  const before = tree(directory(id));
+  await expect(store.pruneTask(id, { ...input, archive: path.join(tmp, 'conflicting archive') })).rejects.toThrow(/archive failed/);
+  expect(tree(directory(id))).toEqual(before);
+  expect(existsSync(manifest())).toBe(false);
+  expect(readFileSync(path.join(tmp, 'conflicting archive', id, 'meta.reference.json'), 'utf8')).toBe('existing evidence\r\n');
 });

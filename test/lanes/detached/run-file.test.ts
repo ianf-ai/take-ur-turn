@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { constants } from "node:fs";
 import * as files from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
-import { openRunFile } from "../../../src/hub/run-file.js";
+import { openRunFile } from "../../../src/core/run/run-file.js";
 
 // These are injected Darwin/Linux lookup tests, with no kernel opens. Supply
 // POSIX path/flag facts even when the runner itself is Windows.

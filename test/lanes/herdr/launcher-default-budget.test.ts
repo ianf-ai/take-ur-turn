@@ -1,3 +1,5 @@
+import { frozenTask, frozenState } from '../../helpers/frozen-workflow.js';
+vi.mock('../../../src/core/launcher/frozen-workflow.js', async original => (await import('../../helpers/frozen-workflow.js')).workflowUnitMocks(await original()));
 /**
  * Production-default liveness budget evidence at the
  * Notifier boundary.  NO per-call timeoutMs override exists anywhere on this
@@ -79,7 +81,7 @@ describe("production default launcher budget through the Notifier boundary", () 
     vi.useRealTimers(); // the off-queue launch chain settles via microtasks, not clock games
     sent.length = 0;
     const logs: string[] = [];
-    let current: StateResponse = {
+    let current: StateResponse = frozenState({
       flow_mode: "auto",
       auto: { launch_roles: ["executor"] },
       tasks: [{
@@ -90,7 +92,7 @@ describe("production default launcher budget through the Notifier boundary", () 
         needs_attention: false,
         waiting_for: "agent:architect",
       }],
-    };
+    });
     // No launch/launchInvocation deps: the Notifier runs its production
     // canonical boundary — the REAL spawnLaunchInvocation exercised above.
     const notifier = new Notifier(
@@ -98,7 +100,7 @@ describe("production default launcher budget through the Notifier boundary", () 
       {
         readLaunchMode: async () => "tui" as const,
         readLaunchCatchup: async () => "off" as const,
-        fetchState: async () => current,
+        fetchState: async () => frozenState(current),
         readLog: async (): Promise<never[]> => [],
         resolveTargetWithSource: async () => ({ route: { agent: "codex", args: ["--model", "gpt-5.6"] }, source: "task-cast", plan: { platform: "posix", posix_direct: invocation().posix_direct! } }),
         markLaunched: async (_taskId: string, _role: string, baseVersion: number) => ({ version: baseVersion + 1 }),
@@ -117,10 +119,10 @@ describe("production default launcher budget through the Notifier boundary", () 
     );
     try {
       await notifier.requestCompare(); // baseline
-      current = {
+      current = frozenState({
         ...current,
         tasks: [{ ...current.tasks[0]!, status: "implementing", waiting_for: "agent:executor", updated_at: "2026-09-01T00:01:00.000Z" }],
-      };
+      });
       await notifier.requestCompare(); // edge → gate → marker → child handed off the queue
 
       await vi.waitFor(() => {

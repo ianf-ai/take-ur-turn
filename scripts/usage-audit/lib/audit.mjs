@@ -1,3 +1,4 @@
+import { checkedWorkflow } from '../../../dist/protocol/workflow-consumption.js';
 // runtime/usage-audit.lock[.cursor.json]: watcher owns mutex and disposable
 // scan cursor; audit/recovery read them. Locks retire by owner identity only,
 // cursor generations invalidate by their existing root/source fingerprints.
@@ -6,14 +7,14 @@ import '../../../dist/app/agents.js';
 import { contractSource, withContractBindings } from '../../../dist/agents/public/index.js';
 import { readUsage, usageResultReason, bindUsageRun, usageNeedsRun, usageContracts, usageAvailability, usageReadable, withAgentProfileSnapshot, parseUsageSource, usageSourceFromLegacy, bindLegacyUsageRounds } from '../../../dist/agents/public/usage.js';
 
-import { UsageRepository } from '../../../dist/hub/usage-repository.js';
+import { UsageRepository } from '../../../dist/core/usage/repository.js';
 import { writeServiceLog } from '../../../dist/core/logging/service-log.js';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { readConfigFile } from '../../../dist/core/common/config.js';
-import { canonicalRoot } from '../../../dist/hub/rig-discovery.js';
+import { canonicalRoot } from '../../../dist/core/rig/discovery.js';
 import { source, requestTimeout } from './hub.mjs';
 import { localIO, localFs } from './io.mjs';
 export { source } from './hub.mjs';
@@ -144,13 +145,14 @@ function total(rounds, unresolved) {
 }
 export function validateUsage(v,options={}) {
   if (v?.schema_version !== 1 || !Array.isArray(v.rounds) || !Array.isArray(v.unresolved)) throw new Error('invalid_usage_schema');
+  const roles = options.workflowTask ? new Set(checkedWorkflow(options.workflowTask).roles.map(role => role.id)) : undefined;
   const seen = new Set();
   for (const r of v.rounds) {
     vector(r);
     if (!Number.isSafeInteger(r.launch_version) || r.launch_version < 1 || seen.has(r.launch_version)
       || !Number.isSafeInteger(r.delivery_version) || r.delivery_version <= r.launch_version
       || !Number.isSafeInteger(r.round) || r.round < 1 || typeof r.agent !== 'string' || !r.agent
-      || !['architect','executor','reviewer'].includes(r.role)
+      || typeof r.role !== 'string' || !/^[a-z][a-z0-9_-]*$/u.test(r.role) || ['human','host'].includes(r.role) || (roles && !roles.has(r.role))
       || typeof r.session_file !== 'string' || !path.isAbsolute(r.session_file)
       || !Number.isSafeInteger(r.start_line) || r.start_line < 1 || !Number.isSafeInteger(r.end_line) || r.end_line <= r.start_line
       || !(r.cost_usd === null || typeof r.cost_usd === 'number' && Number.isFinite(r.cost_usd) && r.cost_usd >= 0)) throw new Error('invalid_usage_round');
@@ -363,10 +365,11 @@ async function collectSnapshot(options, deps) {
       continue;
     }
     if (!own.some(m => options.since === undefined || instant(m.round.ts) >= options.since)) continue;
-    const dir = await taskDir(options.root, task.task_id, options);
-    const previous = await loadUsage(dir, options);
+    const taskOptions = { ...options, workflowTask: task };
+    const dir = await taskDir(options.root, task.task_id, taskOptions);
+    const previous = await loadUsage(dir, taskOptions);
     const value = merge(previous, own, options.since, options);
-    const changed = await writeUsage(options.root, task.task_id, value, allowed, undefined, options);
+    const changed = await writeUsage(options.root, task.task_id, value, allowed, undefined, taskOptions);
     reports.push({ task_id: task.task_id, changed, total: value.total, unresolved: value.unresolved });
   }
   scan?.finish(profiles.map(p=>p.sourceKey));

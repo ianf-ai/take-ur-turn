@@ -3,7 +3,7 @@ import type { AgentRoute, LaunchInvocation, LaunchRouteSource } from '../../prot
 import type { WorkspaceConfigSnapshot } from '../../core/common/workspace.js';
 import type { PlatformExecutionPlan } from '../../core/launcher/target-resolver.js';
 import type { NoteWake } from '../../core/launcher/launch.js';
-import type { NotifierLaneContext, StateTask, HostStatusReport } from '../../core/notifier/shared-contracts.js';
+import type { NotifierLaneContext, StateTask, HostStatusReport, HostReport } from '../../core/notifier/shared-contracts.js';
 
 export interface AgentEvent {
   /**
@@ -62,7 +62,7 @@ export interface HerdrNotifierDeps<Remediation = unknown, Diagnostics = unknown>
    */
   cleanupPanes(taskId: string): Promise<void>;
   /** One best-effort host report per observed approval/attention edge. */
-  relayHostStatus?(report: HostStatusReport, notify: unknown): Promise<void>;
+  relayHostStatus?(report: HostReport, notify: unknown): Promise<void>;
   /**
    * Pre-check for the auto door: resolve the launch target (cast →
    * workspace → routes) and verify the agent is on PATH. Runs BEFORE the
@@ -115,6 +115,7 @@ export interface TuiLanePort {
   setRemediationMode(mode: "off" | "enter-repress"): void;
   retireObsoleteWorkingWatches(tasks: ReadonlyMap<string, StateTask>): Promise<void>;
   reportHostStatus(task: StateTask, status: HostStatusReport["status"], notify: unknown): void;
+  reportLaunchRefusal?(task: StateTask, role: string, reason: string, notify: unknown): void;
   cleanupClosedTask(taskId: string): void;
   awaitSweepBarrier(taskId: string): Promise<void>;
   launch(task: StateTask, role: string, baseVersion: number, wake?: NoteWake): Promise<void>;

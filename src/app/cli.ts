@@ -15,6 +15,7 @@ import './agents.js';
  */
 
 import path from 'node:path';
+import { readFileSync } from 'node:fs';
 import { installServiceLog } from '../core/logging/service-log.js';
 import { runMcpCommand } from "../core/cli/bridge.js";
 import { runAgentAdd, runAgentProbe } from "./cli/agent.js";
@@ -22,12 +23,12 @@ import { runAgentSetup } from "./cli/agent-setup.js";
 import { runProcessCommand, runResumeCommand } from "../core/cli/run.js";
 import { runLiveViewCommand } from "../core/cli/live-view.js";
 import { runStats } from "../core/cli/stats.js";
-import { resolveNotifierPort, resolveRigRoot, resolveCliHubUrl } from "../hub/rig-discovery.js";
+import { resolveNotifierPort, resolveRigRoot, resolveCliHubUrl } from "../core/rig/discovery.js";
 import { DEFAULT_HUB_URL, DEFAULT_EVENT_PORT, type Handler, failWith } from "../core/cli/shared.js";
-import { USAGE } from "../core/cli/usage.js";
+import { USAGE, usageFor, helpFor } from "../core/cli/usage.js";
 import { type ParsedArgs, parseArgs } from "../core/cli/args.js";
 import { runServe, runMode, runConfig, runUp, runNotifyCommand, runDown } from "./cli/rig.js";
-import { runStatus, runRepairMeta, runRecoverRecord, runPrune, runSkill, runInit } from "../core/cli/misc-handlers.js";
+import { runFreezeExisting, runStatus, runRepairMeta, runRecoverRecord, runPrune, runSkill, runInit } from "../core/cli/misc-handlers.js";
 import { runDoctor } from "./cli/doctor.js";
 import { runStartNext, runLaunch, runWatch, runCreate, runPublish, runRead, runList, runDecide, runAck, runAssign } from "./cli/task.js";
 export * from "../core/cli/shared.js";
@@ -51,6 +52,7 @@ export const HANDLERS = {
   status: runStatus,
   stats: runStats,
   doctor: runDoctor,
+  freezeExisting: runFreezeExisting,
   repairMeta: runRepairMeta,
   recoverRecord: runRecoverRecord,
   prune: runPrune,
@@ -66,14 +68,26 @@ export const HANDLERS = {
 /** Runs a parsed invocation; returns the process exit code. */
 export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<number> {
   const parsed = parseArgs(argv);
+  if (parsed.command === 'help') {
+    process.stdout.write(helpFor(parsed.all));
+    return 0;
+  }
+  if (parsed.command === "version") {
+    // Resolve the installed package, independently of the caller's cwd or rig.
+    const manifest = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { version: string };
+    process.stdout.write(`${manifest.version}\n`);
+    return 0;
+  }
   if (parsed.command === "usage") {
     if (parsed.error !== undefined) process.stderr.write(`tut: ${parsed.error}\n`);
-    process.stderr.write(USAGE);
+    // Preserve legacy usage bytes unless help or a new view flag was requested.
+    const viewHelp = argv.some(arg => ['--help', '--view', '--position', '--versions'].includes(arg.split('=')[0]!));
+    process.stderr.write(viewHelp ? USAGE : usageFor(undefined, false));
     return 1;
   }
   // Resolve before any Hub-consuming handler (including mutations) runs.
   const hubCommands = new Set(["notify", "mode", "start-next", "watch", "create", "publish", "read", "list", "status", "doctor", "repair-meta", "recover-record", "prune", "decide", "ack"]);
-  if (hubCommands.has(parsed.command)) {
+  if (hubCommands.has(parsed.command) || parsed.command === "workflow" || parsed.command === "skill" && parsed.task_id !== undefined) {
     const target = parsed as { url?: string; eventPort?: number };
     const hubRoot = resolveRigRoot();
     try {
@@ -111,6 +125,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     case "status": return HANDLERS.status(parsed);
     case "stats": return HANDLERS.stats(parsed);
     case "doctor": return HANDLERS.doctor(parsed);
+    case "workflow": return HANDLERS.freezeExisting(parsed);
     case "repair-meta": return HANDLERS.repairMeta(parsed);
     case "recover-record": return HANDLERS.recoverRecord(parsed);
     case "prune": return HANDLERS.prune(parsed);

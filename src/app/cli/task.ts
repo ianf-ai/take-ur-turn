@@ -1,3 +1,5 @@
+import { assertWorkflowProtocol } from '../../protocol/workflow-consumption.js';
+import { HeadlessRuntime } from '../../standalone/launcher-detached/runtime.js';
 /** Production host bindings for shared task command handling. */
 import { runStartNext as startNext, runLaunch as launch, runDecide as decide } from "../../core/cli/task-handlers.js";
 import { headlessLaunchSelected, runStartNextHeadless, registerPowerMember } from "../../standalone/host-entry.js";
@@ -5,8 +7,8 @@ import { runLaunchEntry, runStartNextTui, cleanupTaskPanes } from "../../herdr/h
 import type { TaskHostPort } from "../../core/cli/host-ports.js";
 import type { ParsedArgs } from "../../core/cli/args.js";
 import { assertLaunchStateGate, explicitRouteFromValues } from "../../protocol/launch-policy.js";
-import { hubRead } from "../../hub/hub-client.js";
-import { resolveRigRoot } from "../../hub/rig-discovery.js";
+import { hubRead } from "../../core/hub-client.js";
+import { resolveRigRoot } from "../../core/rig/discovery.js";
 import type { StateResponse } from "../../core/notifier/shared-contracts.js";
 export { ensureNotifierEventUrl, runWatch, runCreate, runPublish, runRead, runList, runAck, runAssign } from "../../core/cli/task-handlers.js";
 
@@ -22,9 +24,12 @@ const host: TaskHostPort = {
     const response = await fetch(new URL("/state", hubUrl), { signal: AbortSignal.timeout(10_000), headers: { Connection: "close" } });
     if (!response.ok) throw new Error(`GET /state → HTTP ${response.status}`);
     const state = await response.json() as StateResponse;
+    assertWorkflowProtocol(state);
     const task = state.tasks.find(task => task.task_id === entry.request.task_id);
-    assertLaunchStateGate(entry.request, task);
+    if (task && (task.waiting_for !== `agent:${entry.request.role}` || task.needs_attention || task.state_properties?.human_gate || task.state_properties?.terminal)) throw new Error(`task ${task.task_id} is waiting for ${task.waiting_for}; launch is withheld`);
     const full = await hubRead(hubUrl, entry.request.task_id);
+    if (task) task.workflow_snapshot = full.workflow_snapshot!;
+    assertLaunchStateGate(entry.request, task);
     const route = explicitRouteFromValues(entry.request.explicit_route_values);
     return runStartNextHeadless({
       hubUrl, rigRoot: resolveRigRoot(), role: entry.request.role, force: false,
@@ -33,7 +38,15 @@ const host: TaskHostPort = {
       ...(route !== undefined ? { explicitRoute: route } : {}),
     });
   },
-  cleanupTask: cleanupTaskPanes,
+  cleanupTask: async (taskId, hubUrl, closeVersion) => {
+    if (!hubUrl) throw new Error('close cleanup requires verified Hub URL');
+    const read = await hubRead(hubUrl, taskId);
+    const runtime = new HeadlessRuntime(resolveRigRoot(), {hubUrl, read: async id => (await hubRead(hubUrl, id)).versions, send: async () => {}, log: line => process.stderr.write(`tut: ${line}\n`)});
+    runtime.restore();
+    await runtime.closeTask(taskId, closeVersion);
+    const launches = read.versions.filter(record => record.content_type === 'note' && record.payload.launch !== undefined);
+    if (!launches.length || launches.some(record => (record.payload.launch as {launch_mode?: string}).launch_mode !== 'headless')) await cleanupTaskPanes(taskId);
+  },
   startNext: async (parsed, entry, request) => {
     const { task_id: taskId, role } = request;
     // Both doors consume the same launch_mode policy: missing means tui;
@@ -46,6 +59,7 @@ const host: TaskHostPort = {
           force: parsed.force,
           ...(parsed.fresh ? { fresh: true } : {}),
           task: {
+            ...entry,
             task_id: taskId,
             ...(entry.title !== undefined ? { title: entry.title } : {}),
             ...(entry.version !== undefined ? { version: entry.version } : {}),

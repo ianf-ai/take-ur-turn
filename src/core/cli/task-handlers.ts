@@ -1,5 +1,6 @@
+import { assertWorkflowProtocol } from '../../protocol/workflow-consumption.js';
 import { ensureNotifierEventUrl } from "../launcher/event-endpoint.js";
-import { resolveRigRoot, resolveLegacyLaunchHubUrl } from "../../hub/rig-discovery.js";
+import { resolveRigRoot, resolveLegacyLaunchHubUrl } from "../rig/discovery.js";
 import { readFile } from "node:fs/promises";
 import { writeConfigRole, configPath } from "../common/config.js";
 import { objectOf, parseConfigRoles } from "../common/config-intent.js";
@@ -8,7 +9,8 @@ import { assertLaunchStateGate } from "../../protocol/launch-policy.js";
 import { parseLaunchEntry } from "../launcher/entry-parse.js";
 import { KNOWN_ROLES, UNKNOWN_ROLE_AGENT, readWorkspaceConfigSnapshot, resolveAgentRouteFromSnapshot } from "../common/workspace.js";
 import { formatAgentRoute } from "../../protocol/agent-command.js";
-import { hubCreate, hubDecide, hubList, hubPublish, hubRead, type HubListResult, type HubReadResult } from "../../hub/hub-client.js";
+import { hubCreate, hubDecide, hubList, hubPublish, hubPublishIntent, HubError, hubRead, hubReadView, type OnlineReadViewResult, type HubListResult, type HubReadResult } from "../hub-client.js";
+import { renderGuidance } from './render-guidance.js';
 import type { Cast, CheckoutRoute, Flow, LaunchRequest } from "../../protocol/types.js";
 import { worktreePathWarning } from "../../hub/checkout-warning.js";
 import { DEFAULT_HUB_URL, cliFetchInit, printJson, sleepMs, clampPollInterval, ATTENTION_MARKER, colWidth, padRow, failWith, stateFetchErrorLine, formatCast } from "./shared.js";
@@ -17,7 +19,11 @@ import type { TaskHostPort } from "./host-ports.js";
 
 /** Shape of GET /state consumed by start-next/watch (six-field entries plus the additive version/flow, see http.ts). */
 interface StateSnapshot {
+  workflow_protocol_version?: unknown;
   tasks?: Array<{
+    workflow_snapshot?: import("../../protocol/workflow.js").WorkflowSnapshot;
+    workflow_digest?: string;
+    state_properties?: import("../../protocol/workflow.js").StateProperties;
     task_id: string;
     status?: string;
     waiting_for?: string;
@@ -34,7 +40,9 @@ interface StateSnapshot {
 async function fetchStateSnapshot(url: string, includeClosed = false): Promise<StateSnapshot> {
   const res = await fetch(new URL(includeClosed ? "/state?include=closed" : "/state", url), cliFetchInit({ headers: { Connection: "close" } }));
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return (await res.json()) as StateSnapshot;
+  const state = (await res.json()) as StateSnapshot;
+  assertWorkflowProtocol(state);
+  return state;
 }
 
 /**
@@ -160,6 +168,15 @@ async function runStartNext(parsed: Extract<ParsedArgs, { command: "start-next" 
     return 1;
   }
 
+  if (entry.needs_attention === true) {
+    process.stderr.write(`tut: cannot launch ${role} for ${taskId}: needs_attention set; launch is withheld\n`);
+    return 1;
+  }
+  try {
+    const read = await hubRead(parsed.url, taskId);
+    if (entry.workflow_digest !== read.workflow_digest) throw new Error('workflow state/read digest mismatch');
+    entry.workflow_snapshot = read.workflow_snapshot!;
+  } catch (error) { return failWith(error, parsed.url); }
   const request: LaunchRequest = {
     kind: "round",
     task_id: taskId,
@@ -189,7 +206,7 @@ type WatchOutcome = "round" | "terminal" | "attention";
 
 /** terminal outranks attention: a closed task carrying leftover warnings is still over. */
 function classifyWatch(entry: NonNullable<StateSnapshot["tasks"]>[number]): WatchOutcome {
-  if (entry.status === "approved" || entry.status === "closed") return "terminal";
+  if (entry.state_properties?.terminal === true) return "terminal";
   if (entry.needs_attention === true) return "attention";
   return "round";
 }
@@ -293,23 +310,13 @@ async function runCreate(parsed: Extract<ParsedArgs, { command: "create" }>): Pr
     // Preserve the local path hint even when the Hub is unreachable.
     const checkoutWarning = worktreePathWarning(parsed.checkout);
     if (checkoutWarning) process.stderr.write(`${checkoutWarning}\n`);
-    // Same non-blocking discipline: a free-form creator role outside
-    // the conventional set is almost certainly a typo, and everything
-    // downstream of an unknown role is a silent fallback (workspace routing
-    // resolves it to the UNKNOWN_ROLE_AGENT builtin; no skills/<role>.md
-    // ships). Visible at create — the last cheap moment to catch it.
-    if (!([...KNOWN_ROLES, "human"] as readonly string[]).includes(parsed.role)) {
-      process.stderr.write(
-        `warning: role '${parsed.role}' is outside the conventional set (${[...KNOWN_ROLES, "human"].join("|")}) — ` +
-        `routing for unknown roles falls back to the '${UNKNOWN_ROLE_AGENT}' builtin and no skills/${parsed.role}.md ships; the task is still created\n`,
-      );
-    }
     const result = await hubCreate(parsed.url ?? process.env.TUT_HUB_URL ?? DEFAULT_HUB_URL, {
       title: parsed.title,
       description: parsed.description,
       creator: parsed.creator,
       role: parsed.role,
       ...(parsed.flow !== undefined ? { flow: parsed.flow } : {}),
+      ...(parsed.workflow !== undefined ? { workflow: parsed.workflow } : {}),
       ...(parsed.cast !== undefined ? { cast: parsed.cast } : {}),
       ...(parsed.checkout !== undefined ? { checkout: parsed.checkout } : {}),
     });
@@ -348,10 +355,35 @@ async function runPublish(parsed: Extract<ParsedArgs, { command: "publish" }>): 
     }
   }
   try {
+    if (parsed.intent !== undefined) {
+      const fields: Record<string, unknown> = { summary: parsed.summary, body: body ?? '',
+        ...(parsed.commits !== undefined ? { commits: parsed.commits } : {}),
+        ...(parsed.codeChanged !== undefined ? { code_changed: parsed.codeChanged } : {}),
+        ...(parsed.noCodeReason !== undefined ? { no_code_reason: parsed.noCodeReason } : {}),
+        ...(parsed.exitConditionsFile !== undefined ? { exit_conditions: exitConditions } : {}) };
+      if (parsed.fieldsFile !== undefined) {
+        const additional = JSON.parse(await readFile(parsed.fieldsFile, 'utf8')) as unknown;
+        if (!additional || typeof additional !== 'object' || Array.isArray(additional)) throw new Error('--fields-file must contain an author input object');
+        for (const [key, value] of Object.entries(additional)) {
+          if (Object.hasOwn(fields, key)) throw new Error(`duplicate author field: ${key}`);
+          Object.defineProperty(fields, key, { value, enumerable: true });
+        }
+      }
+      const result = await hubPublishIntent(parsed.url ?? process.env.TUT_HUB_URL ?? DEFAULT_HUB_URL, {
+        task_id: parsed.task_id, role: parsed.role, intent: parsed.intent, fields,
+        expected_version: parsed.expectedVersion!, catalog_version: parsed.catalogVersion!,
+        ...(parsed.outcome !== undefined ? { outcome: parsed.outcome } : {}),
+        ...(parsed.targets !== undefined ? { targets: parsed.targets } : {}),
+        ...(parsed.primaryTarget !== undefined ? { primary_target: parsed.primaryTarget } : {}),
+        ...(parsed.agent !== undefined ? { agent: parsed.agent } : {}), ...(parsed.model !== undefined ? { model: parsed.model } : {}),
+      });
+      printJson(result);
+      return 0;
+    }
     const result = await hubPublish(parsed.url ?? process.env.TUT_HUB_URL ?? DEFAULT_HUB_URL, {
       task_id: parsed.task_id,
       role: parsed.role,
-      content_type: parsed.content_type,
+      content_type: parsed.content_type!,
       payload: {
         summary: parsed.summary,
         body: body ?? "",
@@ -371,6 +403,7 @@ async function runPublish(parsed: Extract<ParsedArgs, { command: "publish" }>): 
     printJson(result);
     return 0;
   } catch (e) {
+    if (e instanceof HubError && e.details) process.stderr.write(`${JSON.stringify(e.details)}\n`);
     return failWith(e, parsed.url ?? process.env.TUT_HUB_URL ?? DEFAULT_HUB_URL);
   }
 }
@@ -404,13 +437,40 @@ function renderRead(result: HubReadResult): string {
     "",
     padRow(["version", "type", "role", "summary"], [...widths, 0]),
     ...rows.map((r) => padRow(r, widths)),
+    ...renderGuidance(result.publication_guidance),
   ];
   return `${lines.join("\n")}\n`;
 }
 
+function renderReadView(result: OnlineReadViewResult): string {
+  const lines = [
+    `task: ${result.task_id}`, `title: ${result.title}`,
+    `read_view: ${JSON.stringify(result.read_view)}`,
+    ...(result.description !== undefined ? ['', 'description:', result.description] : []),
+    '', 'record_index:',
+    ...result.record_index.map(row => JSON.stringify(row)),
+    '', 'selected records:',
+  ];
+  for (const record of result.versions) {
+    const { body, summary, ...fields } = record.payload;
+    lines.push('', `v${record.version} ${record.role} ${record.content_type}`, String(summary), String(body));
+    if (Object.keys(fields).length) lines.push(JSON.stringify(fields, null, 2));
+  }
+  lines.push('', 'publication_guidance_view:', JSON.stringify(result.publication_guidance_view, null, 2),
+    '', `needs_context: ${JSON.stringify(result.needs_context)}`);
+  return `${lines.join('\n')}\n`;
+}
+
 async function runRead(parsed: Extract<ParsedArgs, { command: "read" }>): Promise<number> {
   try {
-    const result = await hubRead(parsed.url ?? process.env.TUT_HUB_URL ?? DEFAULT_HUB_URL, parsed.task_id, parsed.sinceVersion);
+    const url = parsed.url ?? process.env.TUT_HUB_URL ?? DEFAULT_HUB_URL;
+    if (parsed.view) {
+      const result = await hubReadView(url, parsed.task_id, parsed.view);
+      if (parsed.json) printJson(result);
+      else process.stdout.write(renderReadView(result));
+      return 0;
+    }
+    const result = await hubRead(url, parsed.task_id, parsed.sinceVersion);
     if (parsed.json) printJson(result);
     else process.stdout.write(renderRead(result));
     return 0;
@@ -452,7 +512,10 @@ async function runList(parsed: Extract<ParsedArgs, { command: "list" }>): Promis
 
 async function runDecide(parsed: Extract<ParsedArgs, { command: "decide" }>, host: TaskHostPort): Promise<number> {
   let result: unknown;
+  let before: HubReadResult | undefined;
+  const url = parsed.url ?? process.env.TUT_HUB_URL ?? DEFAULT_HUB_URL;
   try {
+    if (parsed.task_id !== "project") before = await hubRead(url, parsed.task_id);
     result = await hubDecide(parsed.url ?? process.env.TUT_HUB_URL ?? DEFAULT_HUB_URL, {
       task_id: parsed.task_id,
       decision: parsed.decision,
@@ -465,8 +528,14 @@ async function runDecide(parsed: Extract<ParsedArgs, { command: "decide" }>, hos
   printJson(result);
   // After a successful close, ask the host to clean up task resources.
   // Cleanup warnings surface on stderr but never fail the decision itself.
-  if (parsed.decision === "close") {
-    await host.cleanupTask(parsed.task_id);
+  if (before?.state_properties?.absorbing === false) {
+    try {
+      const after = await hubRead(url, parsed.task_id);
+      const { effectiveCloseDecisionVersion } = await import('../run/close-audit.js');
+      const version = effectiveCloseDecisionVersion(after.versions, after.workflow_snapshot);
+      const ownVersion = (result as { version?: number }).version;
+      if (after.state_properties?.absorbing === true && version === ownVersion) await host.cleanupTask(parsed.task_id, url, version);
+    } catch (error) { process.stderr.write(`tut: close cleanup could not be confirmed: ${(error as Error).message}\n`); }
   }
   return 0;
 }

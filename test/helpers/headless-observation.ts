@@ -1,5 +1,6 @@
+import { frozenTask } from './frozen-workflow.js';
 import { afterEach, vi } from 'vitest';
-import { closeSync, mkdtempSync, readFileSync } from 'node:fs';
+import { closeSync, lstatSync, mkdtempSync, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -12,8 +13,8 @@ import type { Notification } from '../../src/core/common/channels.js';
 // Policy/clock fixtures carry an explicit impossible PID. Keep that modeled
 // boundary cheap; the real supervisor case and native safety cases stay native.
 const windowsInventoryState = vi.hoisted(() => ({ enabled: false, single: 0, batch: 0 }));
-vi.mock('../../src/hub/windows-run-file.js', async original => {
-  const actual = await original<typeof import('../../src/hub/windows-run-file.js')>();
+vi.mock('../../src/core/run/windows-run-file.js', async original => {
+  const actual = await original<typeof import('../../src/core/run/windows-run-file.js')>();
   return { ...actual, readWindowsRunMeta: (file: string) => {
     if (windowsInventoryState.enabled) { windowsInventoryState.single++; return readFileSync(file); }
     const raw = readFileSync(file);
@@ -26,9 +27,25 @@ vi.mock('../../src/hub/windows-run-file.js', async original => {
     }
     return actual.readWindowsRunMeta(file);
   }, readWindowsRunMetas: (...args: Parameters<typeof actual.readWindowsRunMetas>) => {
-    if (!windowsInventoryState.enabled) return actual.readWindowsRunMetas(...args);
-    windowsInventoryState.batch++;
     const [files, decode] = args;
+    if (!windowsInventoryState.enabled) {
+      // The batch path must model the same impossible-PID fixtures as single
+      // reads. Mixed, malformed, and native safety archives use the real reader.
+      const modeled = new Map<number, Buffer>();
+      try {
+        for (const { i, file } of files) {
+          if (!lstatSync(file).isFile()) return actual.readWindowsRunMetas(...args);
+          const raw = readFileSync(file);
+          if (JSON.parse(raw.toString()).pid !== 2147483000) return actual.readWindowsRunMetas(...args);
+          modeled.set(i, raw);
+        }
+      } catch { return actual.readWindowsRunMetas(...args); }
+      return files.map(({ i }) => {
+        try { return { i, kind: 'meta', meta: decode(modeled.get(i)!, i) }; }
+        catch (error) { return { i, kind: 'error', error, origin: 'file' }; }
+      });
+    }
+    windowsInventoryState.batch++;
     return files.map(({ i, file }) => {
       try { return { i, kind: 'meta', meta: decode(readFileSync(file), i) }; }
       catch (error) { return { i, kind: 'error', error, origin: 'file' }; }
@@ -48,9 +65,10 @@ export async function fixture() {
   const root = mkdtempSync(path.join(os.tmpdir(), 'tut-w3-'));
   const hub = new Store(path.join(root, '.context-hub'));
   const { task_id: task } = await hub.createTask({ title: 'observation', description: 'isolated fixture', creator: 'test', role: 'human', flow: 'direct' });
+  const snapshot = (await hub.readTask(task)).workflow_snapshot!;
   const messages: Notification[] = [], logs: string[] = [];
   const read = vi.fn(async (id: string) => (await hub.readTask(id)).versions);
-  const deps = { send: async (m: Notification) => { messages.push(m); }, log: (l: string) => { logs.push(l); }, read };
+  const deps = { verifyWorkflow: async()=>{}, send: async (m: Notification) => { messages.push(m); }, log: (l: string) => { logs.push(l); }, read };
   const runtime = new HeadlessRuntime(root, deps);
   const append = async (type: string, role = 'executor', payload: Record<string, unknown> = {}) => {
     await hub.append(task, { role, content_type: type, payload: { summary: 'fixture', body: 'fixture', ...payload } });
@@ -69,14 +87,14 @@ export async function fixture() {
   const reasons = (reason: string) => messages.filter(m => m.body.includes(`reason=${reason}`));
   const diagnostics = (reason: string) => logs.filter(body => body.includes(`reason=${reason}`))
     .map(body => ({ body, task_id: /task_id=([^;]+)/.exec(body)?.[1] }));
-  return { root, hub, task, runtime, read, deps, append, run, messages, logs, reasons, diagnostics };
+  return { root, hub, task, snapshot, runtime, read, deps, append, run, messages, logs, reasons, diagnostics };
 }
 
 export async function notifierFixture(f: Awaited<ReturnType<typeof fixture>>) {
   vi.stubEnv('TUT_HUB_ROOT', f.root);
   let version = (await f.hub.readTask(f.task)).versions.length;
   let mode: 'detached' | 'tui' = 'detached', present = true, now = NOW;
-  const state = (): StateResponse => ({ flow_mode: 'manual', truncated: false, tasks: present ? [{ task_id: f.task, title: f.task, version, status: 'implementing', waiting_for: 'agent:executor', needs_attention: false, updated_at: String(version) }] : [], degraded: present ? [] : [f.task] });
+  const state = (): StateResponse => ({ workflow_protocol_version: 1, flow_mode: 'manual', truncated: false, tasks: present ? [frozenTask({ task_id: f.task, title: f.task, version, status: 'implementing', waiting_for: 'agent:executor', needs_attention: false, updated_at: String(version) })] : [], degraded: present ? [] : [f.task] });
   const read = vi.fn(async (id: string) => (await f.hub.readTask(id)).versions);
   const launch = vi.fn(async () => 'launched');
   const n = new Notifier({ url: 'http://127.0.0.1:1', eventPort: 1, interval: 5, stallTimeoutMin: 30 }, {

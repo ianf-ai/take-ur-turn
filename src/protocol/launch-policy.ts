@@ -1,3 +1,4 @@
+import { checkedWorkflow } from './workflow-consumption.js';
 /** Pure launch gates, portable marker projection and correlation policy. */
 import { createHash } from "node:crypto";
 import { parseAgentInvocation } from "./agent-command.js";
@@ -21,6 +22,9 @@ import {
 
 /** Values accepted from the /state snapshot by the canonical launch doors. */
 export interface LaunchStateTask {
+  workflow_digest?: string;
+  state_properties?: import("./workflow.js").StateProperties;
+  workflow_snapshot?: import("./workflow.js").WorkflowSnapshot;
   task_id: string;
   waiting_for?: string;
   status?: string;
@@ -30,27 +34,8 @@ export interface LaunchStateTask {
   checkout?: CheckoutRoute;
 }
 
-/**
- * A deterministic JSON representation used only for correlation digests.
- * Object keys are sorted recursively; array order and string bytes are kept.
- */
-export function canonicalJson(value: unknown): string {
-  if (value === null || typeof value === "string" || typeof value === "boolean") {
-    return JSON.stringify(value);
-  }
-  if (typeof value === "number") {
-    if (!Number.isFinite(value)) throw new LaunchInvocationError("digest input contains a non-finite number");
-    return JSON.stringify(value);
-  }
-  if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
-  if (typeof value === "object") {
-    const entries = Object.entries(value as Record<string, unknown>)
-      .filter(([, entry]) => entry !== undefined)
-      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-    return `{${entries.map(([key, entry]) => `${JSON.stringify(key)}:${canonicalJson(entry)}`).join(",")}}`;
-  }
-  throw new LaunchInvocationError("digest input contains an unsupported value");
-}
+export { canonicalJson } from "./canonical-json.js";
+import { canonicalJson } from "./canonical-json.js";
 
 /** Compute the opaque, portable launch-plan correlation digest. */
 export function targetDigest(privateExecutionInput: unknown): string {
@@ -58,6 +43,7 @@ export function targetDigest(privateExecutionInput: unknown): string {
 }
 
 export interface BuildLaunchInvocationOptions {
+  workflow?: import("./launch-types.js").FrozenWorkflowLaunch;
   request: LaunchRequest;
   base_version: number;
   hub_url: string;
@@ -132,6 +118,13 @@ export function assertLaunchStateGate(request: LaunchRequest, task: LaunchStateT
     throw new LaunchInvocationError(`task ${request.task_id} is not present in the state snapshot`);
   }
   const expected = `agent:${request.role}`;
+  const workflow = checkedWorkflow(task);
+  if (!workflow.roles.some(r => r.id === request.role)) throw new LaunchInvocationError(`unknown task workflow role: ${request.role}`);
+  const properties = task.status ? workflow.states[workflow.flow]?.[task.status] : undefined;
+  if (!properties || canonicalJson(properties) !== canonicalJson(task.state_properties)) throw new LaunchInvocationError("task state properties disagree with frozen position");
+  if (!task.state_properties || task.state_properties.terminal || task.state_properties.human_gate || task.state_properties.waiting_for !== expected) {
+    throw new LaunchInvocationError(`task ${request.task_id} workflow position does not allow ${request.role}`);
+  }
   if (task.waiting_for !== expected) {
     throw new LaunchInvocationError(
       `task ${request.task_id} is waiting for ${task.waiting_for ?? "none"}, not ${expected}`,
@@ -140,9 +133,7 @@ export function assertLaunchStateGate(request: LaunchRequest, task: LaunchStateT
   if (task.needs_attention === true) {
     throw new LaunchInvocationError(`task ${request.task_id} has needs_attention set; launch is withheld`);
   }
-  if (task.status !== undefined && !["designing", "implementing", "reviewing", "revising"].includes(task.status)) {
-    throw new LaunchInvocationError(`task ${request.task_id} has non-launchable status ${task.status}`);
-  }
+
 }
 
 /** Capture the raw trailing route values at the launch entry boundary. */

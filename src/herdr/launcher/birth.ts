@@ -199,7 +199,7 @@ function isLiveTaskPane(pane: BirthPaneList["panes"][number]): boolean {
  * unidentifiable tab create: only a pristine single EMPTY root does (no
  * label — nothing was born or renamed into it), and never a tab carrying
  * a live `<task_id>.` addressing label.  Default tab templates collide
- * across tasks (`TUT executor`), so first-label-match recovery could adopt
+ * across tasks (a shared role label), so first-label-match recovery could adopt
  * another task's tab — destroying its addressing key, injecting commands
  * into it, and sweeping its panes.
  */

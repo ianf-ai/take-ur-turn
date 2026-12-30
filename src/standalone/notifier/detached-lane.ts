@@ -1,14 +1,15 @@
+import { effectiveCloseDecisionVersion } from '../../core/run/close-audit.js';
 /** Detached wake/version boundaries and read-only run observation.
  * Reuses HeadlessRuntime and the engine's log cache; owns no poll or timers.
  * close() drops observer state, never stops managed runs. */
 import path from 'node:path';
 import { RepeatedDiagnostics, diagnosticLedger } from '../../core/logging/repeated-diagnostics.js';
 import { readLaunchCheckout, type LaunchMode, type LaunchCatchup } from '../../core/common/config.js';
-import { HubError } from '../../hub/hub-client.js';
+import { HubError } from '../../core/hub-client.js';
 import type { ContextRecord } from '../../protocol/types.js';
-import { launchBlocked, type NoteWake } from '../../core/launcher/launch.js';
+import type { NoteWake } from '../../core/launcher/launch.js';
 import type { StateTask, StateResponse, NotifyOptions, SharedNotifierDeps } from '../../core/notifier/shared-contracts.js';
-import { autoWhitelisted } from '../../core/notifier/shared-contracts.js';
+import { DEFAULT_NOTIFIER_ELIGIBILITY, type NotifierEligibilityPort } from '../../core/notifier/eligibility.js';
 import { runLaunchCatchup } from '../../core/notifier/launch-catchup.js';
 import { buildHeadlessPlan, headlessGeneration, humanInstruction } from '../launcher-detached/plan.js';
 import type { StandaloneLaneContext } from './contracts.js';
@@ -38,6 +39,7 @@ export class DetachedLane {
     private readonly launchModeReader: (root: string) => Promise<LaunchMode>,
     private readonly catchupReader: (root: string) => Promise<LaunchCatchup>,
     private readonly readTaskDescription: (taskId: string) => Promise<string | undefined>,
+    private readonly eligibility: NotifierEligibilityPort = DEFAULT_NOTIFIER_ELIGIBILITY,
   ) {
     this.diagnostics = new RepeatedDiagnostics(line => this.context.log(line), () => this.deps.now(), undefined, undefined, diagnosticLedger(rigRoot, 'detached-lane'));
   }
@@ -101,7 +103,7 @@ export class DetachedLane {
   }
   takeReadyWake(task: StateTask, state: StateResponse): NoteWake | undefined {
     const pending = this.headlessPending.get(task.task_id);
-    if (pending && (state.flow_mode !== 'auto' || task.needs_attention || task.waiting_for !== `agent:${pending.role}` || !autoWhitelisted(state.auto, pending.role))) this.headlessPending.delete(task.task_id);
+    if (pending && (state.flow_mode !== 'auto' || task.needs_attention || task.waiting_for !== `agent:${pending.role}` || !this.eligibility.whitelisted(state.auto, pending.role))) this.headlessPending.delete(task.task_id);
     const ready = this.headlessPending.has(task.task_id) && !this.headless.busy(task.task_id);
     if (!ready) return undefined;
     this.humanWakeVersions.set(task.task_id, Math.max(pending!.humanVersion, this.humanWakeVersions.get(task.task_id) ?? 0));
@@ -116,11 +118,6 @@ export class DetachedLane {
     return true;
   }
   allowsNoteWake(taskId: string): boolean { return this.humanWakeVersions.has(taskId); }
-  completedLaunches(task: StateTask, records: readonly ContextRecord[]): ReadonlySet<number> {
-    const role = task.waiting_for.slice('agent:'.length);
-    if (!this.detachedMode || !launchBlocked(records, role, undefined, task.flow).blocked) return new Set();
-    return this.headless.recoverableLaunches(task.task_id, records);
-  }
   /** Returns whether historical resource ownership also calls for TUI cleanup. */
   async closeTask(after: StateTask): Promise<boolean> {
     this.headlessPending.delete(after.task_id);
@@ -131,7 +128,7 @@ export class DetachedLane {
     let closeVersion: number | undefined;
     try {
       const records = await this.context.fullLog(after.task_id, after).catch(() => []);
-      closeVersion = records.reduce((min, r) => (r.content_type === "decision" && (r.payload as { decision?: unknown }).decision === "close" ? (min === undefined ? r.version : Math.min(min, r.version)) : min), undefined as number | undefined);
+      closeVersion = effectiveCloseDecisionVersion(records, after.workflow_snapshot);
     } catch { closeVersion = undefined; }
     this.headless.closeTask(after.task_id, closeVersion);
     // Resource ownership, not the current config switch, chooses cleanup.
@@ -228,9 +225,9 @@ export class DetachedLane {
     }
     await runLaunchCatchup(state, {
       gateOf: (task) => this.context.autoGateReason(task),
-      whitelisted: autoWhitelisted,
+      whitelisted: (auto, role) => this.eligibility.whitelisted(auto, role),
+      dedup: this.eligibility.dedup.bind(this.eligibility),
       readLog: (taskId, task) => this.context.fullLog(taskId, task),
-      completedLaunches: (task, records) => this.completedLaunches(task, records),
       catchupAllowed: (taskId, at) => this.catchupAllowed(taskId, at),
       launch: (task, role) => this.context.autoLaunch(task, role),
       log: (line) => this.context.log(line),
@@ -242,8 +239,8 @@ export class DetachedLane {
     try {
       const records = await this.context.fullLog(task.task_id, task);
       const onlineHumanVersion = this.humanWakeVersions.get(task.task_id) ?? 0;
-      const completedWithoutDelivery = this.headless.recoverableLaunches(task.task_id, records);
-      const generation = headlessGeneration(records, role, onlineHumanVersion, task.flow, completedWithoutDelivery);
+      const dedup = this.eligibility.dedup.bind(this.eligibility);
+      const generation = headlessGeneration(records, role, onlineHumanVersion, task.flow, dedup, task.workflow_snapshot);
       if (generation.blocked) {
         await this.context.autoLaunchSkipped(task, role, generation.marker);
         return;
@@ -254,7 +251,7 @@ export class DetachedLane {
       const launchCheckout = await this.checkoutModeReader(path.join(this.rigRoot, '.context-hub'));
       const description = launchCheckout === 'anchored' ? await this.readTaskDescription(task.task_id) : undefined;
       const plan = await buildHeadlessPlan({
-        task, role, records, onlineHumanVersion, completedWithoutDelivery, hubRoot: this.rigRoot,
+        task, role, records, onlineHumanVersion, dedup, hubRoot: this.rigRoot,
         hubUrl: this.stateUrl.replace(/\/state$/u, ''), eventUrl: `http://127.0.0.1:${this.eventPort}/agent-event`, runs: this.headless.runs(), description, launchCheckout
       });
       await this.context.awaitSweepBarrier(task.task_id);
@@ -263,7 +260,7 @@ export class DetachedLane {
       catch (e) {
         if ((e instanceof HubError && e.code === "VERSION_CONFLICT") || (e as Error).message.includes("VERSION_CONFLICT")) {
           const latest = await this.deps.readLog(task.task_id);
-          const covered = headlessGeneration(latest, role, onlineHumanVersion, task.flow, this.headless.recoverableLaunches(task.task_id, latest));
+          const covered = headlessGeneration(latest, role, onlineHumanVersion, task.flow, dedup, task.workflow_snapshot);
           if (covered.blocked) { await this.context.autoLaunchSkipped(task, role, covered.marker); return; }
         }
         throw e;

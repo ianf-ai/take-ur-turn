@@ -7,8 +7,8 @@ import { spawn } from 'node:child_process';
 import { RunStore, complete, type RunMeta } from '../../../src/core/run/store.js';
 import { planResume, parsePlainOpencodeArgv } from '../../../src/core/run/resume.js';
 import { metaCarriesSession } from '../../../src/core/run/admission.js';
-import { startServer, type RunningServer } from '../../../src/hub/server.js';
-import { hubCreate, hubDecide, hubPublish, hubRead } from '../../../src/hub/hub-client.js';
+import { startServer, type RunningServer } from '../../../src/app/server.js';
+import { hubCreate, hubDecide, hubPublish, hubRead } from '../../../src/core/hub-client.js';
 import { writeNodeExecutable } from '../../helpers/executable.js';
 
 const nativeControl = await import(path.resolve('dist/core/run/control.js')) as typeof import('../../../src/core/run/control.js');

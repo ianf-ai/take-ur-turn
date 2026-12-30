@@ -3,6 +3,10 @@ import type { LaunchEntry } from "../launcher/entry-parse.js";
 import type { ParsedArgs } from "./args.js";
 
 export interface StartNextTask {
+  workflow_snapshot?: import("../../protocol/workflow.js").WorkflowSnapshot;
+  workflow_digest?: string;
+  state_properties?: import("../../protocol/workflow.js").StateProperties;
+  status?: string;
   task_id: string;
   title?: string;
   version?: number;
@@ -16,7 +20,7 @@ export interface TaskHostPort {
   registerLaunch: (name: string) => Promise<void>;
   launch: (entry: LaunchEntry) => Promise<number>;
   startNext: (parsed: Extract<ParsedArgs, { command: "start-next" }>, task: StartNextTask, request: LaunchRequest) => Promise<number>;
-  cleanupTask: (taskId: string) => Promise<void>;
+  cleanupTask: (taskId: string, hubUrl?: string, closeVersion?: number) => Promise<void>;
 }
 
 export interface PowerPort {

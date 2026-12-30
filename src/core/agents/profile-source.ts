@@ -3,7 +3,7 @@ import {readFileSync,lstatSync,readdirSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import path from 'node:path';
 import {AsyncLocalStorage} from 'node:async_hooks';
-import {resolveRigRoot} from '../../hub/rig-discovery.js';
+import {resolveRigRoot} from '../rig/discovery.js';
 import {validateProfile,type ProfileSourceSnapshot,type ProfileDiagnostic} from '../../agents/public/configuration.js';
 const emptySnapshot:ProfileSourceSnapshot={values:[],diagnostics:[],overridden:[]};
 interface CachedFile { stamp:string; text:string }

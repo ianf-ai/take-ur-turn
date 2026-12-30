@@ -1,17 +1,18 @@
+import { checkedWorkflow, workflowContinuityRoles } from '../../protocol/workflow-consumption.js';
+import { prepareWorkflowLaunch, workflowPrompt } from '../../core/launcher/frozen-workflow.js';
 /** Headless planning has no pane, shell, or Herdr dependency. */
 import { randomUUID, createHash } from 'node:crypto';
 import { access, stat } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { fileURLToPath } from 'node:url';
 import { normalizeAgentRoute } from '../../protocol/agent-command.js';
 import { readLaunchCheckout, type LaunchCheckoutMode } from '../../core/common/config.js';
 import { readWorkspaceConfigSnapshot, resolveAgentRouteWithSource } from '../../core/common/workspace.js';
 import { resolveCheckout } from '../../core/launcher/checkout-provider.js';
 import { worktreeGitEnvironment } from '../../core/launcher/worktree-git.js';
 import { launchBlocked } from '../../core/launcher/launch.js';
-import { preflightCheckout, renderPreflightReport } from '../../core/preflight/index.js';
+import { preflightCheckout, CheckoutPreflightError } from '../../core/preflight/index.js';
 import { inspectWorktree, reportWorktreeWarning, type WorktreeExpectation } from '../../core/preflight/worktree.js';
 import { parseWorkspaceDeclaration, requireDeclaration, validateWorkspaceAnchor } from '../../core/launcher/checkout-anchor.js';
 import type { AgentRoute, CheckoutRoute, ContextRecord, Flow } from '../../protocol/types.js';
@@ -22,8 +23,10 @@ import type { DetachedWindowsTargetDeps } from './windows-target.js';
 import type { WindowsOwnership } from '../../core/run/windows-launch.js';
 import { requireHeadlessPlatform } from '../../core/run/platform.js';
 
-export interface HeadlessTask { task_id: string; title: string; version?: number; cast?: Record<string, AgentRoute>; checkout?: CheckoutRoute; description?: string | undefined; flow?: Flow }
+export interface HeadlessTask extends importTaskView { task_id: string; title: string; version?: number; cast?: Record<string, AgentRoute>; checkout?: CheckoutRoute; description?: string | undefined; flow?: Flow }
+type importTaskView = import("../../protocol/workflow-consumption.js").WorkflowTaskView;
 export interface HeadlessPlan {
+  workflow?: import("../../protocol/launch-types.js").FrozenWorkflowLaunch;
   profile?: ContractHandle;
   invocation?: ReadyInvocation;
   sessionPlan?: import('../../agents/public/index.js').ReadyInvocation['sessionPlan'];
@@ -35,7 +38,6 @@ export interface HeadlessPlan {
   route: { agent: string; args: string[] }; route_source: string; argv: string[]; prompt: string;
   env: NodeJS.ProcessEnv; ownership: WindowsOwnership; target_digest: string;
   target_kind?: 'headless-posix' | 'headless-windows';
-  recovery_of_version?: number;
   /** Anchored landing point validated from the description's 工作区 declaration. */
   checkout?: string;
   /** True when anchored mode found no declaration and fell back to the rig root. */
@@ -48,7 +50,7 @@ export function humanInstruction(r: ContextRecord): boolean {
  *  The dedup boundary follows the task's real flow — replaying a direct/solo
  *  log under the full default table would misread a plain worker note as a
  *  reviewing→revising flip and wrongly clear a valid same-round marker. */
-export function headlessGeneration(records: readonly ContextRecord[], role: string, onlineHumanVersion = 0, flow?: Flow, completedWithoutDelivery?: ReadonlySet<number>): { blocked: boolean; trigger: number; marker?: number; recoveryVersion?: number } {
+export function headlessGeneration(records: readonly ContextRecord[], role: string, onlineHumanVersion = 0, flow?: Flow, dedup: typeof launchBlocked = launchBlocked, snapshot?: import("../../protocol/workflow.js").WorkflowSnapshot): { blocked: boolean; trigger: number; marker?: number } {
   let trigger = 0; let marker: number | undefined;
   for (const r of records) {
     if (r.content_type !== 'note') trigger = Math.max(trigger, r.version);
@@ -60,7 +62,7 @@ export function headlessGeneration(records: readonly ContextRecord[], role: stri
   // that only an online human instruction can wake a note generation.
   const wake = records.some(r => r.version === onlineHumanVersion && humanInstruction(r))
     ? { version: onlineHumanVersion } : undefined;
-  const decision = launchBlocked(records, role, wake, flow, completedWithoutDelivery);
+  const decision = dedup(records, role, wake, flow, snapshot);
   return { ...decision, trigger, ...(marker === undefined ? {} : { marker }) };
 }
 
@@ -69,8 +71,9 @@ export function nativeArgv(route: { agent: string; args: string[] }, prompt: str
   return legacyInvocationArgv(route,prompt,session);
 }
 
-export function previousSession(runs: readonly RunMeta[], task: HeadlessTask, role: string, route: { agent: string; args: string[] }, checkout: string, continuity = 'executor,reviewer', agent = path.basename(route.agent), selectedProfile?: ContractHandle): { id?: string; run?: string; reason: string } {
-  if (role === 'architect' || !continuity.split(',').includes(role)) return { reason: 'fresh: role continuity disabled' };
+export function previousSession(runs: readonly RunMeta[], task: HeadlessTask, role: string, route: { agent: string; args: string[] }, checkout: string, continuity = workflowContinuityRoles(checkedWorkflow(task)).join(','), agent = path.basename(route.agent), selectedProfile?: ContractHandle): { id?: string; run?: string; reason: string } {
+  const snapshot=checkedWorkflow(task);
+  if ((task.status && snapshot.states[snapshot.flow]?.[task.status]?.kind === 'proposal') || !continuity.split(',').includes(role)) return { reason: 'fresh: role continuity disabled' };
   const previous = runs.filter(m => m.task_id === task.task_id && m.headless?.role === role).sort((a,b) => b.started_at.localeCompare(a.started_at))[0];
   if (!previous) return { reason: 'fresh: no previous headless role run' };
   if (!previous.ended_at || (previous.stop_request && !previous.stop_request.result?.success)) return { reason: 'fresh: previous completion unconfirmed' };
@@ -83,7 +86,8 @@ export function previousSession(runs: readonly RunMeta[], task: HeadlessTask, ro
 }
 export async function buildHeadlessPlan(input: {
   task: HeadlessTask; role: string; records: readonly ContextRecord[]; onlineHumanVersion?: number;
-  completedWithoutDelivery?: ReadonlySet<number>;
+  /** Notifier-selected policy; manual callers retain the existing default. */
+  dedup?: typeof launchBlocked;
   hubRoot: string; hubUrl: string; eventUrl: string; runs?: readonly RunMeta[]; env?: NodeJS.ProcessEnv;
   /** Explicit new-session request (manual --fresh): withhold native session
    *  continuity for THIS plan only; auto launches never pass it. */
@@ -101,12 +105,13 @@ export async function buildHeadlessPlan(input: {
   const platform = input.platform ?? process.platform;
   requireHeadlessPlatform(platform);
   const {task, role, hubRoot, hubUrl} = input;
+  const workflowSnapshot = checkedWorkflow(task);
   const env: NodeJS.ProcessEnv = {...(input.env ?? process.env), TUT_HUB_ROOT: hubRoot, TUT_HUB_URL: hubUrl, TUT_EVENT_PORT_URL: input.eventUrl};
   const routingRoot = env.TUT_PROJECT_ROOT ?? hubRoot;
   const workspaceSnapshot = await readWorkspaceConfigSnapshot({ projectRoot: routingRoot, fallbackProjectRoot: hubRoot });
   const resolved = input.explicitRoute !== undefined
     ? { route: input.explicitRoute, source: 'legacy-explicit' }
-    : await resolveAgentRouteWithSource(role, task.cast, { workspaceSnapshot });
+    : await resolveAgentRouteWithSource(role, task.cast, { workspaceSnapshot, ...(task.workflow_snapshot ? { workflowSnapshot: task.workflow_snapshot } : {}) });
   const route = normalizeAgentRoute(resolved.route);
   const selection = await resolveCheckout({ anchorCwd: hubRoot, ...(task.checkout ? {checkout: task.checkout} : {}) });
   // Anchored checkout: the description declaration
@@ -161,7 +166,7 @@ export async function buildHeadlessPlan(input: {
   // missing item refuses BEFORE any marker or spawn, with repair guidance.
   const preflight = preflightCheckout(checkoutRoot, expectations);
   if (!advisoryReported) preflight.items.forEach(item => reportWorktreeWarning(item));
-  if (preflight.applicable && !preflight.ok) throw new Error(renderPreflightReport(preflight, { manualOnly: true }));
+  if (preflight.applicable && !preflight.ok) throw new CheckoutPreflightError(preflight);
   // Preflight existence/execute permissions only. A broken interpreter still
   // reaches the real spawn failure path, which owns give-up evidence.
   const windowsTarget = platform === 'win32' ? await (await import('./windows-target.js')).resolveDetachedWindowsTarget(command, env, input.windowsDeps) : undefined;
@@ -173,15 +178,15 @@ export async function buildHeadlessPlan(input: {
   if (!windowsTarget && !present) throw new Error(`detached executable not on PATH or not executable: ${route.agent}`);
   const base = input.records.reduce((m,r) => Math.max(m,r.version),0);
   if (task.version === undefined || base !== task.version) throw new Error('detached task/log version unavailable or changed; re-observe before launching');
-  const generation = headlessGeneration(input.records,role,input.onlineHumanVersion,input.task.flow,input.completedWithoutDelivery);
+  const generation = headlessGeneration(input.records,role,input.onlineHumanVersion,input.task.flow,input.dedup,input.task.workflow_snapshot);
   const selected=platform==='win32'?resolveContract({agent:route.agent,...(windowsTarget?{verifiedTarget:windowsTarget.agent}:{})},snapshot,'win32'):initialContract;
   if(selected.status!=='resolved')throw Error(`unsupported-headless-agent: ${route.agent}; ${selected.reason}`);
   const profile=selected.handle;
   const session = input.fresh_session === true
     ? { reason: 'fresh: explicit new-session request' }
-    : previousSession(input.runs ?? [],task,role,route,checkoutRoot,env.TUT_CONTINUITY_ROLES ?? 'executor,reviewer',windowsTarget?.agent,profile);
-  const skill = fileURLToPath(new URL(`../../../skills/${role}.md`,import.meta.url));
-  const prompt = `轮到你了（role: ${role}）：请用 Context Hub 读取任务 ${task.task_id} 的完整上下文（context.read），按你的 role skill（${skill}）开始本轮工作，完成后发布相应记录（context.publish）。`;
+    : previousSession(input.runs ?? [],task,role,route,checkoutRoot,env.TUT_CONTINUITY_ROLES ?? workflowContinuityRoles(workflowSnapshot).join(','),windowsTarget?.agent,profile);
+  const workflow = await prepareWorkflowLaunch(task, role, hubRoot);
+  const prompt = workflowPrompt(task.task_id, role, workflow);
   const sourceRun=session.run?input.runs?.find(m=>m.run_id===session.run):undefined;
   const selectedSession=sourceRun?continuitySession(profile,sourceRun):undefined;
   let sessionRef=selectedSession?.status==='selected'||selectedSession?.status==='verified'?selectedSession.session:undefined;
@@ -206,7 +211,6 @@ export async function buildHeadlessPlan(input: {
     ...(windows?{windows}:{}),
     ...(session.run ? {resume_from_run_id:session.run} : {}),...(designated ? {designated_session_id:designated} : {}) };
   const target_digest = `sha256:${createHash('sha256').update(JSON.stringify({hubRoot,checkoutRoot,argv})).digest('hex')}`;
-  return {profile,...(sessionRef?{sessionRef,sessionReads,sourceRun:structuredClone(sourceRun!)}:{}),invocation,sessionPlan:invocation.sessionPlan,task_id:task.task_id,title:task.title,role,attempt_id,base_version:base,trigger_version:generation.trigger,hubRoot,routingRoot,checkoutRoot,hubUrl,route,route_source:resolved.source,argv,prompt,env,ownership,target_digest,target_kind:windowsTarget ? 'headless-windows' : 'headless-posix',
-    ...(generation.recoveryVersion === undefined ? {} : {recovery_of_version:generation.recoveryVersion}),
+  return {workflow,profile,...(sessionRef?{sessionRef,sessionReads,sourceRun:structuredClone(sourceRun!)}:{}),invocation,sessionPlan:invocation.sessionPlan,task_id:task.task_id,title:task.title,role,attempt_id,base_version:base,trigger_version:generation.trigger,hubRoot,routingRoot,checkoutRoot,hubUrl,route,route_source:resolved.source,argv,prompt,env,ownership,target_digest,target_kind:windowsTarget ? 'headless-windows' : 'headless-posix',
     ...(checkout !== undefined ? {checkout} : {}), ...(checkoutFallback === true ? {checkout_fallback:true} : {})};
 }

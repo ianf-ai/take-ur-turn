@@ -400,7 +400,7 @@ async function updateConfig(root: string, label: string, mutate: (config: Config
  * fill intentionally absent config seats. The initializer runs under the lock. */
 export async function writeConfigRole(root: string, role: string, route: AgentRoute,
   initialize: () => Promise<Record<string, unknown>>): Promise<Config> {
-  if (!(KNOWN_ROLES as readonly string[]).includes(role)) throw new Error(`unknown role: ${role}`);
+  if (!/^[a-z][a-z0-9_-]*$/.test(role)) throw new Error(`invalid role: ${role}`);
   const command = normalizeAgentRoute(route);
   return updateConfig(root, `roles.${role}`, async config => {
     if (!Object.hasOwn(config, "roles")) {
@@ -492,6 +492,7 @@ export function configKeysHint(): string {
 export function parseConfigValue(
   key: ConfigKey,
   raw: string,
+  workflowSnapshot?: import("../../protocol/workflow.js").WorkflowSnapshot,
 ): { ok: true; assignment: ConfigKeyAssignment } | { ok: false; error: string } {
   if (key === "launch_mode") {
     const value = launchModeOf(raw);
@@ -523,7 +524,7 @@ export function parseConfigValue(
   for (const piece of raw.split(",")) {
     const role = piece.trim();
     if (role.length === 0) continue;
-    if (!(KNOWN_ROLES as readonly string[]).includes(role)) {
+    if (!(workflowSnapshot ? workflowSnapshot.roles.some(r => r.id === role) : /^[a-z][a-z0-9_-]*$/.test(role))) {
       // The error is the documentation: the format AND a copy-pasteable
       // example ride along (roles are bare names — agents like "codex" are
       // the classic wrong value this must teach its way out of).
@@ -559,17 +560,17 @@ export function parseReviewStandards(raw: unknown):
  * from defaults; a file that exists but cannot be parsed THROWS rather than
  * clobber keys it cannot read (the CLI surfaces that as exit 1).
  */
-export async function writeConfigKey(root: string, assignment: ConfigKeyAssignment): Promise<Config> {
+export async function writeConfigKey(root: string, assignment: ConfigKeyAssignment, workflowSnapshot?: import("../../protocol/workflow.js").WorkflowSnapshot): Promise<Config> {
   const { key } = assignment;
   if (!(CONFIG_KEYS as readonly string[]).includes(key)) throw new Error(`unsupported config key: ${key}`);
   // Runtime callers share the CLI validator; TypeScript types alone are not validation.
-  if (key === "auto.launch_roles" && (!Array.isArray(assignment.value) || !assignment.value.every(v => typeof v === "string" && (KNOWN_ROLES as readonly string[]).includes(v)))) {
+  if (key === "auto.launch_roles" && (!Array.isArray(assignment.value) || !assignment.value.every(v => typeof v === "string" && (workflowSnapshot ? workflowSnapshot.roles.some(r => r.id === v) : /^[a-z][a-z0-9_-]*$/.test(v))))) {
     throw new Error("invalid value for auto.launch_roles");
   }
   if (key !== "auto.launch_roles" && typeof assignment.value !== "string") throw new Error(`invalid value for ${key}`);
   const raw = Array.isArray(assignment.value) ? assignment.value.join(",") : assignment.value;
   if (typeof raw !== "string") throw new Error(`invalid value for ${key}`);
-  const parsed = parseConfigValue(key, raw);
+  const parsed = parseConfigValue(key, raw, workflowSnapshot);
   if (!parsed.ok) throw new Error(parsed.error);
   assignment = parsed.assignment;
   return updateConfig(root, key, config => {

@@ -1,3 +1,4 @@
+import { assertWorkflowProtocol, checkedWorkflow, WorkflowProtocolError } from '../../protocol/workflow-consumption.js';
 /** Workspace-bound MCP stdio bridge. No tool schemas or storage live here. */
 import { setTimeout as delay } from "node:timers/promises";
 import type { Readable, Writable } from "node:stream";
@@ -6,8 +7,8 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { ErrorCode, McpError, ResultSchema } from "@modelcontextprotocol/sdk/types.js";
-import { HUB_FETCH_TIMEOUT_MS, timeoutFetch } from "../../hub/hub-client.js";
-import { canonicalRoot, probeHub, resolveCliHubUrl, resolveRigRoot } from "../../hub/rig-discovery.js";
+import { HUB_FETCH_TIMEOUT_MS, timeoutFetch } from "../hub-client.js";
+import { canonicalRoot, probeHub, resolveCliHubUrl, resolveRigRoot } from "../rig/discovery.js";
 
 export interface BridgeOptions {
   url: string;
@@ -58,20 +59,56 @@ export async function runMcpBridge(options: BridgeOptions): Promise<number> {
   let timer: ReturnType<typeof setInterval> | undefined;
   let recovery: Promise<void> | undefined;
   let checking = false;
+  const workflowDigests = new Map<string, string>();
   let requested: string;
+  let protocolFailure: WorkflowProtocolError | undefined;
+  const failProtocol = (error: unknown): boolean => {
+    if (!(error instanceof WorkflowProtocolError)) return false;
+    if (!protocolFailure) { protocolFailure = error; log(error.message); end(2); }
+    return true;
+  };
+  const checkProtocol = (identity: { workflow_protocol_version?: unknown } | undefined) => {
+    if (identity === undefined) throw new Error('MCP_HUB_UNAVAILABLE: identity handshake unavailable');
+    try { assertWorkflowProtocol(identity); }
+    catch (error) { failProtocol(error); throw error; }
+  };
+  async function verifyEndpoint(url: string): Promise<void> {
+    const identity = await probeHub(url);
+    if (done || identity?.root !== root) throw new Error(`MCP_HUB_IDENTITY: no verified hub_root=${root} at ${url}`);
+    checkProtocol(identity);
+  }
+  async function verifyTask(client: Client, taskId: string) {
+    // No record bodies are needed: protocol and the entire frozen snapshot are
+    // still checked below on every call, including an empty task.
+    const read = await client.callTool({ name: 'context.read', arguments: { task_id: taskId, view: { kind: 'records', versions: [] } } });
+    if (!read.isError) {
+      const block = (read.content as { type: string; text?: string }[]).find(item => item.type === 'text');
+      const task = JSON.parse(block?.text ?? '{}');
+      assertWorkflowProtocol(task);
+      if (task.read_view?.schema_version !== 1 || task.read_view.kind !== 'records' ||
+        task.read_view.basis_version !== task.publication_guidance_view?.basis_version ||
+        !Array.isArray(task.versions) || task.versions.length !== 0) {
+        throw new WorkflowProtocolError('task records view unavailable');
+      }
+      const frozen = checkedWorkflow(task, workflowDigests.get(taskId));
+      workflowDigests.set(taskId, frozen.digest);
+    }
+    return read;
+  }
 
   async function connect(): Promise<void> {
-    const url = localUrl(await resolveCliHubUrl(requested, false, root, options.discoveryUrls));
+    let url: string;
+    try { url = localUrl(await resolveCliHubUrl(requested, false, root, options.discoveryUrls)); }
+    catch (error) { failProtocol(error); throw error; }
     if (done) return;
+    await verifyEndpoint(url);
     const client = new Client({ name: "tut-mcp-bridge", version: "0.1.0" });
     connecting = client;
     const boundedFetch = timeoutFetch(HUB_FETCH_TIMEOUT_MS);
     const transport = new StreamableHTTPClientTransport(new URL("/mcp", url), {
       fetch: async (target, init) => {
         // Recheck even on an existing connection: a restarted port may now be foreign.
-        if (done || (await probeHub(url))?.root !== root) {
-          throw new Error(`MCP_HUB_IDENTITY: no verified hub_root=${root} at ${url}`);
-        }
+        await verifyEndpoint(url);
         return boundedFetch(target, { ...init, redirect: "error", signal: init?.signal
           ? AbortSignal.any([init.signal, stop.signal]) : stop.signal });
       },
@@ -79,6 +116,9 @@ export async function runMcpBridge(options: BridgeOptions): Promise<number> {
     try {
       await client.connect(transport as unknown as Parameters<Client["connect"]>[0]);
       if (done) { await client.close(); return; }
+      for (const taskId of workflowDigests.keys()) {
+        if ((await verifyTask(client, taskId)).isError) throw new McpError(-32603, `task ${taskId} workflow unavailable during reconnect`);
+      }
       upstream = client;
       endpoint = url;
     } catch (error) {
@@ -90,6 +130,7 @@ export async function runMcpBridge(options: BridgeOptions): Promise<number> {
   }
 
   function recover(): Promise<void> {
+    if (protocolFailure) return Promise.resolve();
     if (recovery) return recovery;
     if (done) return Promise.resolve();
     recovery = (async () => {
@@ -107,6 +148,7 @@ export async function runMcpBridge(options: BridgeOptions): Promise<number> {
           if (!done) log(`MCP_RECONNECTED: ${endpoint}`);
           return;
         } catch (error) {
+          if (failProtocol(error)) return;
           if (done) return;
           log(String(error));
         }
@@ -141,11 +183,18 @@ export async function runMcpBridge(options: BridgeOptions): Promise<number> {
         const client = upstream;
         if (!client || done) throw new McpError(-32603, "MCP bridge unavailable");
         try {
+          await verifyEndpoint(endpoint!);
+          const args = request.params?.arguments as { task_id?: string } | undefined;
+          if (request.method === 'tools/call' && args?.task_id && args.task_id !== 'project') {
+            const read = await verifyTask(client, args.task_id);
+            if (read.isError) return read;
+          }
           return await client.request({ method: request.method, ...(request.params ? { params: request.params } : {}) },
             ResultSchema, { signal: extra.signal });
         } catch (error) {
           // Application/protocol errors are preserved; never replay a business request.
-          if (!extra.signal.aborted && (!(error instanceof McpError) ||
+          failProtocol(error);
+          if (!protocolFailure && !extra.signal.aborted && (!(error instanceof McpError) ||
               error.code === ErrorCode.RequestTimeout || error.code === ErrorCode.ConnectionClosed)) {
             log(`MCP_REQUEST_INTERRUPTED: ${request.method}; request not replayed; read task state before retrying a write`);
             void recover();
@@ -155,8 +204,8 @@ export async function runMcpBridge(options: BridgeOptions): Promise<number> {
       };
       server.fallbackNotificationHandler = async notification => {
         await recovery;
-        try { await upstream?.notification(notification); }
-        catch (error) { log(`MCP_NOTIFICATION_FAILED: ${String(error)}`); void recover(); }
+        try { if (done || !upstream) return; await verifyEndpoint(endpoint!); await upstream.notification(notification); }
+        catch (error) { if (!failProtocol(error)) { log(`MCP_NOTIFICATION_FAILED: ${String(error)}`); void recover(); } }
       };
       server.onerror = error => log(`MCP_STDIO: ${error.message}`);
       server.onclose = eof;
@@ -166,8 +215,11 @@ export async function runMcpBridge(options: BridgeOptions): Promise<number> {
         checking = true;
         const observed = endpoint;
         void probeHub(observed).then(identity => {
-          if (!done && endpoint === observed && identity?.root !== root) return recover();
-        }).finally(() => { checking = false; });
+          if (!done && endpoint === observed) {
+            if (identity?.root === root) checkProtocol(identity);
+            else return recover();
+          }
+        }).catch(error => { if (!protocolFailure) log(String(error)); }).finally(() => { checking = false; });
       }, options.heartbeatMs ?? 2000);
     }
     return await finished;

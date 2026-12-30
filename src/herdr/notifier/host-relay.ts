@@ -1,16 +1,16 @@
-import { resolveRigRoot } from "../../hub/rig-discovery.js";
-import { rigLabel } from "../../hub/rig-identity.js";
+import { resolveRigRoot } from "../../core/rig/discovery.js";
+import { rigLabel } from "../../core/rig/identity.js";
 import { HerdrClient } from "../launcher/legacy-herdr-client.js";
 
 /** A signal for the host, never an instruction or an approval. */
 export type { HostStatusReport } from '../../core/notifier/shared-contracts.js';
-import type { HostStatusReport } from '../../core/notifier/shared-contracts.js';
+import type { HostReport } from '../../core/notifier/shared-contracts.js';
 
 const herdr = new HerdrClient();
 
 /** Single attempt; neither retries nor durable delivery bookkeeping. */
 export async function relayHostStatus(
-  report: HostStatusReport,
+  report: HostReport,
   notify: unknown,
   client: Pick<HerdrClient, "paneList" | "sendText"> = herdr,
   rigRoot: string = resolveRigRoot(),
@@ -33,6 +33,7 @@ export async function relayHostStatus(
     task_id: report.task_id,
     status: report.status,
     waiting_for: report.waiting_for,
+    ...('event' in report ? { event: report.event, role: report.role, reason: report.reason } : {}),
   });
   await client.sendText(candidates[0]!.pane_id, text);
 }

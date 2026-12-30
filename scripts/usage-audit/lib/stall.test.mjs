@@ -6,7 +6,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Store } from '../../../dist/hub/store.js';
-import { startServer } from '../../../dist/hub/server.js';
+import { startServer } from '../../../dist/app/server.js';
 import { constants } from 'node:fs';
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';

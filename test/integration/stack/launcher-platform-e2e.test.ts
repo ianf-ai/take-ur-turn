@@ -1,6 +1,6 @@
 // Endpoint ownership/discovery is exercised with real HTTP in rig-discovery.test.ts.
-vi.mock("../../../src/hub/rig-discovery.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../../src/hub/rig-discovery.js")>()),
+vi.mock("../../../src/core/rig/discovery.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../src/core/rig/discovery.js")>()),
   resolveUpHub: async (url: string, _explicit: boolean, _root: string, eventPort?: number) => ({ url, eventPort: eventPort ?? 3002 }),
 }));
 
@@ -21,13 +21,13 @@ import path from "node:path";
 
 // Same mock shape as test/integration/cli/cli-up.test.ts: ONLY hubRead (the seed hint's one
 // hub-client call) so the hint branch is deterministic without a live hub.
-vi.mock("../../../src/hub/hub-client.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../../src/hub/hub-client.js")>()),
+vi.mock("../../../src/core/hub-client.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../src/core/hub-client.js")>()),
   hubRead: vi.fn(),
 }));
 
 import { main } from "../../../src/cli.js";
-import { hubRead } from "../../../src/hub/hub-client.js";
+import { hubRead } from "../../../src/core/hub-client.js";
 import { renderPaneCommand } from "../../../src/herdr/launcher/shell-renderer.js";
 
 const REPO = path.resolve(import.meta.dirname, "../../..");
@@ -120,14 +120,14 @@ describe("space-path provisioning e2e (up → serve → notify)", () => {
     process.env.TUT_USER_CONFIG_DIR = path.join(outer, "empty-l2");
     process.chdir(project);
 
-    // Log-aware probes: /state healthy once the serve pane command ran;
+    // Log-aware probes: /identity healthy once the serve pane command ran;
     // /agent-event answers the notifier probe once the notify command ran.
     vi.stubGlobal("fetch", vi.fn(async (input: unknown): Promise<Response> => {
       const url = String(input);
       const logged = readLog(logPath);
-      if (url.includes(":3001/state")) {
+      if (url.includes(":3001/identity")) {
         return logged.includes(" serve")
-          ? Promise.resolve(responseJson({ hub_root: project, flow_mode: "manual", tasks: [] }))
+          ? Promise.resolve(responseJson({ hub_root: project, workflow_protocol_version: 1 }))
           : refused();
       }
       if (url.includes(":3002/agent-event")) {

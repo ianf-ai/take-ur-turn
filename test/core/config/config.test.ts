@@ -291,17 +291,17 @@ describe("parseConfigValue (tut config set validation)", () => {
     });
   });
 
-  it("rejects non-role names with the legal role list (roles, not agents)", () => {
-    const result = parseConfigValue("auto.launch_roles", "codex");
+  it("rejects invalid role syntax before any task-specific role selection", () => {
+    const result = parseConfigValue("auto.launch_roles", "bad/role");
     expect(result.ok).toBe(false);
     if (!result.ok) {
-      expect(result.error).toContain('"codex"');
+      expect(result.error).toContain('"bad/role"');
       expect(result.error).toContain("architect|executor|reviewer");
     }
   });
 
   it("the invalid-role error is its own documentation: format and a copy-pasteable example", () => {
-    const result = parseConfigValue("auto.launch_roles", "codex");
+    const result = parseConfigValue("auto.launch_roles", "bad/role");
     expect(result.ok).toBe(false);
     if (!result.ok) {
       expect(result.error).toContain("comma-separated bare role names");
@@ -566,7 +566,7 @@ describe("single rig intent transactions", () => {
     writeFileSync(path.join(root, "config.json"), original);
     for (const assignment of [
       { key: "flow_mode", value: "bogus" }, { key: "launch_mode", value: 42 },
-      { key: "auto.launch_roles", value: ["executor", "bogus"] },
+      { key: "auto.launch_roles", value: ["executor", "bad/role"] },
       { key: "auto.launch_roles", value: "executor" },
       { key: "usage_audit", value: ["on"] },
     ]) {
@@ -594,7 +594,7 @@ describe("single rig intent transactions", () => {
   it("serializes CLI assign/add/set/mode processes against POST /mode without losing successful edits", async () => {
     const { execFile } = await import("node:child_process");
     const { promisify } = await import("node:util");
-    const { startServer } = await import("../../../src/hub/server.js");
+    const { startServer } = await import("../../../src/app/server.js");
     const exec = promisify(execFile);
     const cli = path.resolve(import.meta.dirname, "../../../dist/cli.js");
     const legacy = JSON.stringify({ roles: { architect: { agent: "codex" }, executor: { agent: "pi" }, reviewer: { agent: "codex" } }, naming: { tab_label: "custom {role}" }, futureWorkspace: { keep: true } });

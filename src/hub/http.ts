@@ -1,3 +1,6 @@
+import { UNRECORDED_FLOW } from './builtin-machine.js';
+import { performance } from "node:perf_hooks";
+import { RequestMetrics } from "./request-metrics.js";
 /**
  * HTTP routing (+ /mode and the /state notify key): pure node:http, no express.
  *
@@ -5,6 +8,7 @@
  *   POST   /mcp   → stateless Streamable HTTP (per-request McpServer + transport,
  *                   destroyed on response close — verified idiom)
  *   GET|DELETE /mcp → 405 + Allow: POST (stateless mode has no SSE stream / session)
+ *   GET /identity → constant-cost Hub root and workflow protocol handshake
  *   GET|HEAD /state → frozen shape for the Notifier
  *                   + optional top-level `notify` key echoing config.json's notify
  *                   field (additive revision, absent by default)
@@ -13,9 +17,6 @@
  *                   + optional top-level `degraded` key: storage-corrupted
  *                   tasks that failed to fold — non-empty when present
  *                   + per-entry `version` (additive revision)
- *   GET|HEAD /runs  → read-only wrapper run projection and bounded log tails
- *   GET|HEAD /hubs  → bounded local Hub discovery for workspace navigation
- *   GET|HEAD /board → self-contained read-only board (no external assets)
  *   POST   /mode  → flow_mode switch for `tut mode`:
  *                   validate → key-preserving read-modify-write → echo {flow_mode}
  *   POST   /repair-meta    → meta rebuild:
@@ -37,11 +38,6 @@
  * response, never a process crash.
  */
 
-import path from "node:path";
-import { RunReadStore } from "./run-store.js";
-import { handleKibitzRead } from "./kibitz-http.js";
-import { BOARD_HTML } from "./board.js";
-import { canonicalRoot, discoverHubs, type DiscoveredHub } from "./rig-discovery.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   StreamableHTTPServerTransport,
@@ -56,6 +52,10 @@ export interface RequestHandlerDeps {
   store: Store;
   /** Storage root (config.json lives here; readConfig re-reads per request). */
   root: string;
+  /** Canonical project root, supplied by the application assembly. */
+  hubRoot: string;
+  /** Observation routes run after the Host guard; false leaves the response untouched. */
+  readRoutes: (req: IncomingMessage, res: ServerResponse) => Promise<boolean>;
 }
 
 /**
@@ -149,39 +149,27 @@ function parseRepairMetaBody(parsed: unknown): { task_id: string; input: RepairM
 }
 
 export function createRequestHandler(deps: RequestHandlerDeps): RequestHandler {
-  const { store, root } = deps;
-  const hubRoot = canonicalRoot(path.dirname(path.resolve(root)));
+  const { store, root, hubRoot, readRoutes } = deps;
   const transports = new Set<StreamableHTTPServerTransport>();
-  const runStore = new RunReadStore(root);
-  let hubDiscovery: Promise<DiscoveredHub[]> | undefined;
 
-  async function handleHubs(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    try {
-      // Share in-flight scans between tabs; never use a request Host as a probe target.
-      hubDiscovery ??= discoverHubs().finally(() => { hubDiscovery = undefined; });
-      const hubs = await hubDiscovery;
-      const port = req.socket.localPort!;
-      const self = { url: `http://127.0.0.1:${port}`, hub_root: hubRoot, port };
-      const all = [...hubs.filter(hub => hub.port !== port), self].sort((a, b) => a.port - b.port);
-      sendJson(res, 200, all.map(hub => ({ ...hub, is_self: hub.port === port })));
-    } catch {
-      sendJson(res, 200, []);
-    }
-  }
-
-  async function handleState(res: ServerResponse, includeClosed: boolean): Promise<void> {
+  async function handleState(res: ServerResponse, includeClosed: boolean, diagnostics: boolean): Promise<void> {
+    const started = performance.now();
+    const metrics = diagnostics ? new RequestMetrics() : undefined;
     // One readConfig call per request: flow_mode is DERIVED from the
     // same snapshot that carries `notify` — one request, one config view.
-    const [config, snapshot] = await Promise.all([readConfig(root), store.snapshotTaskState()]);
+    const [config, snapshot] = await Promise.all([readConfig(root), store.snapshotTaskState(metrics)]);
     const flowMode = config?.flow_mode ?? "manual";
     const tasks: StateTaskEntry[] = [];
     for (const entry of snapshot.tasks) {
       // project scope never appears in /state — it has no derived state
-      if (entry.task_id === PROJECT_TASK_ID || (!includeClosed && entry.status === "closed")) continue;
+      if (entry.task_id === PROJECT_TASK_ID || (!includeClosed && entry.state_properties?.absorbing === true)) continue;
       tasks.push({
+        ...(entry.workflow_edges ? { workflow_edges: entry.workflow_edges } : {}),
+        ...(entry.workflow_digest ? { workflow_digest: entry.workflow_digest } : {}),
+        ...(entry.state_properties ? { state_properties: entry.state_properties } : {}),
         task_id: entry.task_id,
         title: entry.title,
-        status: entry.status ?? "designing",
+        status: entry.status ?? "",
         updated_at: entry.updated_at,
         needs_attention: entry.needs_attention ?? false,
         waiting_for: entry.waiting_for ?? "none",
@@ -190,7 +178,7 @@ export function createRequestHandler(deps: RequestHandlerDeps): RequestHandler {
         round_count: entry.round_count ?? 0,
         ...(entry.current_round_started_at !== undefined ? { current_round_started_at: entry.current_round_started_at } : {}),
         warnings: entry.warnings ?? [],
-        flow: entry.flow ?? "full",
+        flow: entry.flow ?? UNRECORDED_FLOW,
         ...(entry.cast !== undefined ? { cast: entry.cast } : {}),
         ...(entry.checkout !== undefined ? { checkout: entry.checkout } : {}),
       });
@@ -210,12 +198,20 @@ export function createRequestHandler(deps: RequestHandlerDeps): RequestHandler {
     // its intent, so a concurrent poll cannot mistake it for unaudited loss.
     const pruneEvents = snapshot.prune_events;
     const pruned = pruneEvents.map(event => event.task_id).sort();
+    if (metrics) {
+      metrics.values.tasks_returned = tasks.length;
+      metrics.values.tasks_degraded = snapshot.degraded.filter(id => id !== PROJECT_TASK_ID).length;
+      metrics.values.state_build_ms = performance.now() - started;
+    }
     sendJson(res, 200, {
+      ...(metrics ? { state_diagnostics: metrics.values } : {}),
+      workflow_protocol_version: 1,
       hub_root: hubRoot,
       flow_mode: flowMode,
       truncated: false,
       tasks,
       ...(snapshot.degraded.length > 0 ? { degraded: snapshot.degraded } : {}),
+      ...(snapshot.migration_degraded?.length ? { migration_degraded: snapshot.migration_degraded } : {}),
       ...(pruned.length > 0 ? { pruned } : {}),
       ...(pruneEvents.length > 0 ? { prune_events: pruneEvents } : {}),
       ...(config !== null && "notify" in config ? { notify: config.notify } : {}),
@@ -388,9 +384,20 @@ export function createRequestHandler(deps: RequestHandlerDeps): RequestHandler {
         sendJson(res, 403, { error: "forbidden: Host header must be a loopback host" });
         return;
       }
-      if (await handleKibitzRead(req, res, { store, runStore })) return;
       const url = new URL(req.url ?? "/", "http://localhost");
       const pathname = url.pathname;
+
+      if (pathname === "/identity") {
+        if (req.method === "GET") {
+          sendJson(res, 200, { hub_root: hubRoot, workflow_protocol_version: 1 });
+          return;
+        }
+        res.writeHead(405, { Allow: "GET", "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "method not allowed: use GET /identity" }));
+        return;
+      }
+
+      if (await readRoutes(req, res)) return;
 
       if (pathname === "/mcp") {
         if (req.method === "POST") {
@@ -403,28 +410,9 @@ export function createRequestHandler(deps: RequestHandlerDeps): RequestHandler {
         return;
       }
 
-      if (pathname === "/runs" || pathname === "/board" || pathname === "/hubs") {
-        res.setHeader("Cache-Control", "no-store");
-        if (req.method !== "GET" && req.method !== "HEAD") {
-          res.setHeader("Allow", "GET, HEAD");
-          sendJson(res, 405, { error: "method not allowed: use GET or HEAD" });
-          return;
-        }
-        if (pathname === "/hubs") {
-          await handleHubs(req, res);
-        } else if (pathname === "/board") {
-          res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-          res.end(req.method === "HEAD" ? undefined : BOARD_HTML);
-        } else {
-          const runs = await runStore.snapshot();
-          sendJson(res, 200, { hub_root: hubRoot, runs });
-        }
-        return;
-      }
-
       if (pathname === "/state") {
         if (req.method === "GET" || req.method === "HEAD") {
-          await handleState(res, url.searchParams.get("include") === "closed");
+          await handleState(res, url.searchParams.get("include") === "closed", url.searchParams.get("diagnostics") === "1");
           return;
         }
         res.writeHead(405, { Allow: "GET, HEAD", "Content-Type": "application/json" });
@@ -439,6 +427,34 @@ export function createRequestHandler(deps: RequestHandlerDeps): RequestHandler {
         }
         res.writeHead(405, { Allow: "POST", "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: "method not allowed: use POST /mode" }));
+        return;
+      }
+
+      if (pathname === '/workflow/relocate-snapshots') {
+        if (req.method !== 'POST') { res.writeHead(405, { Allow: 'POST' }); res.end(); return; }
+        let input: unknown;
+        try { input = JSON.parse(await readBody(req)); } catch { sendJson(res, 400, { error: 'invalid JSON body' }); return; }
+        if (!input || typeof input !== 'object' || Array.isArray(input) ||
+          Object.keys(input).some(key => !['to', 'task_id', 'dry_run'].includes(key)) ||
+          !('to' in input) || !['refs', 'inline'].includes(input.to as string) ||
+          ('task_id' in input && (typeof input.task_id !== 'string' || !input.task_id.trim())) ||
+          ('dry_run' in input && typeof input.dry_run !== 'boolean')) {
+          sendJson(res, 400, { error: 'expected {to: refs|inline, task_id?: string, dry_run?: boolean}' }); return;
+        }
+        const result = await store.relocateSnapshots(input as Parameters<Store['relocateSnapshots']>[0]);
+        sendJson(res, result.failed.length ? 409 : 200, result);
+        return;
+      }
+
+      if (pathname === '/workflow/freeze-existing') {
+        if (req.method !== 'POST') { res.writeHead(405, { Allow: 'POST' }); res.end(); return; }
+        let input: unknown;
+        try { input = JSON.parse(await readBody(req)); } catch { sendJson(res, 400, { error: 'invalid JSON body' }); return; }
+        if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).length) {
+          sendJson(res, 400, { error: 'freeze-existing only accepts {}; workflow sources and rules cannot be supplied' }); return;
+        }
+        const result = await store.freezeExisting();
+        sendJson(res, result.failed.length ? 409 : 200, result);
         return;
       }
 

@@ -1,4 +1,5 @@
 import { fixtureExecutable } from "../../helpers/executable.js";
+import { isolateDefaultEventEndpoint } from "../../helpers/default-event-endpoint.js";
 /**
  * Canonical Node event chain:
  *
@@ -296,46 +297,29 @@ describe("on-agent-event.mjs (canonical entry: argv contract + fetch transport)"
     }
   }, 12000);
 
-  it("uses the local default URL when TUT_EVENT_PORT_URL is unset or empty", async (context) => {
-    const requests: string[] = [];
-    const server = createHttpServer((req, res) => {
-      let body = "";
-      req.on("data", (chunk: Buffer) => {
-        body += chunk.toString("utf8");
-      });
-      req.on("end", () => {
-        requests.push(body);
-        res.statusCode = 200;
-        res.setHeader("content-type", "application/json");
-        res.end('{"ok":true}');
-      });
-    });
-    const listening = await new Promise<boolean>((resolve, reject) => {
-      server.once("error", (error: NodeJS.ErrnoException) => {
-        if (error.code === "EADDRINUSE") resolve(false);
-        else reject(error);
-      });
-      server.listen(3002, "127.0.0.1", () => resolve(true));
-    });
-    if (!listening) {
-      // Port 3002 busy (e.g. a real notifier running) — cannot pin the default.
-      context.skip("port 3002 busy — default-URL fallback needs a clean environment");
-    }
+  it("uses the local default URL when TUT_EVENT_PORT_URL is unset or empty", async () => {
+    const capture = await startCaptureServer();
+    const directory = tmpRoot();
+    const isolation = isolateDefaultEventEndpoint(directory, capture.port);
     try {
       const envUnset = { ...process.env };
       delete envUnset.TUT_EVENT_PORT_URL;
-      const unset = await runNode(ON_AGENT_EVENT_MJS, ["working", "codex", "p1"], { env: envUnset });
-      expect(unset.code).toBe(0);
-      const empty = await runNode(ON_AGENT_EVENT_MJS, ["done", "codex", "p1"], {
+      const unset = await run(process.execPath, [...isolation.nodeArgs, ON_AGENT_EVENT_MJS, "working", "codex", "p1"], { env: envUnset });
+      expect({ code: unset.code, stderr: unset.stderr }).toEqual({ code: 0, stderr: "" });
+      const empty = await run(process.execPath, [...isolation.nodeArgs, ON_AGENT_EVENT_MJS, "done", "codex", "p1"], {
         env: { ...process.env, TUT_EVENT_PORT_URL: "" },
       });
-      expect(empty.code).toBe(0);
-      expect(requests).toEqual([
+      expect({ code: empty.code, stderr: empty.stderr }).toEqual({ code: 0, stderr: "" });
+      expect(capture.requests.map(request => request.body)).toEqual([
         JSON.stringify({ event: "working", agent: "codex", pane: "p1" }),
         JSON.stringify({ event: "done", agent: "codex", pane: "p1" }),
       ]);
+      expect(isolation.observations()).toEqual([
+        { kind: "fetch", url: "http://127.0.0.1:3002/agent-event" },
+        { kind: "fetch", url: "http://127.0.0.1:3002/agent-event" },
+      ]);
     } finally {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      rmSync(directory, { recursive: true, force: true });
     }
   }, 12000);
 });

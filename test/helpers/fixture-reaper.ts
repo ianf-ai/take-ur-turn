@@ -15,7 +15,7 @@ function killGroup(pgid: number): void {
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error; }
 }
 
-/** #113's register-at-spawn, SIGKILL, then await-close pattern. A detached
+/** Register-at-spawn, SIGKILL, then await-close pattern. A detached
  * POSIX group remains owned even when its original leader has already exited. */
 export class FixtureReaper {
   private children: { child: ChildProcess; group: boolean }[] = [];

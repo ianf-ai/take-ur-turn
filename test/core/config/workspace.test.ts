@@ -1,3 +1,4 @@
+import { fixtureExecFile } from '../../helpers/launch-hub.js';
 // Workspace three-level chain, per-role fallback, corruption tolerance and
 // naming. Route fixtures exercise the authoritative TypeScript resolver;
 // rendering fixtures use the built Node launch entry that consumes it.
@@ -21,7 +22,7 @@ vi.mock("node:os", async importOriginal => {
   return { ...actual, homedir: () => homeFixture.directory ?? actual.homedir() };
 });
 
-const run = promisify(execFile);
+const run = fixtureExecFile;
 const SCRIPTS_DIR = path.resolve(import.meta.dirname, "../../../scripts");
 const CLI = path.resolve(import.meta.dirname, "../../../dist/cli.js");
 const FIXTURE_BIN = path.resolve(import.meta.dirname, "../../bin");

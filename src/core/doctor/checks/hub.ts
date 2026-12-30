@@ -1,5 +1,7 @@
+import { performance } from "node:perf_hooks";
+import { STATE_DIAGNOSTIC_FIELDS, type StateDiagnostics } from "../../../protocol/state-diagnostics.js";
 import path from "node:path";
-import { canonicalRoot } from "../../../hub/rig-discovery.js";
+import { canonicalRoot } from "../../rig/discovery.js";
 import { DOCTOR_HUB_TIMEOUT_MS } from "../constants.js";
 import { worst } from "../shared.js";
 import type { DoctorCheck, DoctorContext } from "../types.js";
@@ -8,6 +10,7 @@ import type { CheckoutRoute } from '../../../protocol/types.js';
 // --- check 1: hub --------------------------------------------------------------
 
 interface HubStateView {
+  state_diagnostics?: unknown;
   hub_root?: string;
   flow_mode?: string;
   tasks?: Array<{ task_id: string; needs_attention?: boolean; checkout?: CheckoutRoute }>;
@@ -28,7 +31,7 @@ interface HubOutcome {
  *  mode table; task entries carry typed fields. Doctor validates what the
  *  endpoint emits — an impersonating or drifted service fails loudly. */
 const STATE_FLOW_MODES = new Set(["manual", "auto"]);
-const STATE_TASK_FLOWS = new Set(["full", "direct", "solo"]);
+const STATE_TASK_FLOWS = new Set(["full", "direct", "solo", "design"]);
 const STATE_TASK_STRING_FIELDS = ["title", "status", "updated_at", "waiting_for"] as const;
 
 /** Shape gate for a /state body: malformed
@@ -58,7 +61,7 @@ function stateBodyProblem(value: unknown): string | null {
       return `tasks[${i}].version must be an integer ≥ 0`;
     }
     if (task.flow !== undefined && (typeof task.flow !== "string" || !STATE_TASK_FLOWS.has(task.flow))) {
-      return `tasks[${i}].flow must be one of full|direct|solo`;
+      return `tasks[${i}].flow must be one of full|direct|solo|design`;
     }
     for (const field of ["cast", "checkout"] as const) {
       if (task[field] !== undefined &&
@@ -108,8 +111,9 @@ async function checkHub(ctx: DoctorContext): Promise<HubOutcome> {
     );
   }
   let parsed: unknown = null;
+  const started = performance.now();
   try {
-    const res = await ctx.fetchImpl(new URL("/state", hubUrl), {
+    const res = await ctx.fetchImpl(new URL("/state?diagnostics=1", hubUrl), {
       headers: { Connection: "close" },
       signal: AbortSignal.timeout(DOCTOR_HUB_TIMEOUT_MS), redirect: "manual",
     });
@@ -120,6 +124,7 @@ async function checkHub(ctx: DoctorContext): Promise<HubOutcome> {
       return { check, degraded: [] };
     }
     parsed = await res.json().catch(() => null);
+    check.client_elapsed_ms = performance.now() - started;
   } catch (e) {
     check.status = "fail";
     check.summary = `cannot reach hub at ${ctx.url}/state (${(e as Error).message})`;
@@ -139,6 +144,34 @@ async function checkHub(ctx: DoctorContext): Promise<HubOutcome> {
     check.summary = `Hub ownership mismatch: hub_root=${body.hub_root ?? "unknown"}, expected ${ctx.hubRoot}`;
     check.fix = `run tut up in workspace ${ctx.hubRoot}; verify --url or upgrade/restart a Hub missing identity`;
     return { check, degraded: [] };
+  }
+  const clientTiming = `client_elapsed_ms=${Math.round(check.client_elapsed_ms!)} (request + download + parse)`;
+  const raw = body.state_diagnostics;
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw) ||
+      (raw as Record<string, unknown>).version !== 1) {
+    check.details.push('timings (ms):', clientTiming, 'server build metrics unavailable');
+  } else {
+    const values = raw as Record<string, unknown>;
+    const metrics: Partial<StateDiagnostics> = { version: 1 };
+    for (const key of STATE_DIAGNOSTIC_FIELDS) {
+      const value = values[key];
+      const valid = typeof value === 'number' && Number.isFinite(value) && value >= 0 &&
+        (key.endsWith('_ms') || Number.isSafeInteger(value));
+      if (valid) metrics[key] = value;
+    }
+    check.state_diagnostics = metrics;
+    for (const [label, fields] of [
+      ['counts:', STATE_DIAGNOSTIC_FIELDS.filter(key => !key.endsWith('_ms') && !key.includes('_bytes_'))],
+      ['bytes:', STATE_DIAGNOSTIC_FIELDS.filter(key => key.includes('_bytes_'))],
+      ['timings (ms):', STATE_DIAGNOSTIC_FIELDS.filter(key => key.endsWith('_ms'))],
+    ] as const) {
+      check.details.push(label);
+      if (label === 'timings (ms):') check.details.push(clientTiming);
+      for (const key of fields) {
+        const value = metrics[key];
+        check.details.push(`${key}=${value === undefined ? 'unavailable' : key.endsWith('_ms') ? Math.round(value) : value}`);
+      }
+    }
   }
   const tasks = body.tasks ?? [];
   const attention = tasks.filter((t) => t.needs_attention === true).length;
