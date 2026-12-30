@@ -1,3 +1,4 @@
+import { UNRECORDED_FLOW } from '../hub/builtin-machine.js';
 import { Store, type ReadTaskResult, type TaskListEntry } from "../hub/store.js";
 import { foldOntoCursor, initialCursor } from "../hub/state-machine.js";
 import { validateAgentRoute } from "../protocol/agent-command.js";
@@ -29,36 +30,34 @@ function addTokens(target: Record<string, Tokens>, agent: string, source: Tokens
 }
 
 /** Legacy audit anchors remain valid when reading preserved v1 sidecars. */
-function isUsageDelivery(record: ContextRecord): boolean {
-  return (record.role === "architect" && record.content_type === "design") ||
-    (record.role === "executor" && ["code_changes", "revision"].includes(record.content_type)) ||
-    (record.role === "reviewer" && record.content_type === "review");
+function isUsageDelivery(record: ContextRecord, snapshot?: ReadTaskResult["workflow_snapshot"]): boolean {
+  return (snapshot ? snapshot.roles.some(role => role.id === record.role) : record.role !== "human") && ["design", "code_changes", "revision", "review"].includes(record.content_type);
 }
 
 /** Quality metrics count workflow advances; usage coverage follows the audit delivery contract. */
 export function taskMetrics(task: ReadTaskResult, entry: TaskListEntry) {
-  const flow = task.flow ?? "full";
-  let cursor = initialCursor(flow);
+  const flow = task.flow ?? UNRECORDED_FLOW;
+  let cursor = initialCursor(flow, task.workflow_snapshot);
   const reviews = { pass: 0, blocked_external: 0, fail_code: 0, fail_design: 0 };
   const per_role = counts();
   const usageDeliveries = new Set<number>();
   const pendingUsage = new Set<string>(), launchedUsage = new Set<string>();
   let first_review: Verdict | null = null;
-  let revision_rounds = 0, codeDeliveries = 0;
+  let revision_rounds = 0, implementationDeliveries = 0;
   for (const record of [...task.versions].sort((a, b) => a.version - b.version)) {
     const marker = record.payload.launch as Record<string, unknown> | undefined;
     if (record.content_type === "note" && marker && typeof marker.role === "string" &&
-        ["architect", "executor", "reviewer"].includes(marker.role) && typeof marker.base_version === "number" &&
+        typeof marker.base_version === "number" &&
         Number.isInteger(marker.base_version) && marker.base_version < record.version) {
       pendingUsage.add(marker.role);
       launchedUsage.add(marker.role);
-    } else if (pendingUsage.delete(record.role) || (!launchedUsage.has(record.role) && isUsageDelivery(record))) {
+    } else if (pendingUsage.delete(record.role) || (!launchedUsage.has(record.role) && isUsageDelivery(record, task.workflow_snapshot))) {
       // Match the audit's launch -> first same-role publication boundary.
       // Later notes/reviews in that native session add no coverage demand.
       usageDeliveries.add(record.version);
     }
     const before = cursor.status;
-    cursor = foldOntoCursor(cursor, [record], flow);
+    cursor = foldOntoCursor(cursor, [record], flow, task.workflow_snapshot);
     // The review catch-all changes status to request human adjudication; it
     // is still out of table and does not count as accepted review progress.
     if (cursor.status === before ||
@@ -72,11 +71,13 @@ export function taskMetrics(task: ReadTaskResult, entry: TaskListEntry) {
     if (["design", "code_changes", "revision", "review"].includes(record.content_type)) {
       increment(per_role, record.role);
     }
-    if (record.content_type === "revision") revision_rounds++;
-    if (record.content_type === "code_changes" && ++codeDeliveries > 1 && flow === "solo") revision_rounds++;
+    if (record.content_type === "code_changes" || record.content_type === "revision") {
+      implementationDeliveries++;
+      if (record.content_type === "revision" || (flow === "solo" && implementationDeliveries > 1)) revision_rounds++;
+    }
   }
   const reviewCount = Object.values(reviews).reduce((a, b) => a + b, 0);
-  return { task_id: task.task_id, title: task.title, flow, status: task.status, waiting_for: entry.waiting_for,
+  return { task_id: task.task_id, title: task.title, flow, state_properties: entry.state_properties, status: task.status, waiting_for: entry.waiting_for,
     needs_attention: entry.needs_attention === true, reviews, review_count: reviewCount,
     review_pass_rate: rate(reviews.pass, reviewCount), first_review, revision_rounds, per_role,
     // Internal audit delivery set, omitted from output; independent of per_role eligibility.
@@ -122,7 +123,7 @@ function usageMetrics(raw: unknown, task: ReadTaskResult, deliveries: Set<number
     const record = task.versions.find(v => v.version === delivery);
     const launchRecord = task.versions.find(v => v.version === launch);
     if (launch < 1 || delivery <= launch || launches.has(launch) || measured.has(delivery) ||
-      (!deliveries.has(delivery) && (!record || !isUsageDelivery(record))) ||
+      (!deliveries.has(delivery) && (!record || !isUsageDelivery(record, task.workflow_snapshot))) ||
       !launchRecord || launchRecord.payload.launch === undefined || r.role !== record?.role ||
       typeof r.agent !== 'string' || !r.agent) throw new Error("invalid usage attribution");
     const marker = object(launchRecord.payload.launch);
@@ -197,7 +198,7 @@ export async function collectStats(root: string, selected: readonly string[] = [
     for (const [role, amount] of Object.entries(task.per_role)) increment(per_role, role, amount);
     for (const [agent, tokens] of Object.entries(task.usage.by_agent)) addTokens(by_agent, agent, tokens);
     increment(statuses, task.status ?? "unknown");
-    if (task.status !== "closed") increment(blockers, task.needs_attention ? "needs_attention" : `${task.status}:${task.waiting_for}`);
+    if (task.state_properties?.absorbing !== true) increment(blockers, task.needs_attention ? "needs_attention" : `${task.status}:${task.waiting_for}`);
     revision_rounds += task.revision_rounds;
     if (task.first_review !== null) reviewedTasks++;
     if (task.first_review === "pass") firstPass++;

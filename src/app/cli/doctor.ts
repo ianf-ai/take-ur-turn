@@ -1,5 +1,5 @@
 import { runDoctorCommand } from "../../core/cli/doctor.js";
-import { resolveRigRoot } from "../../hub/rig-discovery.js";
+import { resolveRigRoot } from "../../core/rig/discovery.js";
 import { runDoctor as runDoctorChecks } from "../doctor/index.js";
 import type { ParsedArgs } from "../../core/cli/args.js";
 

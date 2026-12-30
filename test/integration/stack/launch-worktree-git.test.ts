@@ -1,3 +1,4 @@
+import { withFrozenPlanTask } from '../../helpers/frozen-workflow.js';
 import type { WindowsOwnership } from '../../../src/core/run/windows-launch.js';
 import { writeNodeExecutable, writePiPackageFixture } from '../../helpers/executable.js';
 import { execFile, spawnSync } from "node:child_process";
@@ -10,8 +11,8 @@ import { worktreeGitEnvironment } from "../../../src/core/launcher/worktree-git.
 import { buildHeadlessPlan } from "../../../src/standalone/launcher-detached/plan.js";
 import { renderInvocationPaneCommand } from "../../../src/herdr/launcher/compat.js";
 import { buildLaunchInvocation } from "../../../src/core/launcher/invocation.js";
-import { startServer } from "../../../src/hub/server.js";
-import { hubCreate, hubRead } from "../../../src/hub/hub-client.js";
+import { startServer } from "../../../src/app/server.js";
+import { hubCreate, hubRead } from "../../../src/core/hub-client.js";
 import { RunStore } from "../../../src/core/run/store.js";
 import { planResume } from "../../../src/core/run/resume.js";
 
@@ -179,10 +180,10 @@ describe("launch worktree Git transport isolation", () => {
       // Both rig-mode current checkout and anchored fallback use the main
       // root, so neither acquires a worktree-only restriction.
       for (const launchCheckout of ["rig", "anchored"] as const) {
-        const plan = await buildHeadlessPlan({ task: { task_id: "current", title: "current", version: 0, cast: { executor: codex }, description: "no workspace declaration" }, role: "executor", records: [], hubRoot: f.main, hubUrl: server.url, eventUrl: "http://127.0.0.1:1/agent-event", env: parentEnv, launchCheckout });
+        const plan = await buildHeadlessPlan(await withFrozenPlanTask({ task: { task_id: "current", title: "current", version: 0, cast: { executor: codex }, description: "no workspace declaration" }, role: "executor", records: [], hubRoot: f.main, hubUrl: "http://127.0.0.1:1", eventUrl: "http://127.0.0.1:1/agent-event", env: parentEnv, launchCheckout }));
         expect(plan.env.GIT_ALLOW_PROTOCOL).toBe("file");
       }
-      const anchored = await buildHeadlessPlan({ task: { task_id: "anchored", title: "anchored", version: 0, cast: { executor: codex } }, description: `工作区：${process.platform === "win32" ? shellPath(f.worker).replace(/^[A-Za-z]:/, "") : f.worker}（分支 worker）`, role: "executor", records: [], hubRoot: f.main, hubUrl: server.url, eventUrl: "http://127.0.0.1:1/agent-event", env: parentEnv, launchCheckout: "anchored" });
+      const anchored = await buildHeadlessPlan(await withFrozenPlanTask({ task: { task_id: "anchored", title: "anchored", version: 0, cast: { executor: codex } }, description: `工作区：${process.platform === "win32" ? shellPath(f.worker).replace(/^[A-Za-z]:/, "") : f.worker}（分支 worker）`, role: "executor", records: [], hubRoot: f.main, hubUrl: "http://127.0.0.1:1", eventUrl: "http://127.0.0.1:1/agent-event", env: parentEnv, launchCheckout: "anchored" }));
       expect(anchored.env.GIT_ALLOW_PROTOCOL).toBe("");
     } finally { await server.close(); }
     // Keep the append-only Hub/run evidence in the temp directory.

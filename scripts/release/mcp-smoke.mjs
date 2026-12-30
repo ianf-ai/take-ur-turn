@@ -14,7 +14,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
 const ENDPOINT = process.argv[2] ?? "http://127.0.0.1:3001/mcp";
-const STATE_URL = new URL("/state", ENDPOINT).href;
+const STATE_URL = new URL("/state?include=closed", ENDPOINT).href;
 
 let passed = 0;
 let failed = 0;
@@ -95,7 +95,7 @@ const run = async () => {
   const failReviewVersion = r.version;
 
   r = await pub("revision", "executor", {
-    summary: "fixed the issue", body: "## 对 review 的逐条回应\nfixed", commits: ["e4f5a6b"],
+    summary: "fixed the issue", body: "## 逐条回应\nfixed", commits: ["e4f5a6b"],
     ref_version: failReviewVersion, // the review this revision answers
   });
   assert(r.status === "reviewing", "revision → reviewing", r);
@@ -123,7 +123,7 @@ const run = async () => {
     "pass review payload.ref_version → the revision it clears", passReviewRec?.payload);
 
   r = await call(client, "context.decide", { task_id: taskId, decision: "approve", by: "smoke-human" });
-  assert(r.status === "approved", "decide(approve) → approved", r);
+  assert(r.status === "closed", "decide(approve) → closed", r);
 
   r = await call(client, "context.decide", {
     task_id: taskId, decision: "close", by: "smoke-human", reason: "smoke complete",
@@ -157,7 +157,7 @@ const run = async () => {
   // --- /state ---------------------------------------------------------------
   const stateRes = await fetch(STATE_URL);
   const state = await stateRes.json();
-  assert(stateRes.ok && state.flow_mode === "manual", `/state → flow_mode manual`, state);
+  assert(stateRes.ok && ["manual", "auto"].includes(state.flow_mode), `/state → flow_mode manual or auto`, state);
   const stateEntry = state.tasks?.find((t) => t.task_id === taskId);
   assert(stateEntry?.status === "closed" && stateEntry?.waiting_for === "none",
     "/state → smoke task closed, waiting_for none", stateEntry);

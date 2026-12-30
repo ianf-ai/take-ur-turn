@@ -7,10 +7,11 @@ import { userInfo } from 'node:os';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import type { Writable } from 'node:stream';
-import { RunStore, delay, probe, validateHeadlessOwnership, type RunMeta, type HeadlessOwnership, type ResumeSource } from './store.js';
+import { RunStore, complete, delay, probe, validateHeadlessOwnership, type RunMeta, type HeadlessOwnership, type ResumeSource } from './store.js';
 import { quarantinedMarker } from './repair.js';
 import { CONTROL_PROTOCOL, STOP_SCOPE } from './protocol.js';
-import { assertRunIdentity } from './validation.js';
+import { assertRunIdentity, hasStopReevaluation } from './validation.js';
+import { reevaluateStop } from './stop-reevaluation.js';
 
 export function requirePosix(platform = process.platform): void {
   if (platform !== 'darwin' && platform !== 'linux') throw new Error('run/stop require POSIX process groups (macOS/Linux)');
@@ -103,7 +104,9 @@ export async function stopRun(store: RunStore, id: string, options: StopOptions 
   let meta = store.read(id);
   const initial = meta;
   const result = (success: boolean, reason: string): StopResult => ({ meta, requested, success, result: `${reason}; scope=${STOP_SCOPE}; descendants_check=not-performed` });
-  const completed = (): StopResult | undefined => {
+  const completed = async (): Promise<StopResult | undefined> => {
+    meta = await reevaluateStop(store, meta, alive);
+    if (hasStopReevaluation(meta)) return result(true, 'reevaluated: root exited and original process group absent');
     const stop = meta.control_protocol === CONTROL_PROTOCOL ? meta.stop_request?.result : undefined;
     if (stop) return result(stop.success, `${stop.outcome}${stop.error ? ': ' + stop.error : ''}`);
     if (meta.ended_at || meta.status === 'exited') {
@@ -112,13 +115,13 @@ export async function stopRun(store: RunStore, id: string, options: StopOptions 
     }
     return undefined;
   };
-  const terminal = completed(); if (terminal) return terminal;
+  const terminal = await completed(); if (terminal) return terminal;
   if (meta.control_protocol !== CONTROL_PROTOCOL) throw new Error('legacy-control/unsupported: active run has no cooperative stop protocol');
   if (!meta.stop_request) {
     const unlock = await store.lock(id, 'stop', 100);
     try {
       meta = store.read(id); assertRunIdentity(meta, initial);
-      const terminal = completed(); if (terminal) return terminal;
+      const terminal = await completed(); if (terminal) return terminal;
       if (!meta.stop_request) {
         if (meta.supervisor_pid === process.pid || meta.pid === process.pid) throw new Error('refusing caller/supervisor identity');
         if (alive(meta.supervisor_pid) !== true) throw new Error('identity-unverified: supervisor unavailable');
@@ -127,7 +130,7 @@ export async function stopRun(store: RunStore, id: string, options: StopOptions 
         const deadline = now() + (options.identityMs ?? 1500);
         for (;;) {
           meta = store.read(id); assertRunIdentity(meta, initial);
-          const terminal = completed(); if (terminal) return terminal;
+          const terminal = await completed(); if (terminal) return terminal;
           if (meta.identity_ack === nonce) break;
           if (now() >= deadline) throw new Error('identity-unverified: supervisor did not acknowledge fresh challenge');
           if (alive(meta.supervisor_pid) === false) throw new Error('identity-unverified: supervisor lost during challenge');
@@ -147,14 +150,14 @@ export async function stopRun(store: RunStore, id: string, options: StopOptions 
       }
     } finally { unlock(); }
   }
-  const terminalAfterRequest = completed(); if (terminalAfterRequest) return terminalAfterRequest;
+  const terminalAfterRequest = await completed(); if (terminalAfterRequest) return terminalAfterRequest;
   const requestId = meta.stop_request?.id;
   if (!requestId) return result(false, 'incomplete: no accepted request');
   const deadline = now() + (options.waitMs ?? 15000);
   for (;;) {
     meta = store.read(id); assertRunIdentity(meta, initial);
     if (meta.stop_request?.id !== requestId) throw new Error('stop request identity changed');
-    const terminal = completed(); if (terminal) return terminal;
+    const terminal = await completed(); if (terminal) return terminal;
     if (alive(meta.supervisor_pid) === false) return result(false, `incomplete: supervisor lost in ${meta.stop_request.phase}; result unconfirmed`);
     if (now() >= deadline) return result(false, `incomplete: ${meta.stop_request.phase} in-progress; result unconfirmed (request not restarted)`);
     await sleep(50);
@@ -198,8 +201,8 @@ export async function attachRun(store: RunStore, id: string, output: Writable = 
       await drain();
       const m = store.read(id);
       if (m.control_protocol === CONTROL_PROTOCOL) {
+        if (complete(m)) { await drain(); return 0; }
         if (m.stop_request?.result?.success === false) { await drain(); throw new Error(`stop incomplete: ${m.stop_request.result.error ?? 'unconfirmed'}`); }
-        if (m.ended_at && (!m.stop_request || m.stop_request.result)) { await drain(); return 0; }
         if (probe(m.supervisor_pid) === false) { await drain(); throw new Error('supervisor lost; run completion unconfirmed'); }
       } else if (probe(-m.pgid) === false) { await drain(); return 0; }
       await delay(100);

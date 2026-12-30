@@ -3,9 +3,9 @@ import { mkdtemp, readdir, rm } from "node:fs/promises";
 import path from "node:path";
 import http from "node:http";
 import os from "node:os";
-import { startServer, type RunningServer } from "../../../src/hub/server.js";
-import { canonicalRoot, discoverHubs } from "../../../src/hub/rig-discovery.js";
-import * as discovery from "../../../src/hub/rig-discovery.js";
+import { startServer, type RunningServer } from "../../../src/app/server.js";
+import { canonicalRoot, discoverHubs } from "../../../src/core/rig/discovery.js";
+import * as discovery from "../../../src/core/rig/discovery.js";
 import { Store } from "../../../src/hub/store.js";
 
 const realFetch = globalThis.fetch;
@@ -47,12 +47,14 @@ it("discovers verified local Hubs, includes itself and links to a second board w
   expect(hubs).toContainEqual({ url: a.url, hub_root: canonicalRoot(path.dirname(a.root)), port: Number(new URL(a.url).port), is_self: true });
   const other = hubs.find(hub => hub.port === 3003)!;
   expect(other).toEqual({ url: "http://127.0.0.1:3003", hub_root: canonicalRoot(path.dirname(b.root)), port: 3003, is_self: false });
+  // Capture discovery alone before the explicit board and state reads below.
+  expect(probes.every(({ url }) => url.pathname === "/identity")).toBe(true);
+  expect(new Set(probes.map(p => p.url.port)).size).toBe(100);
   expect(await (await fetch(other.url + "/board")).text()).toContain('id="workspace-tabs"');
   const state = await (await fetch(other.url + "/state")).json() as { tasks: { title: string }[] };
   expect(state.tasks.map(task => task.title)).toEqual(["second"]);
   expect(probes.every(({ url, init }) => url.hostname === "127.0.0.1" && Number(url.port) % 2 === 1 &&
-    ["/state", "/board"].includes(url.pathname) && (!init?.method || init.method === "GET"))).toBe(true);
-  expect(new Set(probes.filter(p => p.url.pathname === "/state").map(p => p.url.port)).size).toBe(100);
+    ["/identity", "/state", "/board"].includes(url.pathname) && (!init?.method || init.method === "GET"))).toBe(true);
   expect(append).not.toHaveBeenCalled();
   expect(await Promise.all([a, b].map(server => readdir(server.root, { recursive: true })))).toEqual(before);
 });

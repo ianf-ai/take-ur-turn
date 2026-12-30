@@ -1,8 +1,9 @@
+import { assertLaunchStateGate } from '../../protocol/launch-policy.js';
 /** Manual fallback for detached start-next: planning, preflight, marking
  *  and execution use the same standalone backend as automatic launches. */
 import path from "node:path";
-import { HubError } from "../../hub/hub-client.js";
-import { resolveRigRoot } from "../../hub/rig-discovery.js";
+import { HubError, hubRead } from "../../core/hub-client.js";
+import { resolveRigRoot } from "../../core/rig/discovery.js";
 import { ensureNotifierEventUrl } from "../../core/launcher/event-endpoint.js";
 import { readLaunchMode } from "../../core/common/config.js";
 import { readLaunchLog } from "../../core/launcher/launch.js";
@@ -11,6 +12,8 @@ import { HeadlessRuntime, type HeadlessLaunchOutcome } from "./runtime.js";
 import { createHeadlessRevalidate } from "../../core/notifier/launch-revalidate.js";
 import type { StateResponse } from "../../core/notifier/shared-contracts.js";
 import type { Cast, CheckoutRoute, ContextRecord, Flow } from "../../protocol/types.js";
+
+type importTaskView = import("../../protocol/workflow-consumption.js").WorkflowTaskView;
 
 /** Both launch doors use the same strict policy and shipped tui default. */
 export async function headlessLaunchSelected(rigRoot = resolveRigRoot()): Promise<boolean> {
@@ -26,7 +29,7 @@ async function fetchStateJson(url: string): Promise<StateResponse> {
 }
 
 /** The /state entry fields the headless plan consumes (see HeadlessTask). */
-export interface HeadlessStartNextTask {
+export interface HeadlessStartNextTask extends importTaskView {
   task_id: string;
   title?: string;
   version?: number;
@@ -52,8 +55,21 @@ export interface HeadlessStartNextInput {
  *  including checkout preflight) → marker → spawn. Every failure before the
  *  marker leaves no trace, so a plain retry works without --force. */
 export async function runStartNextHeadless(input: HeadlessStartNextInput): Promise<number> {
-  const { hubUrl, role, task } = input;
-  const taskId = task.task_id;
+  if (input.force) {
+    process.stderr.write(
+      "tut: start-next --force is not supported in detached mode; use tut resume <run-id> for the original run or report to a human for a decision\n",
+    );
+    return 1;
+  }
+  const { hubUrl, role } = input;
+  const taskId = input.task.task_id;
+  let task: HeadlessStartNextTask;
+  try {
+    const read = await hubRead(hubUrl, taskId);
+    if (input.task.workflow_digest !== undefined && input.task.workflow_digest !== read.workflow_digest) throw new Error('WORKFLOW_PROTOCOL_MISMATCH: task digest changed before detached planning');
+    task = {...input.task, status:read.status!,flow:read.flow!,workflow_snapshot:read.workflow_snapshot!,workflow_digest:read.workflow_digest!,state_properties:read.state_properties!};
+    assertLaunchStateGate({kind:'round',task_id:taskId,role,fresh:input.fresh??false,via:'start-next'}, {...task,waiting_for:read.needs_attention?'human':read.state_properties?.waiting_for??'none',needs_attention:read.needs_attention??false});
+  } catch (error) {process.stderr.write(`tut: cannot plan detached launch for ${role} on ${taskId}: ${(error as Error).message}\n`);return 1;}
   const rigRoot = input.rigRoot ?? resolveRigRoot();
 
   const runtime = new HeadlessRuntime(rigRoot, {
@@ -80,11 +96,10 @@ export async function runStartNextHeadless(input: HeadlessStartNextInput): Promi
     return 1;
   }
 
-  const completedWithoutDelivery = runtime.recoverableLaunches(taskId, records);
-  const generation = headlessGeneration(records, role, 0, task.flow, completedWithoutDelivery);
+  const generation = headlessGeneration(records, role, 0, task.flow, undefined, task.workflow_snapshot);
   if (generation.blocked && !input.force) {
     process.stderr.write(
-      `tut: ALREADY_LAUNCHED: ${role} launched at v${generation.marker}, no new publish since; inspect this round and outstanding control calls before considering --force\n`,
+      `tut: ALREADY_LAUNCHED: ${role} launched at v${generation.marker}, no new publish since; inspect this round and outstanding control calls; use tut resume <run-id> for the original run or report to a human for a decision\n`,
     );
     return 1;
   }
@@ -105,6 +120,7 @@ export async function runStartNextHeadless(input: HeadlessStartNextInput): Promi
   try {
     plan = await buildHeadlessPlan({
       task: {
+        ...task,
         task_id: taskId,
         title: task.title ?? taskId,
         ...(task.version !== undefined ? { version: task.version } : {}),
@@ -115,7 +131,6 @@ export async function runStartNextHeadless(input: HeadlessStartNextInput): Promi
       },
       role,
       records,
-      completedWithoutDelivery,
       hubRoot: rigRoot,
       hubUrl,
       eventUrl,
@@ -137,7 +152,7 @@ export async function runStartNextHeadless(input: HeadlessStartNextInput): Promi
       // harmless already-launched outcome instead of reporting a false error.
       try {
         const latest = await readLaunchLog(hubUrl, taskId);
-        const covered = headlessGeneration(latest, role, 0, task.flow, runtime.recoverableLaunches(taskId, latest));
+        const covered = headlessGeneration(latest, role, 0, task.flow, undefined, task.workflow_snapshot);
         if (covered.blocked) {
           process.stderr.write(
             `tut: ALREADY_LAUNCHED: ${role} launched at v${covered.marker}, no new publish since; another launcher won the race\n`,

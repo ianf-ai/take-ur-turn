@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import os from 'node:os';
-import { canonicalRoot } from '../../hub/rig-discovery.js';
+import { canonicalRoot } from '../rig/discovery.js';
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";

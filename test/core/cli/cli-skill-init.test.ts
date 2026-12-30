@@ -1,3 +1,5 @@
+import { roleSkillPath } from '../../../src/hub/role-catalog.js';
+import { hostSkillFile } from '../../../src/hub/builtin-machine.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -13,11 +15,12 @@ vi.mock("node:fs/promises", async (importOriginal) => ({
   ),
 }));
 
+import { renderBuiltinHostSkill } from "../../../src/core/cli/builtin-host-skill.js";
 import { rename } from "node:fs/promises";
 import { main, parseArgs, SKILL_ROLES, USAGE } from "../../../src/cli.js";
 
 // tut skill / tut init — the path-free delivery pair: a subcommand that
-// prints a role skill (module-relative ../skills, zero network) and a
+// prints a role skill (package-relative declaration, zero network) and a
 // subcommand that maintains the TUT marker block in a project's AGENTS.md
 // (idempotent). Parse layer + real handler through main(); init tests chdir
 // into temp dirs (cwd discipline, the same pattern as test/integration/cli/cli-up.test.ts).
@@ -89,12 +92,13 @@ describe("skill / init: parse layer", () => {
 // --- tut skill: module-relative, zero network -------------------------------------
 
 describe("skill handler", () => {
-  it.each([...SKILL_ROLES])("skill %s prints the shipped file verbatim", async (role) => {
+  it.each([...SKILL_ROLES])("skill %s delivers its runtime text", async (role) => {
     const io = captureIo();
     try {
       const code = await main(["skill", role]);
       expect(code).toBe(0);
-      const expected = readFileSync(path.join(REPO, "skills", `${role}.md`), "utf8");
+      const source = readFileSync(roleSkillPath(role), "utf8");
+      const expected = role === "host" ? renderBuiltinHostSkill(source) : source;
       expect(io.out()).toBe(expected.endsWith("\n") ? expected : `${expected}\n`);
     } finally {
       io.restore();
@@ -108,7 +112,7 @@ describe("skill handler", () => {
     try {
       const code = await main(["skill", "host"]);
       expect(code).toBe(0);
-      const expected = readFileSync(path.join(REPO, "skills", "host.md"), "utf8");
+      const expected = renderBuiltinHostSkill(readFileSync(hostSkillFile('host.md'), "utf8"));
       expect(io.out()).toBe(expected.endsWith("\n") ? expected : `${expected}\n`);
     } finally {
       io.restore();

@@ -1,3 +1,16 @@
+vi.mock('../../../src/herdr/launcher/process.js', async original => {
+  const actual=await original<typeof import('../../../src/herdr/launcher/process.js')>();
+  return {...actual,runInternalLaunchInvocation:(invocation:import('../../../src/protocol/launch-types.js').LaunchInvocation,options?:any)=>fixtureInvocationChild(invocation,actual.runInternalLaunchInvocation,options)};
+});
+vi.mock('../../../src/core/launcher/frozen-workflow.js', async original => {
+  const actual=await original<typeof import('../../../src/core/launcher/frozen-workflow.js')>();
+  return {...actual,verifyWorkflowLaunch:async()=>{},prepareWorkflowLaunch:async(...args:Parameters<typeof actual.prepareWorkflowLaunch>)=>{
+    const {mkdtemp}=await import('node:fs/promises');const {tmpdir}=await import('node:os');
+    return actual.prepareWorkflowLaunch(args[0],args[1],await mkdtemp(path.join(tmpdir(),'tut-parent-skill-')));
+  }};
+});
+import { fixtureInvocationChild } from '../../helpers/launch-hub.js';
+import { frozenTask } from '../../helpers/frozen-workflow.js';
 import {piSessionDirFor} from '../../../src/agents/public/index.js';
 import { writeNodeExecutable, writePiPackageFixture } from '../../helpers/executable.js';
 // start-next × launch_mode routing — the headless side of the switch, plus
@@ -11,13 +24,13 @@ import { writeNodeExecutable, writePiPackageFixture } from '../../helpers/execut
 // The spawn leg is intercepted at startRun (vi.mock): the headless door's
 // evidence is the runs/<id> reservation it creates plus the argv/env it
 // hands down — no agent process is ever started.
-vi.mock("../../../src/hub/rig-discovery.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../../src/hub/rig-discovery.js")>()),
+vi.mock("../../../src/core/rig/discovery.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../src/core/rig/discovery.js")>()),
   resolveCliHubUrl: async (url: string) => url,
 }));
 
-vi.mock("../../../src/hub/hub-client.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../../src/hub/hub-client.js")>()),
+vi.mock("../../../src/core/hub-client.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../src/core/hub-client.js")>()),
   hubPublish: vi.fn(),
   hubRead: vi.fn(),
 }));
@@ -37,7 +50,7 @@ import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { main } from "../../../src/cli.js";
-import { HubError, hubPublish, hubRead } from "../../../src/hub/hub-client.js";
+import { HubError, hubPublish, hubRead } from "../../../src/core/hub-client.js";
 import { startRun } from "../../../src/core/run/control.js";
 import * as preflight from "../../../src/core/preflight/index.js";
 import type { AgentRoute, CheckoutRoute, ContextRecord } from "../../../src/protocol/types.js";
@@ -57,11 +70,12 @@ interface StateTask {
 
 function stubState(tasks: StateTask[]): string[] {
   const requested: string[] = [];
+  if (!vi.mocked(hubRead).getMockImplementation()) vi.mocked(hubRead).mockImplementation(async (_url,id)=>frozenTask({...tasks.find(task=>task.task_id===id)!,task_id:id,title:id,versions:[]}));
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: unknown) => {
       requested.push(typeof input === "string" ? input : String(input));
-      return { ok: true, status: 200, json: async () => ({ flow_mode: "manual", tasks }) };
+      return { ok: true, status: 200, json: async () => ({ workflow_protocol_version:1, flow_mode: "manual", tasks:tasks.map(frozenTask) }) };
     }),
   );
   return requested;
@@ -277,7 +291,7 @@ describe("start-next headless routing (real launch_mode reads)", () => {
     "%s routes start-next through the detached door (run on disk, no herdr reachable, url=%s)",
     async (mode, hubUrl) => {
       const requested = stubState([{ task_id: "hl-1", status: "implementing", waiting_for: "agent:executor", version: 1, title: "HL One" }]);
-      vi.mocked(hubRead).mockResolvedValue({ task_id: "hl-1", title: "HL One", status: "implementing", versions: cleanRecords("hl-1") });
+      vi.mocked(hubRead).mockResolvedValue(frozenTask({ task_id: "hl-1", title: "HL One", status: "implementing", versions: cleanRecords("hl-1") }));
       vi.mocked(hubPublish).mockResolvedValue({ task_id: "hl-1", version: 2, status: "implementing", needs_attention: false });
 
       let code: number | undefined;
@@ -332,7 +346,7 @@ describe("start-next headless routing (real launch_mode reads)", () => {
       const previousHub = process.env.TUT_HUB_URL;
       process.env.TUT_HUB_URL = hubUrl;
       stubState([{ task_id: "legacy", title: "Legacy", status: "implementing", waiting_for: "agent:executor", version: 1 }]);
-      vi.mocked(hubRead).mockResolvedValue({ task_id: "legacy", title: "Legacy", status: "implementing", description: "legacy fixture", versions: cleanRecords("legacy") });
+      vi.mocked(hubRead).mockResolvedValue(frozenTask({ task_id: "legacy", title: "Legacy", status: "implementing", description: "legacy fixture", versions: cleanRecords("legacy") }));
       vi.mocked(hubPublish).mockResolvedValue({ task_id: "legacy", version: 2, status: "implementing", needs_attention: false });
       try {
         expect(await main(["launch", "--fresh", "legacy", "executor", ...(explicit ? ["pi", "--model", "fixture/model"] : [])])).toBe(0);
@@ -363,7 +377,7 @@ describe("start-next headless routing (real launch_mode reads)", () => {
       const agent = writeNodeExecutable(path.join(rig, "bin", "opencode"), "process.exit(0)");
       const cast = { executor: { agent, args: ["--model", "fixture/model", ...(auto ? ["--auto"] : [])] } };
       stubState([{ task_id: "oc-1", title: "OpenCode", status: "implementing", waiting_for: "agent:executor", version: 1, cast }]);
-      vi.mocked(hubRead).mockResolvedValue({ task_id: "oc-1", title: "OpenCode", status: "implementing", cast, versions: cleanRecords("oc-1") });
+      vi.mocked(hubRead).mockResolvedValue(frozenTask({ task_id: "oc-1", title: "OpenCode", status: "implementing", cast, versions: cleanRecords("oc-1") }));
       vi.mocked(hubPublish).mockResolvedValue({ task_id: "oc-1", version: 2, status: "implementing", needs_attention: false });
       const code = await main(["start-next", "oc-1", "--url", "http://hub.test"]);
       if (auto) {
@@ -414,7 +428,7 @@ describe("start-next headless routing (real launch_mode reads)", () => {
           checkout: { kind: "worktree" as const, path: form === "absolute" ? checkout : path.join(".worktrees", name) },
         };
         stubState([task]);
-        vi.mocked(hubRead).mockResolvedValue({ ...task, versions: cleanRecords(task.task_id) });
+        vi.mocked(hubRead).mockResolvedValue(frozenTask({ ...task, versions: cleanRecords(task.task_id) }));
         vi.mocked(hubPublish).mockResolvedValue({ task_id: task.task_id, version: 2, status: "implementing", needs_attention: false });
 
         // Instrument the shared preflight boundary without changing its
@@ -466,7 +480,7 @@ describe("start-next headless routing (real launch_mode reads)", () => {
     "launch_mode=%s keeps start-next on the shipped pane chain (dry-run launcher, no headless marker)",
     async (mode) => {
       stubState([{ task_id: "tui-1", status: "implementing", waiting_for: "agent:executor", version: 0 }]);
-      vi.mocked(hubRead).mockResolvedValue({ task_id: "tui-1", title: "TUI", status: "implementing", versions: [] });
+      vi.mocked(hubRead).mockResolvedValue(frozenTask({ task_id: "tui-1", title: "TUI", status: "implementing", versions: [] }));
       vi.mocked(hubPublish).mockResolvedValue({ task_id: "tui-1", version: 1, status: "implementing", needs_attention: false });
 
       const FIXTURE_BIN = path.resolve(import.meta.dirname, "../../bin");
@@ -512,7 +526,7 @@ describe("start-next headless routing (real launch_mode reads)", () => {
   it.each(['tut-snext-hl-', "tut checkout ' $HOME; & -"])(
     'preflight manual guidance repairs dependencies and dist, then start-next succeeds (%s)', { timeout: 30_000 }, async prefix => {
     stubState([{ task_id: 'repair', status: 'implementing', waiting_for: 'agent:executor', version: 1 }]);
-    vi.mocked(hubRead).mockResolvedValue({ task_id: 'repair', title: 'Repair', status: 'implementing', versions: cleanRecords('repair') });
+    vi.mocked(hubRead).mockResolvedValue(frozenTask({ task_id: 'repair', title: 'Repair', status: 'implementing', versions: cleanRecords('repair') }));
     vi.mocked(hubPublish).mockResolvedValue({ task_id: 'repair', version: 2, status: 'implementing', needs_attention: false });
     await withRig('headless', async rig => {
       mkdirSync(path.join(rig, 'dep'));
@@ -572,7 +586,7 @@ describe("start-next headless routing (real launch_mode reads)", () => {
 
   it("headless door honors the generation guard: covered marker → ALREADY_LAUNCHED, no marker, no spawn", async () => {
     stubState([{ task_id: "hl-dup", status: "implementing", waiting_for: "agent:executor", version: 2 }]);
-    vi.mocked(hubRead).mockResolvedValue({ task_id: "hl-dup", title: "Dup", status: "implementing", versions: coveredRecords("hl-dup") });
+    vi.mocked(hubRead).mockResolvedValue(frozenTask({ task_id: "hl-dup", title: "Dup", status: "implementing", versions: coveredRecords("hl-dup") }));
 
     let code: number | undefined;
     await withRig("headless", async () => {
@@ -580,7 +594,7 @@ describe("start-next headless routing (real launch_mode reads)", () => {
     });
 
     expect(code).toBe(1);
-    expect(io.err().split("\n")[0]).toBe("tut: ALREADY_LAUNCHED: executor launched at v2, no new publish since; inspect this round and outstanding control calls before considering --force");
+    expect(io.err().split("\n")[0]).toBe("tut: ALREADY_LAUNCHED: executor launched at v2, no new publish since; inspect this round and outstanding control calls; use tut resume <run-id> for the original run or report to a human for a decision");
     expect(vi.mocked(hubPublish)).not.toHaveBeenCalled();
     expect(captured).toBeUndefined();
   });
@@ -591,7 +605,7 @@ describe("start-next headless routing (real launch_mode reads)", () => {
     // round's — replayed under the full default the boundary would jump to
     // v6, clear the marker, and the headless door would spawn a duplicate.
     stubState([{ task_id: "hl-solo", status: "implementing", waiting_for: "agent:executor", version: 6, flow: "solo" }]);
-    vi.mocked(hubRead).mockResolvedValue({
+    vi.mocked(hubRead).mockResolvedValue(frozenTask({flow:"solo",
       task_id: "hl-solo", title: "Solo", status: "implementing", versions: [
         { version: 1, task_id: "hl-solo", role: "architect", content_type: "design", timestamp: "2026-10-18T00:00:00.000Z", payload: { summary: "reference design", body: "design" } },
         { version: 2, task_id: "hl-solo", role: "human", content_type: "note", timestamp: "2026-10-18T00:00:01.000Z", payload: { summary: "launch", body: "launch", launch: { role: "executor", base_version: 1, via: "auto" } } },
@@ -600,7 +614,7 @@ describe("start-next headless routing (real launch_mode reads)", () => {
         { version: 5, task_id: "hl-solo", role: "human", content_type: "note", timestamp: "2026-10-18T00:00:04.000Z", payload: { summary: "launch", body: "launch", launch: { role: "executor", base_version: 4, via: "auto" } } },
         { version: 6, task_id: "hl-solo", role: "executor", content_type: "note", timestamp: "2026-10-18T00:00:05.000Z", payload: { summary: "progress", body: "mid-work note" } },
       ],
-    });
+    }));
 
     let code: number | undefined;
     await withRig("headless", async () => {
@@ -608,64 +622,42 @@ describe("start-next headless routing (real launch_mode reads)", () => {
     });
 
     expect(code).toBe(1);
-    expect(io.err().split("\n")[0]).toBe("tut: ALREADY_LAUNCHED: executor launched at v5, no new publish since; inspect this round and outstanding control calls before considering --force");
+    expect(io.err().split("\n")[0]).toBe("tut: ALREADY_LAUNCHED: executor launched at v5, no new publish since; inspect this round and outstanding control calls; use tut resume <run-id> for the original run or report to a human for a decision");
     expect(vi.mocked(hubPublish)).not.toHaveBeenCalled();
     expect(captured).toBeUndefined();
   });
 
-  it("--force bypasses the headless generation guard and launches a fresh attempt", async () => {
-    // The rig's state and log must evolve like a real hub would after the
-    // forced marker append — the in-lock revalidation gate re-reads both and
-    // refuses a gate it cannot see reflected (a stale mock is not a pass).
-    const published: ContextRecord[] = [];
-    let stateVersion = 2;
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => ({
-        ok: true,
-        status: 200,
-        json: async () => ({
-          flow_mode: "manual",
-          tasks: [{ task_id: "hl-force", status: "implementing", waiting_for: "agent:executor", version: stateVersion }],
-        }),
-      })),
-    );
-    vi.mocked(hubPublish).mockImplementation(async (_url, input) => {
-      published.push({
-        version: ++stateVersion,
-        task_id: input.task_id,
-        role: input.role,
-        content_type: input.content_type,
-        timestamp: new Date().toISOString(),
-        payload: input.payload as ContextRecord["payload"],
-      });
-      return { task_id: input.task_id, version: stateVersion, status: "implementing", needs_attention: false };
-    });
-    vi.mocked(hubRead).mockImplementation(async () => ({
-      task_id: "hl-force",
+  it.each(
+    (["detached", "headless"] as const).flatMap(mode =>
+      [false, true].flatMap(covered => [false, true].map(defaultTask => [mode, covered, defaultTask] as const))),
+  )("%s rejects --force without side effects (covered=%s, default-task=%s)", async (mode, covered, defaultTask) => {
+    const taskId = "hl-force";
+    stubState([{ task_id: taskId, status: "implementing", waiting_for: "agent:executor", version: covered ? 2 : 1 }]);
+    vi.mocked(hubRead).mockResolvedValue(frozenTask({
+      task_id: taskId,
       title: "Force",
       status: "implementing",
-      versions: [...coveredRecords("hl-force"), ...published],
+      versions: covered ? coveredRecords(taskId) : cleanRecords(taskId),
     }));
 
-    let code: number | undefined;
-    let runOnDisk = false;
-    await withRig("headless", async (r) => {
-      code = await main(["start-next", "hl-force", "--force", "--url", "http://hub.test"]);
-      runOnDisk = captured !== undefined && existsSync(path.join(r, ".context-hub", "runs", captured.id));
-    });
+    await withRig(mode, async rig => {
+      const code = await main(["start-next", ...(defaultTask ? [] : [taskId]), "--force", "--fresh", "--url", "http://hub.test"]);
+      expect(code).toBe(1);
+      expect(existsSync(path.join(rig, ".context-hub", "runs"))).toBe(false);
+    }, { piStub: false });
 
-    expect(code).toBe(0);
-    expect(captured).toBeDefined();
-    expect(runOnDisk).toBe(true);
-    const publish = vi.mocked(hubPublish).mock.calls[0]!;
-    expect(publish[1].expected_version).toBe(2); // re-based on the covering marker's version
-    expect((publish[1].payload as { launch?: Record<string, unknown> }).launch).toMatchObject({ role: "executor", base_version: 2, via: "start-next" });
+    expect(io.err()).toContain("start-next --force is not supported in detached mode");
+    expect(io.err()).toContain("tut resume <run-id>");
+    expect(io.err()).toContain("report to a human for a decision");
+    expect(io.out()).toBe("");
+    expect(hubPublish).not.toHaveBeenCalled();
+    expect(startRun).not.toHaveBeenCalled();
+    expect(captured).toBeUndefined();
   });
 
   it.each(["detached", "headless"] as const)("%s continues a legacy same-role run without rewriting its metadata", async (mode) => {
     stubState([{ task_id: "hl-cont", status: "implementing", waiting_for: "agent:executor", version: 1 }]);
-    vi.mocked(hubRead).mockResolvedValue({ task_id: "hl-cont", title: "Cont", status: "implementing", versions: cleanRecords("hl-cont") });
+    vi.mocked(hubRead).mockResolvedValue(frozenTask({ task_id: "hl-cont", title: "Cont", status: "implementing", versions: cleanRecords("hl-cont") }));
     vi.mocked(hubPublish).mockResolvedValue({ task_id: "hl-cont", version: 2, status: "implementing", needs_attention: false });
 
     let code: number | undefined;
@@ -691,7 +683,7 @@ describe("start-next headless routing (real launch_mode reads)", () => {
 
   it("with --fresh, the manual plan withholds session continuity (brand-new native session)", async () => {
     stubState([{ task_id: "hl-fr", status: "implementing", waiting_for: "agent:executor", version: 1 }]);
-    vi.mocked(hubRead).mockResolvedValue({ task_id: "hl-fr", title: "Fresh", status: "implementing", versions: cleanRecords("hl-fr") });
+    vi.mocked(hubRead).mockResolvedValue(frozenTask({ task_id: "hl-fr", title: "Fresh", status: "implementing", versions: cleanRecords("hl-fr") }));
     vi.mocked(hubPublish).mockResolvedValue({ task_id: "hl-fr", version: 2, status: "implementing", needs_attention: false });
 
     let code: number | undefined;
@@ -714,9 +706,8 @@ describe("start-next headless routing (real launch_mode reads)", () => {
 
   it("marker VERSION_CONFLICT converges on the already-launched outcome instead of a false error", async () => {
     stubState([{ task_id: "hl-race", status: "implementing", waiting_for: "agent:executor", version: 1 }]);
-    vi.mocked(hubRead)
-      .mockResolvedValueOnce({ task_id: "hl-race", title: "Race", status: "implementing", versions: cleanRecords("hl-race") })
-      .mockResolvedValueOnce({ task_id: "hl-race", title: "Race", status: "implementing", versions: coveredRecords("hl-race") });
+    let reads=0;
+    vi.mocked(hubRead).mockImplementation(async()=>frozenTask({task_id:'hl-race',title:'Race',status:'implementing',versions:++reads<=3?cleanRecords('hl-race'):coveredRecords('hl-race')}));
     vi.mocked(hubPublish).mockRejectedValueOnce(new HubError("VERSION_CONFLICT", "expected 1, got 2; re-read the task log"));
 
     let code: number | undefined;
@@ -732,7 +723,7 @@ describe("start-next headless routing (real launch_mode reads)", () => {
 
   it("pre-marker plan failure leaves no trace: executable missing → exit 1, no marker, no run dir", async () => {
     stubState([{ task_id: "hl-nopi", status: "implementing", waiting_for: "agent:executor", version: 1 }]);
-    vi.mocked(hubRead).mockResolvedValue({ task_id: "hl-nopi", title: "NoPi", status: "implementing", versions: cleanRecords("hl-nopi") });
+    vi.mocked(hubRead).mockResolvedValue(frozenTask({ task_id: "hl-nopi", title: "NoPi", status: "implementing", versions: cleanRecords("hl-nopi") }));
 
     let code: number | undefined;
     await withRig("headless", async () => {

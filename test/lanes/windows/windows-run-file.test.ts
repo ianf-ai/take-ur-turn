@@ -2,8 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import * as processes from 'node:child_process';
-import { createWindowsRunFileSession, openWindowsRunFile, readWindowsRunMeta } from '../../../src/hub/windows-run-file.js';
-import { withRunFileSession } from '../../../src/hub/run-file.js';
+import { createWindowsRunFileSession, openWindowsRunFile, readWindowsRunMeta } from '../../../src/core/run/windows-run-file.js';
+import { withRunFileSession } from '../../../src/core/run/run-file.js';
 
 vi.mock('node:child_process', async original => ({ ...await original<typeof import('node:child_process')>() }));
 afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });

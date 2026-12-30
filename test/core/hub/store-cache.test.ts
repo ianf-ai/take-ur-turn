@@ -1,3 +1,4 @@
+import { roleSkillPath } from '../../../src/hub/role-catalog.js';
 /**
  * Read-path cache protocol tests:
  * structural, readFile-counting assertions through a counting fs mock — the
@@ -17,6 +18,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 
@@ -24,6 +26,9 @@ import path from "node:path";
 // (record-file reads by name pattern; meta reads separately; controllable
 // write gates for the concurrency tests). Real fs still backs everything.
 const fsm = vi.hoisted(() => ({
+  blobGate: undefined as undefined | (() => Promise<void>),
+  blobReads: 0,
+  blobProbes: 0,
   recordReads: 0,
   metaReads: 0,
   workspaceReads: 0,
@@ -35,6 +40,19 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
   return {
     ...actual,
+    open: (async (...args: Parameters<typeof actual.open>) => {
+      const file = await actual.open(...args);
+      if (String(args[0]).includes('workflow-snapshots')) {
+        fsm.blobProbes++;
+        const read = file.readFile.bind(file);
+        file.readFile = (async (...rest: Parameters<typeof read>) => {
+          fsm.blobReads++;
+          await fsm.blobGate?.();
+          return read(...rest);
+        }) as typeof file.readFile;
+      }
+      return file;
+    }) as typeof actual.open,
     readFile: (async (p: unknown, ...rest: unknown[]) => {
       const s = String(p);
       // record files only: v<digits>.<type>.json — NOT .recovered/.tmp/meta
@@ -53,6 +71,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   };
 });
 
+import { RequestMetrics } from "../../../src/hub/request-metrics.js";
 import { Store } from "../../../src/hub/store.js";
 import type { ContextRecord } from "../../../src/protocol/types.js";
 
@@ -64,6 +83,9 @@ let root: string;
 beforeEach(() => {
   tmp = mkdtempSync(path.join(os.tmpdir(), "tut-store-cache-"));
   root = path.join(tmp, ".context-hub");
+  fsm.blobGate = undefined;
+  fsm.blobReads = 0;
+  fsm.blobProbes = 0;
   fsm.recordReads = 0;
   fsm.metaReads = 0;
   fsm.workspaceReads = 0;
@@ -411,6 +433,7 @@ describe("cache protocol boundaries (pinned, by design)", () => {
     // the new table: direct starts implementing, code_changes → reviewing.
     writeFileSync(path.join(root, "tasks", "flow-swap", "meta.json"), "{ broken", "utf8");
     await store.repairMeta("flow-swap", { flow: "direct" });
+    await store.freezeExisting();
     const after = await store.listTasks();
     expect(after[0]!.status).toBe("reviewing"); // direct table through the SAME records
     expect(after[0]!.needs_attention).toBe(false);
@@ -428,7 +451,7 @@ describe("per-task mutation queues", () => {
     writeFileSync(snapshot, readFileSync(original));
     writeFileSync(original, "{ broken record");
     const meta = path.join(root, "tasks", "mixed-lane", "meta.json");
-    writeFileSync(meta, "{ broken meta");
+    writeFileSync(meta, JSON.stringify({ ...JSON.parse(readFileSync(meta, "utf8")), version: -1 }));
 
     const gate = deferred();
     const gatedTemp = `${meta}.${process.pid}.tmp`;
@@ -550,4 +573,339 @@ describe('lint cache continuity', () => {
       expect(fsm.recordReads).toBe(0);
     }
   });
+});
+
+describe('publication_options read consistency', () => {
+  it('uses the full observed log for empty/inclusive increments in cold and warm stores, without extra reads/writes', async () => {
+    const { FOLD_MACHINE: legacyMachine, publicationOptions } = await import('../../../src/hub/publication-protocol.js');
+    const FOLD_MACHINE = { ...legacyMachine, rules: legacyMachine.rules.map(r => r.id === 'approve' ? { ...r, to: 'closed' } : r) };
+    const store = new Store(root);
+    for (const flow of ['full', 'direct', 'solo', 'design'] as const) {
+      const { task_id } = await store.createTask({ title: `options-${flow}`, description: 'd', creator: 't', role: 'human', flow });
+      const initial = await store.readTask(task_id);
+      expect(initial.publication_options).toEqual(publicationOptions(FOLD_MACHINE, { flow, status: initial.status! }));
+      await store.append(task_id, { role: flow === 'full' || flow === 'design' ? 'architect' : 'executor',
+        content_type: flow === 'full' || flow === 'design' ? 'design' : 'code_changes', payload });
+      const full = await store.readTask(task_id);
+      expect(full.status).not.toBe(initial.status);
+      for (const reader of [store, new Store(root)]) for (const since of [1, 2, 999]) {
+        const result = await reader.readTask(task_id, since);
+        expect(result.publication_options).toEqual(full.publication_options);
+        expect(result.publication_guidance).toEqual(full.publication_guidance);
+        expect(result.publication_guidance?.basis_version).toBe(1);
+        expect(result.publication_options).toEqual(publicationOptions(FOLD_MACHINE, { flow, status: result.status! }));
+      }
+      fsm.recordReads = 0; fsm.writeFileHits.length = 0;
+      expect((await store.readTask(task_id, 999)).versions).toEqual([]);
+      expect(fsm.recordReads).toBe(0);
+      expect(fsm.writeFileHits).toEqual([]);
+      await store.append(task_id, { role: 'human', content_type: 'decision', payload: { ...payload, decision: 'close' } });
+      expect((await store.readTask(task_id, 999)).publication_options).toEqual(publicationOptions(FOLD_MACHINE, { flow, status: 'closed' }));
+    }
+    await store.append('project', { role: 'human', content_type: 'note', payload });
+    expect(await store.readTask('project')).not.toHaveProperty('publication_options');
+  });
+
+  it('pairs status and options with one observed filename set during a coordinated concurrent append', async () => {
+    const { FOLD_MACHINE: legacyMachine, publicationOptions } = await import('../../../src/hub/publication-protocol.js');
+    const FOLD_MACHINE = { ...legacyMachine, rules: legacyMachine.rules.map(r => r.id === 'approve' ? { ...r, to: 'closed' } : r) };
+    const store = new Store(root);
+    const { task_id } = await store.createTask({ title: 'concurrent-options', description: 'd', creator: 't', role: 'human', flow: 'direct' });
+    await store.readTask(task_id);
+    const io = (store as unknown as { io: { taskDirNames(id: string): Promise<string[]> } }).io;
+    const original = io.taskDirNames.bind(io);
+    const observed = deferred(), release = deferred();
+    let held = false;
+    const spy = vi.spyOn(io, 'taskDirNames').mockImplementation(async id => {
+      const names = await original(id);
+      if (id === task_id && !held) { held = true; observed.resolve(); await release.promise; }
+      return names;
+    });
+    const reading = store.readTask(task_id, 999);
+    await observed.promise;
+    try {
+      await new Store(root).append(task_id, { role: 'executor', content_type: 'code_changes', payload });
+    } finally { release.resolve(); }
+    const before = await reading; spy.mockRestore();
+    expect(before.status).toBe('implementing');
+    expect(before.publication_guidance?.basis_version).toBe(0);
+    expect(before.publication_options).toEqual(publicationOptions(FOLD_MACHINE, { flow: 'direct', status: 'implementing' }));
+    const after = await store.readTask(task_id, 999);
+    expect(after.status).toBe('reviewing');
+    expect(after.publication_guidance?.basis_version).toBe(1);
+    expect(after.publication_options).toEqual(publicationOptions(FOLD_MACHINE, { flow: 'direct', status: 'reviewing' }));
+  });
+
+  it('normalizes legacy missing flow and ignores stale meta status', async () => {
+    const { FOLD_MACHINE: legacyMachine, publicationOptions } = await import('../../../src/hub/publication-protocol.js');
+    const FOLD_MACHINE = { ...legacyMachine, rules: legacyMachine.rules.map(r => r.id === 'approve' ? { ...r, to: 'closed' } : r) };
+    const store = new Store(root);
+    const { task_id } = await store.createTask({ title: 'legacy-options', description: 'd', creator: 't', role: 'human' });
+    const file = path.join(root, 'tasks', task_id, 'meta.json');
+    const meta = JSON.parse(readFileSync(file, 'utf8'));
+    delete meta.flow; meta.status = 'closed';
+    writeFileSync(file, JSON.stringify(meta)); // isolated damaged/legacy fixture only
+    const read = await store.readTask(task_id, 999);
+    expect(read).toMatchObject({ status: 'designing', flow: 'full', publication_options: publicationOptions(FOLD_MACHINE, { status: 'designing' }) });
+    expect(read.publication_guidance?.basis_version).toBe(0);
+    expect(read.publication_guidance?.by_role.architect?.actions.some(a => a.phase === 'initial')).toBe(true);
+  });
+});
+
+describe('publication guidance cache continuity', () => {
+  it('retains full response obligations across independent writers, empty increments and output mutation', async () => {
+    const writer = new Store(root), reader = new Store(root);
+    const { task_id } = await writer.createTask({ title: 'relation-cache', description: 'd', creator: 't', role: 'human', flow: 'full' });
+    const records: import('../../../src/hub/store.js').AppendInput[] = [
+      { role: 'architect', content_type: 'design', payload },
+      { role: 'executor', content_type: 'code_changes', payload },
+      { role: 'reviewer', content_type: 'review', payload: { ...payload, verdict: 'fail_design', ref_version: 2 } },
+      { role: 'architect', content_type: 'design', payload: { ...payload, ref_version: 3 } },
+      { role: 'executor', content_type: 'revision', payload: { ...payload, ref_version: 3 } },
+    ];
+    for (let i = 0; i < records.length; i++) {
+      await writer.append(task_id, records[i]!);
+      fsm.recordReads = 0;
+      const increment = await reader.readTask(task_id, 999);
+      expect(fsm.recordReads).toBe(1);
+      const cold = await new Store(root).readTask(task_id, 999);
+      expect(increment.publication_guidance).toEqual(cold.publication_guidance);
+      expect(increment.publication_guidance?.basis_version).toBe(i + 1);
+      fsm.recordReads = 0;
+      await reader.readTask(task_id, 999);
+      expect(fsm.recordReads).toBe(0);
+    }
+    const original = (await reader.readTask(task_id, 999)).publication_guidance!;
+    const changed = (await reader.readTask(task_id, 999)).publication_guidance!;
+    changed.by_role.executor!.actions.length = 0;
+    changed.field_definitions['payload.summary'] = { ...changed.field_definitions['payload.summary']!, meaning: 'polluted' };
+    expect((await reader.readTask(task_id, 999)).publication_guidance).toEqual(original);
+  });
+
+  it('invalidates recovered relations through the same recovery token as the fold', async () => {
+    const writer = new Store(root);
+    const { task_id } = await writer.createTask({ title: 'relation-recovery', description: 'd', creator: 't', role: 'human', flow: 'direct' });
+    await writer.append(task_id, { role: 'executor', content_type: 'code_changes', payload });
+    await writer.append(task_id, { role: 'reviewer', content_type: 'review', payload: { ...payload, verdict: 'fail_code', ref_version: 1 } });
+    const expected = (await writer.readTask(task_id)).publication_guidance;
+    const source = recordPath(task_id, 2, 'review');
+    const snapshot = path.join(tmp, 'trusted-record.json');
+    writeFileSync(snapshot, readFileSync(source));
+    writeFileSync(source, '{broken'); // isolated recovery fixture
+    const repair = new Store(root);
+    await expect(repair.readTask(task_id, 999)).rejects.toThrow();
+    await repair.recoverRecord(task_id, { record_file: 'v002.review.json', from_path: snapshot });
+    expect((await writer.readTask(task_id, 999)).publication_guidance).toEqual(expected);
+    expect((await repair.readTask(task_id, 999)).publication_guidance).toEqual(expected);
+    fsm.recordReads = 0;
+    await repair.readTask(task_id, 999);
+    expect(fsm.recordReads).toBe(0);
+  });
+
+  it('pairs relations with the returned fold even when the same Store advances its task cache during an await', async () => {
+    const store = new Store(root);
+    const { task_id } = await store.createTask({ title: 'same-store-observation', description: 'd', creator: 't', role: 'human', flow: 'direct' });
+    const cache = (store as unknown as { foldCache: import('../../../src/hub/store/fold-cache.js').FoldCache }).foldCache;
+    const original = cache.foldCursorFor.bind(cache);
+    const observed = deferred(), release = deferred();
+    let held = false;
+    const spy = vi.spyOn(cache, 'foldCursorFor').mockImplementation(async (...args) => {
+      const cursor = await original(...args);
+      if (!held) { held = true; observed.resolve(); await release.promise; }
+      return cursor;
+    });
+    const reading = store.readTask(task_id, 999);
+    await observed.promise;
+    try { await store.append(task_id, { role: 'executor', content_type: 'code_changes', payload }); }
+    finally { release.resolve(); }
+    const before = await reading;
+    spy.mockRestore();
+    expect(before.status).toBe('implementing');
+    expect(before.publication_guidance?.basis_version).toBe(0);
+    expect(before.publication_guidance?.by_role.executor?.actions.some(a => a.phase === 'initial')).toBe(true);
+    const after = await store.readTask(task_id, 999);
+    expect(after.status).toBe('reviewing');
+    expect(after.publication_guidance?.basis_version).toBe(1);
+  });
+
+  it('reports projection failure as unavailable without breaking append, fold or explicit publication options', async () => {
+    const relations = await import('../../../src/hub/record-relations.js');
+    const store = new Store(root);
+    const { task_id } = await store.createTask({ title: 'projection-failure', description: 'd', creator: 't', role: 'human', flow: 'direct' });
+    const spy = vi.spyOn(relations, 'projectRecordRelations').mockImplementationOnce(() => { throw new Error('controlled projection failure'); });
+    try {
+      expect(await store.append(task_id, { role: 'executor', content_type: 'code_changes', payload })).toMatchObject({ version: 1, status: 'reviewing', needs_attention: false });
+      const result = await store.readTask(task_id, 999);
+      expect(result.status).toBe('reviewing');
+      expect(result.publication_options?.reviewer!.length).toBeGreaterThan(0);
+      expect(result.publication_guidance).toMatchObject({ quality: 'unavailable', basis_version: 1, by_role: {}, diagnostics: expect.arrayContaining([expect.objectContaining({ code: 'PROJECTION_UNAVAILABLE', explanation: expect.stringContaining('controlled projection failure') })]) });
+    } finally { spy.mockRestore(); }
+    expect((await new Store(root).readTask(task_id, 999)).publication_guidance?.quality).toBe('complete');
+  });
+});
+
+it('changes the real matcher and read options under one target mutation while runtime skill bytes and hashes stay fixed', async () => {
+  const protocol = await import('../../../src/hub/publication-protocol.js');
+  const { matchFoldRuleIn } = await import('../../../src/hub/fold-rules.js');
+  const readSkills = (): Record<string, Buffer> => Object.fromEntries(['architect', 'executor', 'reviewer'].map(role =>
+    [`${role}.md`, readFileSync(roleSkillPath(role))]));
+  const skills = readSkills();
+  const hashes = (files: Record<string, Buffer>) => Object.fromEntries(['architect', 'executor', 'reviewer'].map(role =>
+    [role, createHash('sha256').update(files[`${role}.md`]!).digest('hex')]));
+  const beforeHashes = hashes(skills);
+  const store = new Store(root);
+  const { task_id } = await store.createTask({ title: 'rule-copy-read', description: 'd', creator: 't', role: 'human', flow: 'direct' });
+  const before = JSON.stringify((await store.readTask(task_id)).publication_options);
+  const stateBefore = JSON.stringify(await store.snapshotTasks());
+  const machine = structuredClone(protocol.FOLD_MACHINE);
+  Object.assign(machine.rules.find(row => row.id === 'code-review')!, { to: 'pending_approval' });
+  const probe: ContextRecord = { task_id, version: 1, timestamp: '', role: 'executor', content_type: 'code_changes', payload };
+  const position = { flow: 'direct', status: 'implementing' } as const;
+  expect(matchFoldRuleIn(protocol.FOLD_MACHINE.rules, position.status, probe, position.flow)?.to).toBe('reviewing');
+  expect(matchFoldRuleIn(machine.rules, position.status, probe, position.flow)?.to).toBe('pending_approval');
+  expect(protocol.classifyRecord(protocol.FOLD_MACHINE, position, probe).effect.next_status).toBe('reviewing');
+  expect(protocol.classifyRecord(machine, position, probe).effect.next_status).toBe('pending_approval');
+  const original = protocol.publicationOptions;
+  const spy = vi.spyOn(protocol, 'publicationOptions').mockImplementation((_production, p) => original(machine, p));
+  try {
+    const read = JSON.parse(JSON.stringify(await store.readTask(task_id, 999)));
+    expect(read.publication_options).toEqual(original(machine, { flow: 'direct', status: 'implementing' }));
+    expect(JSON.stringify(read.publication_options)).not.toBe(before);
+    expect(read.publication_options.executor.find((o: { rule_id: string }) => o.rule_id === 'code-review').effect.next_status).toBe('pending_approval');
+    // Read the runtime files after the injected read consumes the changed machine.
+    const after = readSkills();
+    for (const role of ['architect', 'executor', 'reviewer']) expect(after[`${role}.md`]!.equals(skills[`${role}.md`]!)).toBe(true);
+    expect(hashes(after)).toEqual(beforeHashes);
+    expect(JSON.stringify(await store.snapshotTasks())).toBe(stateBefore);
+  } finally { spy.mockRestore(); }
+});
+
+
+it('deduplicates cold object validation per digest, probes warm objects, and retains the record cache', async () => {
+  const writer = new Store(root);
+  const input = { description: 'scope', creator: 'test', role: 'human' };
+  const a = await writer.createTask({ ...input, title: 'a' });
+  await writer.createTask({ ...input, title: 'b' });
+  const c = await writer.createTask({ ...input, title: 'c', flow: 'solo' });
+  const reader = new Store(root);
+  fsm.blobReads = fsm.blobProbes = fsm.metaReads = fsm.recordReads = 0;
+  await reader.snapshotTasks();
+  expect([fsm.metaReads, fsm.blobReads, fsm.blobProbes, fsm.recordReads]).toEqual([3, 2, 2, 0]);
+  fsm.blobReads = fsm.blobProbes = fsm.metaReads = fsm.recordReads = 0;
+  const before = await reader.snapshotTasks();
+  expect([fsm.metaReads, fsm.blobReads, fsm.blobProbes, fsm.recordReads]).toEqual([3, 0, 2, 0]);
+  externalRecord(a.task_id, 1);
+  fsm.blobReads = fsm.blobProbes = fsm.metaReads = fsm.recordReads = 0;
+  const after = await reader.snapshotTasks();
+  expect([fsm.metaReads, fsm.blobReads, fsm.blobProbes, fsm.recordReads]).toEqual([3, 0, 2, 1]);
+  expect(after.tasks.filter(t => t.task_id !== a.task_id)).toEqual(before.tasks.filter(t => t.task_id !== a.task_id));
+  const object = path.join(root, 'workflow-snapshots', 'sha256', `${a.workflow_digest}.json`);
+  const original = readFileSync(object);
+  writeFileSync(object, '{broken');
+  fsm.blobReads = fsm.blobProbes = 0;
+  const damaged = await reader.snapshotTasks();
+  expect(damaged.degraded).toEqual(['a', 'b']);
+  expect(damaged.tasks.map(t => t.task_id)).toEqual([c.task_id]);
+  expect([fsm.blobReads, fsm.blobProbes]).toEqual([1, 2]);
+  writeFileSync(object, original);
+  expect((await reader.snapshotTasks()).degraded).toEqual([]);
+});
+
+
+it('accounts exact cold/warm read bytes, shared digests and malformed blobs per request', async () => {
+  const writer = new Store(root);
+  const input = { description: 'scope', creator: 'test', role: 'human' };
+  const a = await writer.createTask({ ...input, title: 'a' });
+  await writer.createTask({ ...input, title: 'b' });
+  externalRecord(a.task_id, 1);
+  const reader = new Store(root);
+  fsm.metaReads = fsm.blobReads = fsm.recordReads = 0;
+  const ordinary = await new Store(root).snapshotTaskState();
+  const ordinaryReads = [fsm.metaReads, fsm.blobReads, fsm.recordReads];
+  fsm.metaReads = fsm.blobReads = fsm.recordReads = 0;
+  const cold = new RequestMetrics();
+  expect(await reader.snapshotTaskState(cold)).toEqual(ordinary);
+  expect([fsm.metaReads, fsm.blobReads, fsm.recordReads]).toEqual(ordinaryReads);
+  const metaBytes = ['a', 'b'].reduce((n, id) => n + readFileSync(path.join(root, 'tasks', id, 'meta.json')).length, 0);
+  const object = path.join(root, 'workflow-snapshots', 'sha256', `${a.workflow_digest}.json`);
+  expect(cold.values).toMatchObject({ tasks_discovered: 2, project_discovered: 0,
+    ref_tasks: 2, inline_tasks: 0, distinct_workflow_digests: 1, task_dir_scans: 2,
+    meta_files_read: 2, meta_bytes_read: metaBytes, snapshot_files_read: 1,
+    snapshot_bytes_read: readFileSync(object).length, record_files_read: 1,
+    record_bytes_read: readFileSync(recordPath('a', 1)).length, snapshot_cache_hits: 1 });
+  const warm = new RequestMetrics();
+  await reader.snapshotTaskState(warm);
+  expect(warm.values).toMatchObject({ meta_files_read: 2, meta_bytes_read: metaBytes,
+    snapshot_files_read: 0, snapshot_bytes_read: 0, record_files_read: 0, record_bytes_read: 0, snapshot_cache_hits: 2 });
+  writeFileSync(object, Buffer.from([0xff, 0xfe]));
+  const broken = new RequestMetrics();
+  expect((await reader.snapshotTaskState(broken)).degraded).toEqual(['a', 'b']);
+  expect(broken.values).toMatchObject({ tasks_discovered: 2, ref_tasks: 2,
+    snapshot_files_read: 1, snapshot_bytes_read: 2, snapshot_cache_hits: 1 });
+});
+
+it('attributes an in-flight shared blob to its physical reader without counting concurrent writes', async () => {
+  const writer = new Store(root);
+  await writer.createTask({ title: 'a', description: 'scope', creator: 'test', role: 'human' });
+  const reader = new Store(root);
+  const gate = deferred(), entered = deferred();
+  fsm.blobGate = () => { entered.resolve(); return gate.promise; };
+  const a = new RequestMetrics(), b = new RequestMetrics();
+  const first = reader.snapshotTaskState(a);
+  await entered.promise;
+  const second = reader.snapshotTaskState(b);
+  try {
+    await vi.waitFor(() => expect(b.values.snapshot_cache_hits).toBe(1));
+    // Same Store, no RequestMetrics: this append's meta/record reads cannot leak.
+    const append = reader.append('a', { role: 'human', content_type: 'note', payload });
+    gate.resolve();
+    await Promise.all([first, second, append]);
+    expect(a.values.snapshot_files_read).toBe(1);
+    expect(b.values.snapshot_files_read).toBe(0);
+    expect(a.values.snapshot_bytes_read).toBeGreaterThan(0);
+    expect(b.values.snapshot_bytes_read).toBe(0);
+    expect(a.values.meta_files_read).toBe(1);
+    expect(b.values.meta_files_read).toBe(1);
+  } finally { gate.resolve(); await Promise.allSettled([first, second]); }
+});
+
+it('counts malformed metadata, recovery material and prune audit bytes without extra reads', async () => {
+  const writer = new Store(root);
+  await writer.createTask({ title: 'a', description: 'scope', creator: 'test', role: 'human' });
+  externalRecord('a', 1);
+  const original = recordPath('a', 1);
+  const trusted = path.join(tmp, 'trusted.json');
+  writeFileSync(trusted, readFileSync(original));
+  writeFileSync(original, 'broken');
+  await writer.recoverRecord('a', { record_file: 'v001.note.json', from_path: trusted });
+  await writer.createTask({ title: 'bad', description: 'scope', creator: 'test', role: 'human' });
+  writeFileSync(path.join(root, 'tasks', 'bad', 'meta.json'), Buffer.from([0xff]));
+  const audit = '{"task_id":"gone","prune_id":"audit"}\n';
+  writeFileSync(path.join(root, 'tasks', '.pruned.jsonl'), audit);
+  const metrics = new RequestMetrics();
+  const result = await new Store(root).snapshotTaskState(metrics);
+  expect(result.degraded).toEqual(['bad']);
+  expect(result.tasks.map(t => t.task_id)).toEqual(['a']);
+  const recovery = readFileSync(path.join(root, 'tasks', 'a', 'recovery.jsonl'));
+  const copyName = JSON.parse(recovery.toString().trim()).recovered_file;
+  expect(metrics.values).toMatchObject({ tasks_discovered: 2, meta_files_read: 2,
+    record_files_read: 1, record_bytes_read: 6, audit_bytes_read: Buffer.byteLength(audit),
+    recovery_bytes_read: recovery.length + readFileSync(path.join(root, 'tasks', 'a', copyName)).length });
+});
+
+
+it('counts inline and ref carriers in a mixed tree, including missing metadata discovery', async () => {
+  const writer = new Store(root);
+  const input = { description: 'scope', creator: 'test', role: 'human' };
+  await writer.createTask({ ...input, title: 'inline' });
+  await writer.relocateSnapshots({ to: 'inline', task_id: 'inline' });
+  await writer.createTask({ ...input, title: 'ref' });
+  await writer.createTask({ ...input, title: 'missing' });
+  // Test-only damage to a disposable fixture; no production records touched.
+  const { unlinkSync } = await import('node:fs');
+  unlinkSync(path.join(root, 'tasks', 'missing', 'meta.json'));
+  const metrics = new RequestMetrics();
+  expect((await new Store(root).snapshotTaskState(metrics)).degraded).toEqual(['missing']);
+  expect(metrics.values).toMatchObject({ tasks_discovered: 3, inline_tasks: 1, ref_tasks: 1,
+    distinct_workflow_digests: 1, meta_files_read: 2, snapshot_files_read: 1, task_dir_scans: 2 });
 });

@@ -25,7 +25,7 @@ async function checkAgents(
     details: [],
   };
   const statuses: DoctorStatus[] = [];
-  // One probe per distinct command word — architect/reviewer often share codex.
+  // One probe per distinct command word — multiple roles often share one agent.
   const probes = new Map<string, AgentProbe>();
   for (const role of [...declaredRoles].sort()) {
     let command: ReturnType<typeof normalizeRouteCommand>;

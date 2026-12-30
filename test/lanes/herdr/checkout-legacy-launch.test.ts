@@ -1,3 +1,4 @@
+import { fixtureExecFile } from '../../helpers/launch-hub.js';
 import { agentFixture } from '../../rig-fixtures.js';
 /**
  * Routing-gap combination coverage: the create face and
@@ -21,11 +22,13 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 
-import { hubCreate } from "../../../src/hub/hub-client.js";
-import { startServer, type RunningServer } from "../../../src/hub/server.js";
-import { rigLabel } from "../../../src/hub/rig-identity.js";
+import { hubCreate } from "../../../src/core/hub-client.js";
+import { Store } from "../../../src/hub/store.js";
+import { createRequestHandler } from "../../../src/app/http.js";
+import { startServer, type RunningServer } from "../../../src/app/server.js";
+import { rigLabel } from "../../../src/core/rig/identity.js";
 
-const execLaunch = promisify(execFile);
+const execLaunch = fixtureExecFile;
 const runLaunch=(file:string,args:readonly string[],options:import('node:child_process').ExecFileOptions={})=>execLaunch(file,args,{cwd:CHAIN_ROOT,...options,encoding:'utf8'});
 const DIST_CLI = path.resolve(import.meta.dirname, "../../../dist/cli.js");
 const FIXTURE_BIN = path.resolve(import.meta.dirname, "../../bin");
@@ -112,7 +115,7 @@ describe("combination: create with a worktree path → legacy positional launch 
               agent_status: "idle",
             }, {
               pane_id: "w1:old-worker",
-              label: rigLabel(`${taskId}.executor`, ANCHOR_CWD),
+              label: rigLabel(`${taskId}.executor`, workspace),
               workspace_id: "w1", cwd: worktree, tab_id: "w1:old", agent_status: "idle",
             }]),
             GIT_ALLOW_PROTOCOL: "file",
@@ -178,6 +181,14 @@ async function stubHub(
   };
 }
 
+async function workflowHub(cast:Record<string,import('../../../src/protocol/types.js').AgentRoute>) {
+ const store=new Store(path.join(tempRoot('tut-cast-hub-'),'.context-hub'));
+ await store.createTask({title:'cast-task',description:'legacy frozen cast fixture',creator:'test',role:'human',flow:'direct',cast});
+ const handler=createRequestHandler({store,root:path.join(ANCHOR_CWD,'.context-hub')});
+ const server=createServer(handler);await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
+ return {url:`http://127.0.0.1:${(server.address() as {port:number}).port}`,close:async()=>{await Promise.allSettled([...handler.transports].map(t=>t.close()));await new Promise<void>(resolve=>server.close(()=>resolve()));}};
+}
+
 /** Review follow-up: an unreadable hub must degrade loudly, and a
  *  200 that does not know the task must refuse — neither may silently plan a
  *  current-checkout round, which would reopen the worktree isolation breach. */
@@ -214,10 +225,7 @@ describe("legacy door: /state metadata failure modes", () => {
 
   it.each([false, true])("positional launch uses task cast unless an explicit agent is supplied (%s)", async explicit => {
     const castArgs = ["-m", "cast-model", "-c", "model_reasoning_effort=high"];
-    const hub = await stubHub((_req, res) => {
-      res.setHeader("content-type", "application/json");
-      res.end(JSON.stringify({ tasks: [{ task_id: "cast-task", cast: { executor: { agent: "codex", args: castArgs } } }] }));
-    });
+    const hub = await workflowHub({executor:{agent:'codex',args:castArgs}});
     const log = path.join(tempRoot("tut-cast-priority-"), "herdr.log");
     try {
       const env = launchEnv(hub.url, log);
@@ -242,43 +250,18 @@ describe("legacy door: /state metadata failure modes", () => {
     }
   });
 
-  it("degrades LOUDLY on a non-2xx /state: one stderr line (URL + status), door stays open on current", { timeout: 30000 }, async () => {
-    const hub = await stubHub((_req, res) => {
-      res.statusCode = 503;
-      res.end("unavailable");
-    });
-    const log = path.join(os.tmpdir(), `tut-combo-503-${process.pid}-${Math.random().toString(36).slice(2)}.log`);
-    rmSync(log, { force: true });
+  it("refuses an unreadable workflow identity before any pane mutation", async () => {
+    const hub=await stubHub((_req,res)=>{res.statusCode=503;res.end('unavailable');});
+    const log=path.join(tempRoot('tut-cast-unreadable-'),'herdr.log');
     try {
-      const r = await runLaunch(process.execPath, [DIST_CLI, "launch", "legacy-door-degrade", "executor"], {
-        cwd: ANCHOR_CWD, env: launchEnv(hub.url, log),
-      });
-      // execFile resolving already proves exit 0: the compatibility door
-      // stays open on the documented degradation path.
-      // It must never be silent: exactly one stderr note naming URL and status.
-      const notes = r.stderr.match(/launch: hub state unreadable at .*\n/gu) ?? [];
-      expect(notes).toHaveLength(1);
-      expect(notes[0]).toContain(hub.url);
-      expect(notes[0]).toContain("HTTP 503");
-      expect(notes[0]).toContain("using current checkout");
-
-      // The degraded round visibly ran on the CURRENT checkout (anchor cwd).
-      const lines = readFileSync(log, "utf8").split("\n").filter((line) => line.length > 0);
-      expect(lines.some((line) => line.startsWith("tab create "))).toBe(true);
-      const runLine = lines.find((line) => line.startsWith("pane run "));
-      expect(runLine).toBeDefined();
-      expect(runLine).toContain(`cd -- '${ANCHOR_CWD}'`);
-    } finally {
-      await hub.close().catch(() => undefined);
-      rmSync(log, { force: true });
-    }
+      await expect(runLaunch(process.execPath,[DIST_CLI,'launch','legacy-door-degrade','executor'],{cwd:ANCHOR_CWD,env:launchEnv(hub.url,log)})).rejects.toThrow(/workflow identity unavailable.*HTTP 503/);
+      const lines=existsSync(log)?readFileSync(log,'utf8').split('\n'):[];
+      expect(lines.some(line=>MUTATION_PREFIXES.some(prefix=>line.startsWith(prefix)))).toBe(false);
+    }finally{await hub.close();}
   });
 
   it.each([false, true])("refuses a missing cast agent before mutations (existing pane: %s)", async (existingPane) => {
-    const hub = await stubHub((_req, res) => {
-      res.setHeader("content-type", "application/json");
-      res.end(JSON.stringify({ tasks: [{ task_id: "cast-task", cast: { executor: "no-such-cast-agent-x" } }] }));
-    });
+    const hub = await workflowHub({executor:'no-such-cast-agent-x'});
     const log = path.join(tempRoot("tut-cast-refusal-"), "herdr.log");
     try {
       const env = launchEnv(hub.url, log);
@@ -305,7 +288,7 @@ describe("legacy door: /state metadata failure modes", () => {
   it("refuses a 200 /state that does not know the task: non-zero exit, zero Herdr mutations", { timeout: 30000 }, async () => {
     const hub = await stubHub((_req, res) => {
       res.setHeader("content-type", "application/json");
-      res.end(JSON.stringify({ tasks: [{ task_id: "some-other-task" }] }));
+      res.end(JSON.stringify({ workflow_protocol_version:1, tasks: [{ task_id: "some-other-task" }] }));
     });
     const log = path.join(os.tmpdir(), `tut-combo-missing-${process.pid}-${Math.random().toString(36).slice(2)}.log`);
     rmSync(log, { force: true });

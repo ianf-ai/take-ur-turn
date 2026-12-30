@@ -1,3 +1,6 @@
+import { hubRead } from '../../core/hub-client.js';
+import { assertWorkflowProtocol, checkedWorkflow } from '../../protocol/workflow-consumption.js';
+import { prepareWorkflowLaunch, workflowPrompt, verifyWorkflowLaunch } from '../../core/launcher/frozen-workflow.js';
 import { readConfig, autoSectionOf } from '../../core/common/config.js';
 /**
  * POSIX-compatible launcher execution used by the internal `launch` entry.
@@ -8,8 +11,8 @@ import { readConfig, autoSectionOf } from '../../core/common/config.js';
  * a .sh file.
  */
 
-import { rigLabel, rigEnvironment } from "../../hub/rig-identity.js";
-import { canonicalRoot, resolveRigRoot, resolveLegacyLaunchHubUrl } from "../../hub/rig-discovery.js";
+import { rigLabel, rigEnvironment } from "../../core/rig/identity.js";
+import { canonicalRoot, resolveRigRoot, resolveLegacyLaunchHubUrl } from "../../core/rig/discovery.js";
 import { buildLaunchInvocation } from "../../protocol/launch-codec.js";
 import { explicitRouteFromValues, targetDigest } from "../../protocol/launch-policy.js";
 import {
@@ -61,7 +64,6 @@ import type {
 } from "../../protocol/types.js";
 import type { LaunchEntry } from "../../core/launcher/entry-parse.js";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import type { HerdrPane } from "./legacy-herdr-client.js";
 import type { LaunchAnchor } from "../../protocol/types.js";
 
@@ -155,7 +157,7 @@ async function routeForRequest(
     request.role,
     cast,
     ...(workspaceSnapshot !== undefined
-      ? [{ workspaceSnapshot }]
+      ? [{ workspaceSnapshot, ...(taskMetadata?.workflow_snapshot ? { workflowSnapshot: taskMetadata.workflow_snapshot } : {}) }]
       : context !== undefined && !context.routingRoot.startsWith("<")
         ? [{ projectRoot: context.routingRoot }]
       : process.env.TUT_PROJECT_ROOT !== undefined && process.env.TUT_PROJECT_ROOT.length > 0
@@ -165,7 +167,7 @@ async function routeForRequest(
   return { route: normalizeAgentRoute(resolved.route), source: resolved.source };
 }
 
-interface TaskLaunchMetadata {
+interface TaskLaunchMetadata extends importTaskView {
   cast?: Record<string, AgentRoute>;
   checkout?: CheckoutRoute;
 }
@@ -174,6 +176,7 @@ interface TaskLaunchMetadata {
  *  failure modes kept apart: an unreadable hub degrades (documented compat
  *  policy — loudly, see buildLegacyInvocation), while a 200 that does not
  *  know the task must never be read as "current checkout / default lineup". */
+type importTaskView = import("../../protocol/workflow-consumption.js").WorkflowTaskView;
 type TaskMetadataOutcome =
   | { kind: "ok"; metadata: TaskLaunchMetadata }
   | { kind: "hub-unreadable"; detail: string }
@@ -190,7 +193,7 @@ export async function taskLaunchMetadata(taskId: string, hubUrl: string, rigRoot
   if (!response.ok) {
     return { kind: "hub-unreadable", detail: `HTTP ${response.status}` };
   }
-  let state: { hub_root?: unknown; tasks?: Array<{ task_id: string; cast?: Record<string, AgentRoute>; checkout?: CheckoutRoute }> };
+  let state: { workflow_protocol_version?: unknown; hub_root?: unknown; tasks?: Array<importTaskView & { task_id: string; cast?: Record<string, AgentRoute>; checkout?: CheckoutRoute }> };
   try {
     state = (await response.json()) as typeof state;
   } catch (error) {
@@ -207,11 +210,14 @@ export async function taskLaunchMetadata(taskId: string, hubUrl: string, rigRoot
       return { kind: "hub-foreign", detail: `hub at ${hubUrl} serves ${served}, expected ${canonicalRoot(rigRoot)}` };
     }
   }
+  assertWorkflowProtocol(state);
   const task = state.tasks?.find((entry) => entry.task_id === taskId);
   if (task === undefined) return { kind: "task-missing" };
   return {
     kind: "ok",
     metadata: {
+      ...task,
+      workflow_snapshot: (await hubRead(hubUrl, taskId)).workflow_snapshot!,
       ...(task.cast !== undefined ? { cast: task.cast } : {}),
       ...(task.checkout !== undefined ? { checkout: task.checkout } : {}),
     },
@@ -230,10 +236,6 @@ async function agentOnPath(agent: string): Promise<boolean> {
   }
 }
 
-function promptFor(role: string, taskId: string): string {
-  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..", "skills");
-  return `轮到你了（role: ${role}）：请用 Context Hub 读取任务 ${taskId} 的完整上下文（context.read），按你的 role skill（${path.join(root, `${role}.md`)}）开始本轮工作，完成后发布相应记录（context.publish）。`;
-}
 
 async function buildLegacyInvocation(request: LaunchRequest, invocation?: LaunchInvocation): Promise<LaunchInvocation> {
   if (invocation !== undefined) return invocation;
@@ -261,16 +263,10 @@ async function buildLegacyInvocation(request: LaunchRequest, invocation?: Launch
       `hub ownership mismatch — ${outcome.detail} — refusing to plan a round for task '${request.task_id}'`,
     );
   }
-  if (outcome.kind === "hub-unreadable") {
-    // Documented compat degradation: the legacy door
-    // stays open when the hub is down/unreadable, but never silently —
-    // one stderr line names the URL and the reason before current/default
-    // is assumed.
-    process.stderr.write(
-      `launch: hub state unreadable at ${hubUrl} (${outcome.detail}) — task checkout/cast not applied, using current checkout and default lineup\n`,
-    );
-  }
+  if (outcome.kind === "hub-unreadable") throw new Error(`workflow identity unavailable at ${hubUrl}: ${outcome.detail}`);
   const metadata = outcome.kind === "ok" ? outcome.metadata : undefined;
+  if (!metadata) throw new Error("task workflow metadata unavailable");
+  checkedWorkflow(metadata);
   const context = await resolveExecutionContext({
     caller_cwd: process.cwd(),
     env: environment,
@@ -303,15 +299,17 @@ async function buildLegacyInvocation(request: LaunchRequest, invocation?: Launch
   // proved at birth per the legacy compat error path); Windows resolves its
   // structured target here, before any marker/tab mutation.
   const plan: PlatformExecutionPlan = await planForPlatform(route.route, { environment });
+  const workflow = await prepareWorkflowLaunch(metadata, request.role, context.hubRoot);
   return buildLaunchInvocation({
     request,
+    workflow,
     base_version: 0,
     hub_url: hubUrl,
     route: route.route,
     route_source: route.source,
     context,
     naming,
-    prompt: promptFor(request.role, request.task_id),
+    prompt: workflowPrompt(request.task_id, request.role, workflow),
     ...(plan.platform === "posix"
       ? { posix_direct: plan.posix_direct }
       : { resolved_target: plan.resolved_target, effective_agent: plan.effective_agent }),
@@ -376,6 +374,7 @@ async function runCompatLaunchImpl(entry: LaunchEntry): Promise<number> {
     return 1;
   }
   const invocation = await buildLegacyInvocation(entry.request, entry.invocation);
+  await verifyWorkflowLaunch(invocation.hub_url, invocation.task_id, invocation.role, invocation.workflow);
   let rendered: RenderedPaneCommand;
   try {
     rendered = renderInvocationPaneCommand(invocation, dialect);
@@ -472,7 +471,7 @@ async function runDeliveredRound(
   // required for isolated worktrees, including panes born before this policy.
   const isolatedWorktree = worktreeGitEnvironment(invocation.context).GIT_ALLOW_PROTOCOL === "";
   if (isolatedWorktree) process.stderr.write("launch: worktree Git transport isolation requires a new worker process; same-role pane continuation disabled\n");
-  const continuitySetting = isolatedWorktree ? "" : process.env.TUT_CONTINUITY_ROLES;
+  const continuitySetting = isolatedWorktree ? "" : process.env.TUT_CONTINUITY_ROLES ?? invocation.workflow?.continuity_roles.join(" ");
   const lifecycle = await runRoundLifecycle({
     invocation,
     client: lifecycleClient,

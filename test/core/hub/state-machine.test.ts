@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { derive, foldOntoCursor, initialCursor } from "../../../src/hub/state-machine.js";
+import { matchFoldRule, INITIAL_STATUS, WAITING_FOR_BASE } from "../../../src/hub/fold-rules.js";
 import { foldWithLint } from "../../../src/hub/record-lint.js";
 import type { ContextRecord, DerivedState, Flow } from "../../../src/protocol/types.js";
 
@@ -381,12 +382,40 @@ describe("revision after fail_design rework", () => {
   );
 
   it.each(["designing", "implementing", "reviewing", "revising", "pending_approval", "approved"] as const)(
-    "keeps solo revision out of table in %s", (status) => {
+    "solo revision in %s follows only the implementing delivery row", (status) => {
       expect(foldOntoCursor({ status, prevVersion: 0, warnings: [] }, [record(1, "revision")], "solo"))
-        .toStrictEqual({ status, prevVersion: 1, waiting_for: "human", needs_attention: true,
-          warnings: [{ version: 1, code: "OUT_OF_TABLE" }] });
+        .toStrictEqual(status === "implementing"
+          ? { status: "pending_approval", prevVersion: 1, waiting_for: "human", needs_attention: false, warnings: [] }
+          : { status, prevVersion: 1, waiting_for: "human", needs_attention: true,
+            warnings: [{ version: 1, code: "OUT_OF_TABLE" }] });
     },
   );
+
+  it("solo reject/revision rounds preserve human gates and incremental lint projections", () => {
+    const records = [record(1, "code_changes"), record(2, "decision", { decision: "reject" }),
+      record(3, "revision", { ref_version: 2 }), record(4, "decision", { decision: "reject" }),
+      record(5, "revision", { ref_version: 4 }), record(6, "decision", { decision: "approve" })];
+    const statuses = ["implementing", "pending_approval", "implementing", "pending_approval", "implementing", "pending_approval", "approved"];
+    for (let n = 0; n <= records.length; n++) {
+      const prefix = records.slice(0, n);
+      expect(derive("design-rework", prefix, "solo")).toStrictEqual({ status: statuses[n],
+        waiting_for: n % 2 === 0 && n < 6 ? "agent:executor" : "human", needs_attention: false, warnings: [] });
+      const linted = foldWithLint(initialCursor("solo"), prefix, "solo", "## 验收场景\n1. solo revision");
+      expect(linted.round_count).toBe(Math.ceil(Math.min(n, 5) / 2));
+      expect(linted.pending_since).toBe(n % 2 === 1 ? records[n - 1]!.timestamp : null);
+      expect(linted.warnings).toStrictEqual([]);
+      for (let split = 0; split <= n; split++) {
+        const head = foldWithLint(initialCursor("solo"), prefix.slice(0, split), "solo", "## 验收场景\n1. solo revision");
+        expect(foldWithLint(structuredClone(head), prefix.slice(split), "solo", "## 验收场景\n1. solo revision")).toStrictEqual(linted);
+      }
+    }
+  });
+
+  it("solo first revision also matches the history-free implementing row", () => {
+    expect(derive("design-rework", [record(1, "revision")], "solo")).toStrictEqual({
+      status: "pending_approval", waiting_for: "human", needs_attention: false, warnings: [],
+    });
+  });
 
   it("preserves closed absorption for solo revision", () => {
     expect(foldOntoCursor({ status: "closed", prevVersion: 0, warnings: [] }, [record(1, "revision")], "solo"))
@@ -433,7 +462,7 @@ describe("foldOntoCursor: incremental fold", () => {
     };
     const pick = <T>(items: readonly T[]): T => items[Math.floor(rand() * items.length)]!;
     const contentTypes = ["design", "code_changes", "review", "revision", "decision", "note", "mystery"] as const;
-    const flows: Flow[] = ["full", "direct", "solo"];
+    const flows: Flow[] = ["full", "direct", "solo", "design"];
     const decisions = ["approve", "reject", "close"] as const;
     const verdicts = ["pass", "fail_code", "fail_design", "blocked_external", "nonsense"] as const;
 
@@ -487,4 +516,113 @@ describe("foldOntoCursor: incremental fold", () => {
     expect(out.warnings).not.toBe(cursor.warnings);
     expect(cursor.warnings).toStrictEqual(warningsBefore);
   });
+});
+
+describe("design flow: plan review and human adoption", () => {
+  const spec = "## 验收场景\n1. plan is feasible";
+  function record(version: number, content_type: string, payload: Partial<ContextRecord["payload"]> = {}, role?: string): ContextRecord {
+    return { task_id: "plan", version, content_type,
+      role: role ?? (content_type === "design" ? "architect" : content_type === "review" ? "reviewer" : "human"),
+      timestamp: `2026-11-27T07:${String(version).padStart(2, "0")}:00Z`,
+      payload: { summary: content_type, body: "## 超出规格的改动\n无", ...payload } };
+  }
+  const review = (version: number, verdict: string, ref_version: number) => record(version, "review", {
+    verdict: verdict as NonNullable<ContextRecord["payload"]["verdict"]>, ref_version,
+    exit_conditions: [{ id: 1, verdict: "满足", evidence: "inspected plan feasibility" }],
+  });
+  const prefixes = [
+    [],
+    [record(1, "design")],
+    [record(1, "design"), review(2, "pass", 1)],
+    [record(1, "design"), review(2, "pass", 1), record(3, "decision", { decision: "approve" })],
+    [record(1, "decision", { decision: "close" })],
+  ];
+
+  it("starts with the architect and replays both rejection loops through reviewer to adoption", () => {
+    const records = [record(1, "design"), review(2, "fail_design", 1),
+      record(3, "design", { ref_version: 2 }), review(4, "pass", 3),
+      record(5, "decision", { decision: "reject" }), record(6, "design", { ref_version: 5 }),
+      review(7, "pass", 6), record(8, "decision", { decision: "approve" })];
+    const statuses = ["designing", "reviewing", "designing", "reviewing", "pending_approval", "designing", "reviewing", "pending_approval", "approved"];
+    for (let n = 0; n <= records.length; n++) {
+      const state = derive("plan", records.slice(0, n), "design")!;
+      expect(state.status).toBe(statuses[n]);
+      expect(state.waiting_for).toBe(state.status === "designing" ? "agent:architect" : state.status === "reviewing" ? "agent:reviewer" : "human");
+      expect(state.warnings).toEqual([]);
+      const linted = foldWithLint(initialCursor("design"), records.slice(0, n), "design", spec);
+      expect(linted.warnings).toEqual([]); // no full-flow EXPECTED_REVISION on a new design
+      expect(linted.round_count).toBe(n >= 6 ? 3 : n >= 3 ? 2 : n >= 1 ? 1 : 0);
+      for (let split = 0; split <= n; split++) {
+        const head = foldWithLint(initialCursor("design"), records.slice(0, split), "design", spec);
+        expect(foldWithLint(structuredClone(head), records.slice(split, n), "design", spec)).toEqual(linted);
+      }
+    }
+  });
+
+  it.each(["pass", "blocked_external"])("%s awaits human adoption; reject restarts plan authoring", verdict => {
+    const records = [record(1, "design"), review(2, verdict, 1)];
+    expect(derive("plan", records, "design")).toEqual({ status: "pending_approval", waiting_for: "human", needs_attention: false, warnings: [] });
+    expect(derive("plan", [...records, record(3, "decision", { decision: "reject" })], "design")?.status).toBe("designing");
+  });
+
+  it.each(prefixes.map(sequence => [sequence]))("close is valid from every reachable state: %j", (sequence) => {
+    const closed = [...sequence, record(sequence.length + 1, "decision", { decision: "close" })];
+    expect(derive("plan", closed, "design")).toEqual({ status: "closed", waiting_for: "none", needs_attention: false, warnings: [] });
+    expect(derive("plan", [...closed, record(closed.length + 1, "design")], "design")?.status).toBe("closed");
+  });
+
+  for (const prefix of prefixes) {
+    for (const content_type of ["code_changes", "revision", "unexpected"]) {
+      it(`retains ${content_type} without advancing ${derive("plan", prefix, "design")!.status}`, () => {
+        const before = derive("plan", prefix, "design")!;
+        const state = derive("plan", [...prefix, record(prefix.length + 1, content_type, {}, "executor")], "design")!;
+        expect(state.status).toBe(before.status);
+        expect(state.warnings).toEqual([{ version: prefix.length + 1, code: before.status === "closed" ? "CLOSED_ABSORB" : "OUT_OF_TABLE" }]);
+        expect(state.waiting_for).toBe("human");
+      });
+    }
+  }
+
+  it("executor notes never reclaim plan review", () => {
+    const records = [record(1, "design"), record(2, "note", {}, "executor")];
+    expect(derive("plan", records, "design")).toEqual({ status: "reviewing", waiting_for: "agent:reviewer", needs_attention: false, warnings: [] });
+  });
+
+  it("fail_code enters the human gate, protected from ack until human disposition", () => {
+    const records = [record(1, "design"), review(2, "fail_code", 1), record(3, "note", { ack: true })];
+    expect(derive("plan", records, "design")).toEqual({ status: "pending_approval", waiting_for: "human", needs_attention: true,
+      warnings: [{ version: 2, code: "OUT_OF_TABLE" }] });
+    for (const decision of ["approve", "reject", "close"] as const) {
+      const state = derive("plan", [...records, record(4, "decision", { decision })], "design")!;
+      expect(state.status).toBe(decision === "approve" ? "approved" : decision === "reject" ? "designing" : "closed");
+      expect(state.warnings).toEqual([]);
+    }
+  });
+
+  it("invalid review verdict stays in plan review with a diagnostic", () => {
+    expect(derive("plan", [record(1, "design"), record(2, "review", { verdict: "typo" as never })], "design"))
+      .toEqual({ status: "reviewing", waiting_for: "human", needs_attention: true, warnings: [{ version: 2, code: "INVALID_VERDICT" }] });
+  });
+});
+
+
+it("design flow rule graph never reaches an executor state for any record alphabet", () => {
+  const reached = new Set([INITIAL_STATUS.design!]);
+  const events: ContextRecord[] = [];
+  for (const role of ["architect", "executor", "reviewer", "human"]) {
+    for (const content_type of ["design", "code_changes", "revision", "review", "decision", "note", "other"]) {
+      for (const verdict of [undefined, "pass", "blocked_external", "fail_code", "fail_design", "invalid"] as const) {
+        for (const decision of [undefined, "approve", "reject", "close"] as const) {
+          for (const ack of [undefined, true, false]) events.push({ task_id: "graph", version: 1, role, content_type,
+            timestamp: "2026-11-27T00:00:00Z", payload: { summary: "graph", body: "graph", ...(verdict === undefined ? {} : { verdict: verdict as never }),
+              ...(decision === undefined ? {} : { decision }), ...(ack === undefined ? {} : { ack }) } });
+        }
+      }
+    }
+  }
+  for (const status of reached) {
+    expect(WAITING_FOR_BASE[status]).not.toBe("agent:executor");
+    for (const event of events) reached.add(matchFoldRule(status, event, "design").to ?? status);
+  }
+  expect([...reached].sort()).toEqual(["approved", "closed", "designing", "pending_approval", "reviewing"]);
 });

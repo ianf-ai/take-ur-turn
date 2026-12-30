@@ -3,9 +3,9 @@ import { readdirSync, readFileSync, existsSync, mkdtempSync, realpathSync, symli
 import path from 'node:path';
 import os from 'node:os';
 import { execFileSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 
-export const packageRoot = fileURLToPath(new URL('../../', import.meta.url));
+// npm supplies the target package even when prepack starts without dist.
+export const lifecyclePackageRoot = () => path.dirname(process.env.npm_package_json);
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 function tree(root, relative, result) {
   for (const entry of readdirSync(path.join(root, relative), { withFileTypes: true }).sort((a,b) => a.name.localeCompare(b.name))) {
@@ -15,9 +15,20 @@ function tree(root, relative, result) {
     else throw Error(`integrity: nonregular input ${file}`);
   }
 }
+function packageDataDirs(root) {
+  // Prepack also runs without dist. Read the source constants so a missing
+  // package.json files entry cannot remove its own required-asset check.
+  const source = readFileSync(path.join(root, 'src/hub/builtin-machine.ts'), 'utf8');
+  const location = name => {
+    const match = source.match(new RegExp(`export const ${name} = '([^']+)';`));
+    if (!match) throw Error(`integrity: cannot read package location ${name}`);
+    return match[1];
+  };
+  return [location('BUILTIN_MACHINE_DIR').split('/')[0] + '/', location('HOST_SKILL_DIR') + '/'];
+}
 export function inputs(root) {
   const result = {};
-  for (const dir of ['src', 'skills', 'scripts']) tree(root, dir, result);
+  for (const dir of ['src', ...packageDataDirs(root), 'scripts']) tree(root, dir, result);
   for (const file of ['package.json', 'package-lock.json', 'tsconfig.json']) result[file] = hash(readFileSync(path.join(root, file)));
   return result;
 }
@@ -50,8 +61,9 @@ export function smokeTar(root, tar) {
     const unpacked = path.join(temp, 'package');
     const actual = JSON.parse(readFileSync(path.join(unpacked, 'dist/build-integrity.json'), 'utf8'));
     if (!equal(actual, expected) || !equal(outputs(unpacked), expected.outputs)) throw Error('integrity: tar dist differs from the clean build');
+    const packagedDirs = packageDataDirs(root);
     for (const [file, digest] of Object.entries(expected.inputs)) {
-      if ((file === 'package.json' || /^(scripts\/usage-audit\/|skills\/)/u.test(file)) && (!existsSync(path.join(unpacked, file)) || hash(readFileSync(path.join(unpacked, file))) !== digest)) {
+      if ((file === 'package.json' || file.startsWith('scripts/usage-audit/') || packagedDirs.some(dir => file.startsWith(dir))) && (!existsSync(path.join(unpacked, file)) || hash(readFileSync(path.join(unpacked, file))) !== digest)) {
         throw Error(`integrity: tar runtime input differs: ${file}`);
       }
     }

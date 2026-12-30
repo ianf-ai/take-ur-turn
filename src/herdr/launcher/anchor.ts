@@ -6,7 +6,7 @@
  * root; it is never a substitute for the Herdr anchor used for birth.
  */
 
-import { rigLabel } from "../../hub/rig-identity.js";
+import { rigLabel } from "../../core/rig/identity.js";
 import path from "node:path";
 import { inspectWorktree, reportWorktreeWarning } from '../../core/preflight/worktree.js';
 import { HerdrClient, type HerdrPane } from "./legacy-herdr-client.js";
@@ -175,7 +175,7 @@ export async function resolveWorkspaceSnapshot(
   const context: ExecutionContext = selected === undefined
     ? {
         ...(dryRun ? { anchor: PLACEHOLDER_ANCHOR } : {}),
-        hubRoot: checkout.hubRoot,
+        hubRoot: environment.TUT_HUB_ROOT ?? checkout.hubRoot,
         routingRoot: configuredRoot ?? "<routing-root>",
         checkoutRoot: checkout.checkoutRoot,
         checkout: checkout.checkout,
@@ -186,7 +186,7 @@ export async function resolveWorkspaceSnapshot(
     : {
         anchor: selected.anchor,
         caller_cwd: caller,
-        hubRoot: checkout.hubRoot,
+        hubRoot: environment.TUT_HUB_ROOT ?? checkout.hubRoot,
         routingRoot: configuredRoot ?? checkout.hubRoot,
         checkoutRoot: checkout.checkoutRoot,
         checkout: checkout.checkout,

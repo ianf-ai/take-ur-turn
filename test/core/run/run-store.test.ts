@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } fro
 import * as files from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { RunReadStore } from "../../../src/hub/run-store.js";
+import { RunReadStore } from "../../../src/core/run/read-store.js";
 
 // A configurable module facade lets fault injection use real filesystem I/O.
 vi.mock("node:fs/promises", async importOriginal => ({ ...await importOriginal<typeof import("node:fs/promises")>() }));
@@ -11,9 +11,9 @@ vi.mock("node:fs/promises", async importOriginal => ({ ...await importOriginal<t
 // Instrument the public file-opener seam on both hosts. Native Windows opens
 // use PowerShell handles, so spying on node:fs.open alone misses actual reads.
 const fileBoundary = vi.hoisted(() => ({ lengths: undefined as number[] | undefined, afterOpen: undefined as (() => Promise<void>) | undefined }));
-vi.mock('../../../src/hub/run-file.js', async original => {
-  const actual = await original<typeof import('../../../src/hub/run-file.js')>();
-  const wrap = (open: import('../../../src/hub/run-file.js').RunFileOpener) => async (file: string) => {
+vi.mock('../../../src/core/run/run-file.js', async original => {
+  const actual = await original<typeof import('../../../src/core/run/run-file.js')>();
+  const wrap = (open: import('../../../src/core/run/run-file.js').RunFileOpener) => async (file: string) => {
     try {
       const handle = await open(file);
       if (/[/\\]log$/.test(file) && fileBoundary.lengths) {
@@ -24,7 +24,7 @@ vi.mock('../../../src/hub/run-file.js', async original => {
     } finally { await fileBoundary.afterOpen?.(); }
   };
   return { ...actual, openRunFile: wrap(actual.openRunFile),
-    withRunFileSession: <T>(read: (open: import('../../../src/hub/run-file.js').RunFileOpener) => Promise<T>) => actual.withRunFileSession(open => read(wrap(open))),
+    withRunFileSession: <T>(read: (open: import('../../../src/core/run/run-file.js').RunFileOpener) => Promise<T>) => actual.withRunFileSession(open => read(wrap(open))),
   };
 });
 let root: string;

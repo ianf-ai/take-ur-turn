@@ -1,3 +1,4 @@
+import {frozenTask} from '../../helpers/frozen-workflow.js';
 import { describe, expect, it } from 'vitest';
 import { nativeArgv, previousSession } from '../../../src/standalone/launcher-detached/plan.js';
 import { sessionFromLine } from '../../../src/core/run/supervisor.js';
@@ -55,7 +56,7 @@ describe('OpenCode detached native contract', () => {
   });
 
   it('continues only observed, completed, matching task/role/route/checkout sessions', () => {
-    const task = { task_id: 't', title: 'test' };
+    const task = frozenTask({ task_id: 't', title: 'test',status:'implementing' });
     const old = { run_id: 'old', task_id: 't', cwd: '/checkout', started_at: '2026-10-27', ended_at: '2026-10-28',
       agent_session_id: session, headless: { role: 'executor', route, designated_session_id: 'ses_unobserved' } } as RunMeta;
     const find = (runs: RunMeta[]) => previousSession(runs, task, 'executor', route, '/checkout');

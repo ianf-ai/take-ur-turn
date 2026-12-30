@@ -8,7 +8,7 @@ import { RunStore } from '../../../dist/core/run/store.js';
 import { parse } from '../run.mjs';
 import { piDirectory, bindWindowsPi } from './helpers.mjs';
 import { extract } from '../lib/rounds.mjs';
-import { attribute, readSession } from './helpers.mjs';
+import { attribute, readSession, frozenTask } from './helpers.mjs';
 import { collect, loadUsage, merge } from '../lib/audit.mjs';
 
 const options = { platform: 'win32', home: 'C:\\Users\\测试', piEnv: {} };
@@ -20,7 +20,7 @@ const T = n => new Date(Date.UTC(2026, 0, 1, 0, 0, 0, n)).toISOString();
 const launch = (version, n, a = attempt) => ({ version, role: 'human', content_type: 'note', timestamp: T(n),
   payload: { launch: { role: 'executor', base_version: version - 1, attempt_id: a, route: { agent: 'pi', args: [] }, target_kind: 'headless-windows' } } });
 const delivery = (version, n) => ({ version, role: 'executor', content_type: version === 2 ? 'code_changes' : 'revision', timestamp: T(n), payload: {} });
-const task = versions => ({ task_id: 'one', checkout: { kind: 'worktree', path: cwd }, versions });
+const task = versions => frozenTask({ task_id: 'one', checkout: { kind: 'worktree', path: cwd }, versions });
 const frozen = (directory = 'D:\\flat', storage_layout = 'flat') => ({ session_directory: directory, storage_layout, launch_cwd: cwd, session_id: id, source: 'cli' });
 const windowsLaunch = session => ({ schema: 1, target: { agent: 'pi', kind: 'node-entry', executable: 'C:\\node22\\node.exe',
   prefix_args: ['C:\\node22\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\cli.js'], version: '1.4.0' },

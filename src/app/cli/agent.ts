@@ -1,3 +1,4 @@
+import { PROBE_ORDER, formRole } from '../../hub/role-catalog.js';
 import {validateInvocationBinding} from '../../agents/public/configuration.js';
 import {readDeclaration} from './agent-declaration.js';
 import {encodeContract} from '../../agents/public/index.js';
@@ -16,7 +17,7 @@ export async function runAgentAdd(id: string, binding: AgentBinding | {from:stri
     const declaration="from" in binding ? validateInvocationBinding(await readDeclaration(binding.from),id) : binding;
     await writeAgentBinding(root, id, declaration);
     process.stdout.write(`agent: saved ${id} invocation declaration (${path.join(root, "config.json")})\n`);
-    process.stdout.write(`Next: tut assign executor binding:${id}\nThen: tut start-next <task-id>\n`);
+    process.stdout.write(`Next: tut assign ${formRole('implementation-initial').id} binding:${id}\nThen: tut start-next <task-id>\n`);
     return 0;
   } catch (error) {
     process.stderr.write(`tut: agent add: ${(error as Error).message}\n`);
@@ -31,7 +32,7 @@ import os from 'node:os';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import path from 'node:path';
-import { resolveRigRoot } from '../../hub/rig-discovery.js';
+import { resolveRigRoot } from '../../core/rig/discovery.js';
 import { Store } from '../../hub/store.js';
 import { RunStore, complete, delay, type RunMeta } from '../../core/run/store.js';
 import { startRun, stopRun, StartRunError } from '../../core/run/control.js';
@@ -56,7 +57,7 @@ async function executableOnPath(executable:string,root:string,env:NodeJS.Process
 }
 async function probeRoute(profile:ContractHandle,root:string,env:NodeJS.ProcessEnv) {
  const snapshot=contractSource(root);
- for(const role of ['executor','architect','reviewer']) {
+ for(const role of PROBE_ORDER) {
   const route=normalizeAgentRoute(await resolveAgentRoute(role,undefined,{projectRoot:root}));
   let verifiedTarget:string|undefined;
   if(profile.platform==='win32') {
@@ -161,8 +162,8 @@ export async function probeAgent(id:string,options:{root?:string;env?:NodeJS.Pro
   await mkdir(path.join(evidence,'.context-hub','agents'),{recursive:true});
   await writeFile(path.join(evidence,'.context-hub','agents',id+'.json'),probeArtifact(profile),{mode:0o600});
   const tasks=new Store(path.join(evidence,'.context-hub')),runs=new RunStore(evidence);
-  const task=await tasks.createTask({title:`agent-probe-${id}`,description:'Isolated native CLI contract smoke probe; no approval or model-memory claim.',creator:'tut agent probe',role:'executor',flow:'direct',cast:{executor:route}});
-  const plan=await buildHeadlessPlan({task:{...task,title:`probe ${id}`,flow:'direct',cast:{executor:route}},role:'executor',records:[],hubRoot:evidence,hubUrl:'http://127.0.0.1:1',eventUrl:'http://127.0.0.1:1',launchCheckout:'rig',env:{...env,TUT_PROJECT_ROOT:evidence}});
+  const task=await tasks.createTask({title:`agent-probe-${id}`,description:'Isolated native CLI contract smoke probe; no approval or model-memory claim.',creator:'tut agent probe',role:formRole('implementation-initial').id,flow:'direct',cast:{[formRole('implementation-initial').id]:route}});
+  const plan=await buildHeadlessPlan({task:{...task,...await tasks.readTask(task.task_id),title:`probe ${id}`,flow:'direct',cast:{[formRole('implementation-initial').id]:route}},role:formRole('implementation-initial').id,records:[],hubRoot:evidence,hubUrl:'http://127.0.0.1:1',eventUrl:'http://127.0.0.1:1',launchCheckout:'rig',env:{...env,TUT_PROJECT_ROOT:evidence}});
   const prompt='这是隔离的原生 CLI 接入检查。请简短回复；不要读写文件、调用工具或发布 Context Hub 记录。';
   const argv=plan.argv.map(arg=>arg===plan.prompt?prompt:arg);
   if(plan.ownership.windows)plan.ownership.windows.logical_argv=plan.ownership.windows.logical_argv.map(arg=>arg===plan.prompt?prompt:arg);
@@ -206,7 +207,7 @@ export async function probeAgent(id:string,options:{root?:string;env?:NodeJS.Pro
    const value=result.candidates[0];results.push(`${value.total_tokens} tokens, cost=${value.cost_usd??'unknown'}, ${value.session_file}:${value.start_line}-${value.end_line}`);
   }
   add('usage',true,results.join('; '),unavailableUsage?'unavailable':'passed');
-  await tasks.append(task.task_id,{role:'executor',content_type:'note',payload:{summary:`agent probe ${id}`,body:report.checks.map(c=>`${c.name}: ${c.reason}`).join('\n')}});
+  await tasks.append(task.task_id,{role:formRole('implementation-initial').id,content_type:'note',payload:{summary:`agent probe ${id}`,body:report.checks.map(c=>`${c.name}: ${c.reason}`).join('\n')}});
  }catch(e) {
   if(options.signal?.aborted) {
    let cleanup='';

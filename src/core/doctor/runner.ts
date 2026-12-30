@@ -58,7 +58,7 @@
  */
 
 import path from "node:path";
-import { canonicalRoot, resolveRigRoot } from "../../hub/rig-discovery.js";
+import { canonicalRoot, resolveRigRoot } from "../rig/discovery.js";
 import { resolvePlatformExecutionPlan } from "../launcher/target-resolver.js";
 import { KNOWN_ROLES } from "../common/workspace.js";
 import type { DoctorCheck, DoctorContext, DoctorOptions, DoctorReport, DoctorStatus, DoctorHostProbes } from "./types.js";

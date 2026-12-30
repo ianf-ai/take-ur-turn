@@ -3,8 +3,9 @@ import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import os from 'node:os';
 import { createHash } from 'node:crypto';
-import { packageRoot as root, inputs, toolchain, outputs, smokeTar } from './package-integrity.mjs';
+import { lifecyclePackageRoot, inputs, toolchain, outputs, smokeTar } from './package-integrity.mjs';
 
+const root = lifecyclePackageRoot();
 const npm = (args, options = {}) => execFileSync(process.execPath, [process.env.npm_execpath, ...args], { cwd: root, stdio: 'inherit', ...options });
 const before = inputs(root), tools = toolchain(root);
 // tsc alone leaves retired or obsolete modules in place.

@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { ROLE_DATA } from '../../dist/hub/role-catalog.js';
+import { BUILTIN_MACHINE_DIR, HOST_SKILL_DIR, MACHINE_FILES, packageRoot as root } from '../../dist/hub/builtin-machine.js';
 // Hard gate before `npm pack` / `npm publish`: refuse to ship without a real,
 // complete build. Guards against the 0.5.0 incident (published from an unbuilt
 // worktree — 18-file tarball with no dist/) and against partial tarballs.
@@ -13,10 +15,7 @@
 // their role skill. That is the same packaging-risk class as 0.5.0, so the
 // gate enumerates all of them explicitly.
 import { existsSync, statSync, readdirSync } from "node:fs";
-import { fileURLToPath } from "node:url";
 import path from "node:path";
-
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 
 // The public bin and legacy core entry forward to the app dispatcher.
 // All must exist and be substantial enough to catch empty/truncated builds.
@@ -24,7 +23,9 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..")
 // need to exist, be regular files (symlinks to regular files count —
 // statSync follows them; a directory passes neither test), and be non-empty.
 const RUNTIME_ENTRIES = [
-  {rel:path.join("skills","agent-onboarding.md"),why:"schema-rendered declaration authoring instructions",minBytes:1},
+  {rel:path.posix.join(BUILTIN_MACHINE_DIR,MACHINE_FILES.roles),why:"package role data",minBytes:1},
+  ...[MACHINE_FILES.workflow,MACHINE_FILES.legacy].map(name=>({rel:path.posix.join(BUILTIN_MACHINE_DIR,name),why:'workflow declaration and immutable legacy freeze baseline',minBytes:1})),
+  {rel:path.join(HOST_SKILL_DIR,"agent-onboarding.md"),why:"schema-rendered declaration authoring instructions",minBytes:1},
   ...['basic.js','public/usage.js','public/probe.js','public/diagnostics.js','public/index.js','public/transition.js','public/configuration.js','public/declarations.js','public/native-compat.js','profiles/catalog.json','binding.schema.json','profile.schema.json',...['codex','pi','opencode'].map(id=>`native/${id}/profile.json`)].map(file=>({rel:path.join('dist','agents',file),why:'agents public contract and native runtime assets',minBytes:1})),
   {rel:path.join('dist','app','agents.js'),why:'profile and native read-port composition',minBytes:1},
   ...["broker.ps1", "native.cs"].map(name => ({
@@ -52,9 +53,9 @@ const RUNTIME_ENTRIES = [
     why: "application CLI dispatcher loaded by the public and legacy entries",
     minBytes: 2_000,
   },
-  ...["architect", "executor", "reviewer", "host"].map((role) => ({
-    rel: path.join("skills", `${role}.md`),
-    why: `role skill rendered into ${role} kickoff prompts by absolute path (src/herdr/launcher/compat.ts promptFor)`,
+  ...ROLE_DATA.roles.map((role) => ({
+    rel: role.skill.path,
+    why: `role skill rendered into ${role.id} kickoff prompts by absolute path (src/herdr/launcher/compat.ts promptFor)`,
     minBytes: 1,
   })),
 ];

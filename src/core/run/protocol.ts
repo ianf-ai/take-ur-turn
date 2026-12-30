@@ -12,9 +12,14 @@ export interface PersistedStopResult {
   root_exited: boolean; group_alive: boolean | null; exit_code?: number; exit_signal?: string;
   scope: typeof STOP_SCOPE | 'root-and-owned-job'; descendants_check: 'not-performed' | 'job-members-only'; error?: string;
 }
+/** Later terminal evidence supplements, never replaces, the sealed result. */
+export interface StopReevaluation {
+  reevaluated_at: string; reevaluated_by: string; group_alive: false;
+  result_ref: { request_id: string; completed_at: string };
+}
 export interface StopRequest {
   id: string; requested_at: string; requested_by: string;
   phase: 'requested' | 'cooperative' | 'term' | 'kill' | 'completed' | 'incomplete';
   accepted_at?: string; reason?: 'leader-already-exited';
-  signals: SignalAttempt[]; result?: PersistedStopResult;
+  signals: SignalAttempt[]; result?: PersistedStopResult; reevaluation?: StopReevaluation;
 }

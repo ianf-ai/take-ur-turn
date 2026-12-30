@@ -1,8 +1,8 @@
 import { formatAgentRoute } from "../../protocol/agent-command.js";
-import { HubError } from "../../hub/hub-client.js";
+import { HubError } from "../hub-client.js";
 import type { Cast } from "../../protocol/types.js";
 
-/** Human rendering of a cast: "executor=pi, reviewer=codex" (insertion order). */
+/** Human rendering of a cast: "role=agent, role=agent" (insertion order). */
 function formatCast(cast: Cast): string {
   return Object.entries(cast)
     .map(([role, route]) => `${role}=${formatAgentRoute(route)}`)

@@ -1,7 +1,8 @@
+import { frozenTask } from '../../helpers/frozen-workflow.js';
 import { fixtureExecutable } from "../../helpers/executable.js";
 // Endpoint ownership/discovery is exercised with real HTTP in rig-discovery.test.ts.
-vi.mock("../../../src/hub/rig-discovery.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../../src/hub/rig-discovery.js")>()),
+vi.mock("../../../src/core/rig/discovery.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../src/core/rig/discovery.js")>()),
   resolveCliHubUrl: async (url: string) => url,
   resolveNotifierPort: async () => 3002,
 }));
@@ -17,8 +18,8 @@ import path from "node:path";
 // default hub URL — not reachable in tests. The real client against a real
 // hub is covered in test/integration/hub/hub-client.test.ts; mode/start-next take --url and
 // are tested against a real server below.
-vi.mock("../../../src/hub/hub-client.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../../src/hub/hub-client.js")>()),
+vi.mock("../../../src/core/hub-client.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../src/core/hub-client.js")>()),
   hubCreate: vi.fn(),
   hubPublish: vi.fn(),
   hubRead: vi.fn(),
@@ -34,12 +35,14 @@ vi.mock("../../../src/app/notifier/notifier.js", async (importOriginal) => ({
 }));
 
 import { USAGE, main, parseArgs, notifyHealthy, DEFAULT_HUB_URL, DEFAULT_EVENT_PORT, CLI_FETCH_TIMEOUT_MS } from "../../../src/cli.js";
-import { hubCreate, hubDecide, hubList, hubPublish, hubRead, HubError } from "../../../src/hub/hub-client.js";
+import { hubCreate, hubDecide, hubList, hubPublish, hubRead, HubError } from "../../../src/core/hub-client.js";
 import { Notifier, runNotify } from "../../../src/core/notifier/notifier.js";
-import { startServer, type RunningServer } from "../../../src/hub/server.js";
+import { startServer, type RunningServer } from "../../../src/app/server.js";
 import { Store } from "../../../src/hub/store.js";
 import http from "node:http";
 import { readFileSync } from "node:fs";
+import * as discovery from "../../../src/core/rig/discovery.js";
+import { RunStore } from "../../../src/core/run/store.js";
 
 /**
  * Hermetic workspace chain for agent-resolving handler tests: chdir into
@@ -109,6 +112,18 @@ describe("cli arg parsing (pure parseArgs)", () => {
 
   it("usage on no arguments", () => {
     expect(parseArgs([])).toEqual({ command: "usage" });
+  });
+
+  it.each(["--version", "-v"])("parses the standalone version flag %s", (flag) => {
+    expect(parseArgs([flag])).toEqual({ command: "version" });
+  });
+
+  it("keeps version subcommands, flag values and unrelated flags unsupported", () => {
+    for (const first of ["version", "--version=1", "--verbose", "-V"]) {
+      expect(parseArgs([first])).toEqual({ command: "usage", error: `unknown command: ${first}` });
+    }
+    expect(parseArgs(["serve", "--version"])).toEqual({ command: "usage", error: "unknown argument: --version" });
+    expect(parseArgs(["--version", "--json"]).command).toBe("usage");
   });
 
   it("usage on unknown command", () => {
@@ -248,7 +263,7 @@ describe("cli arg parsing (pure parseArgs)", () => {
     expect(fullDefault.command === "create" && fullDefault.flow).toBeUndefined();
     expect(
       parseArgs(["create", "--title", "T", "--description", "D", "--creator", "C", "--role", "R", "--flow", "turbo"]),
-    ).toEqual({ command: "usage", error: "--flow must be full|direct|solo, got: turbo" });
+    ).toEqual({ command: "usage", error: "--flow must be full|direct|solo|design, got: turbo" });
   });
 
   it("publish parses positional + flags, both forms, commits split", () => {
@@ -396,6 +411,143 @@ function captureIo(): { out: () => string; err: () => string; restore: () => voi
   return { out: () => outText, err: () => errText, restore: () => { out.mockRestore(); err.mockRestore(); } };
 }
 
+describe('first-class help and permanent aliases', () => {
+  it.each([false, true])('help (all=%s) succeeds offline without resolving a rig', async all => {
+    const locate = vi.spyOn(discovery, 'resolveRigRoot').mockImplementation(() => { throw new Error('unexpected rig access'); });
+    const fetch = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'));
+    const io = captureIo();
+    try {
+      expect(await main(all ? ['help', '--all'] : ['help'])).toBe(0);
+      expect(io.err()).toBe('');
+      if (all) {
+        for (const command of ['publish', 'read', 'list', 'watch', 'skill']) expect(io.out()).toContain(`tut worker ${command}`);
+        for (const group of ['Human (人的手)', 'Host (Host 的手)', 'Worker (worker 的手)', 'Maintenance, observation and setup (维修·观察·一次性)']) expect(io.out()).toContain(`${group}:`);
+        for (const kind of ['run', 'meta', 'record']) expect(io.out()).toContain(`tut repair ${kind}`);
+        expect(io.out()).toContain('tut status --tasks');
+        expect(io.out()).toContain('tut config set flow_mode');
+        expect(io.out()).not.toMatch(/^  tut live-view/m);
+        expect(io.out()).toContain('live-view is deprecated');
+      } else {
+        expect([...io.out().matchAll(/^  tut (\S+)/gm)].map(match => match[1])).toEqual([
+          'up', 'down', 'status', 'decide', 'doctor',
+        ]);
+        expect(io.out()).toContain('tut help --all');
+      }
+      expect(locate).not.toHaveBeenCalled();
+      expect(fetch).not.toHaveBeenCalled();
+    } finally { io.restore(); locate.mockRestore(); fetch.mockRestore(); }
+  });
+
+  it.each([['help', '--all=1'], ['help', '--all', '--all'], ['help', 'publish'], ['help', '--unknown']])('rejects malformed help: %j', (...argv) => {
+    expect(parseArgs(argv).command).toBe('usage');
+  });
+
+  it('worker paths share parsing and diagnostics with the bare APIs', () => {
+    const invocations = [
+      ['publish', 't1', '--role', 'executor', '--content-type', 'note', '--summary', 's', '--body', 'b', '--url=http://hub.test'],
+      ['publish', 't1', '--role', 'executor', '--intent', 'deliver', '--summary', 's', '--body', 'b', '--expected-version=1', '--catalog-version=hash', '--code-changed=false', '--no-code-reason=checked'],
+      ['read', 't1', '--view=turn', '--position=implementing', '--json', '--url=http://hub.test'],
+      ['read', 'project', '--versions=1,3', '--json'],
+      ['list', '--status=implementing', '--json'],
+      ['watch', 't1', '--interval=2'],
+      ['skill', 'executor', '--task=t1'],
+      ['publish'], ['read', 't1', '--unknown'],
+    ];
+    for (const argv of invocations) expect(parseArgs(['worker', ...argv])).toEqual(parseArgs(argv));
+    for (const command of ['', 'worker', 'decide', 'create', 'stop']) expect(parseArgs(['worker', command]).command).toBe('usage');
+  });
+
+  it('launch shorthand shares start-next selection, while explicit role and internal forms retain their argv', () => {
+    for (const args of [[], ['t1'], ['--fresh', 't1'], ['t1', '--force', '--fresh', '--url=http://hub.test']]) {
+      expect(parseArgs(['launch', ...args])).toEqual(parseArgs(['start-next', ...args]));
+    }
+    for (const args of [['t1', 'executor', 'codex', '--model', 'm'], ['--fresh', 't1', 'executor'], ['--cleanup', 't1'], ['--help'], ['--invocation', '{"kind":"round"}']]) {
+      expect(parseArgs(['launch', ...args])).toEqual({ command: 'launch', args });
+    }
+  });
+
+  it.each([false, true])('status --runs matches ps offline output and errors (json=%s)', async json => {
+    const tmp = mkdtempSync(path.join(os.tmpdir(), 'tut-cli-status-runs-'));
+    const locate = vi.spyOn(discovery, 'resolveRigRoot').mockReturnValue(tmp);
+    const discover = vi.spyOn(discovery, 'resolveCliHubUrl').mockRejectedValue(new Error('unexpected discovery'));
+    const flags = json ? ['--json'] : [];
+    const capture = async (argv: string[]) => {
+      const io = captureIo();
+      try { return { code: await main(argv), out: io.out(), err: io.err() }; }
+      finally { io.restore(); }
+    };
+    try {
+      const empty = await capture(['status', '--runs', ...flags]);
+      expect(empty.code).toBe(0);
+      expect(empty).toEqual(await capture(['ps', ...flags]));
+      // A reserved run without metadata must remain an explicit error in both views.
+      new RunStore(tmp).create();
+      const incomplete = await capture(['status', ...flags, '--runs']);
+      expect(incomplete.code).toBe(1);
+      expect(incomplete).toEqual(await capture(['ps', ...flags]));
+      expect(discover).not.toHaveBeenCalled();
+    } finally { locate.mockRestore(); discover.mockRestore(); rmSync(tmp, { recursive: true, force: true }); }
+  });
+
+  it('status --runs rejects ambiguous Hub options and malformed flags', () => {
+    for (const args of [['--runs', '--url=http://hub.test'], ['--runs', '--runs'], ['--runs=1'], ['--runs', '--json=1'], ['--runs', 'task']]) {
+      expect(parseArgs(['status', ...args]).command).toBe('usage');
+    }
+  });
+
+  it('status --tasks shares list parsing while preserving the default status grammar', () => {
+    for (const args of [[], ['--json'], ['--status=closed', '--url=http://hub.test'], ['--unknown'], ['extra']]) {
+      expect(parseArgs(['status', '--tasks', ...args])).toEqual(parseArgs(['list', ...args]));
+    }
+    for (const args of [['--tasks', '--runs'], ['--tasks', '--tasks'], ['--tasks=1'], ['--status=closed'], ['--runs', '--status=closed']]) expect(parseArgs(['status', ...args]).command).toBe('usage');
+  });
+
+  it('repair namespaces retain legacy parsing, arguments and diagnostics', () => {
+    for (const [kind, legacy, args] of [
+      ['run', 'repair-run', ['20261204T000000000Z-01234567']],
+      ['meta', 'repair-meta', ['t1', '--title=Rebuilt', '--flow=direct', '--url=http://hub.test']],
+      ['record', 'recover-record', ['t1', 'v003.note.json', '--from=/tmp/original.json', '--source=backup', '--url=http://hub.test']],
+    ] as const) {
+      for (const tail of [args, [], ['--help'], [...args, '--unknown']]) expect(parseArgs(['repair', kind, ...tail])).toEqual(parseArgs([legacy, ...tail]));
+    }
+    for (const kind of ['', 'other', 'repair']) expect(parseArgs(['repair', kind]).command).toBe('usage');
+  });
+});
+
+describe("offline version flags", () => {
+  it.each(["--version", "-v"])("%s reads the installed manifest without accessing a rig", async (flag) => {
+    const cwd = process.cwd();
+    const tmp = mkdtempSync(path.join(os.tmpdir(), "tut-cli-version-"));
+    // A caller's manifest and broken storage must have no bearing on version.
+    writeFileSync(path.join(tmp, 'package.json'), '{"version":"99.0.0"}');
+    mkdirSync(path.join(tmp, '.context-hub'));
+    writeFileSync(path.join(tmp, '.context-hub', 'config.json'), 'broken JSON');
+    const locate = vi.spyOn(discovery, 'resolveRigRoot').mockImplementation(() => { throw new Error('unexpected rig access'); });
+    const discover = vi.spyOn(discovery, 'resolveCliHubUrl').mockImplementation(async () => { throw new Error('unexpected Hub discovery'); });
+    const fetch = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'));
+    const io = captureIo();
+    try {
+      process.chdir(tmp);
+      const manifest = JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf8')) as { version: string };
+      expect(await main([flag])).toBe(0);
+      expect(io.out()).toBe(`${manifest.version}\n`);
+      expect(io.err()).toBe('');
+      expect(locate).not.toHaveBeenCalled();
+      expect(discover).not.toHaveBeenCalled();
+      expect(fetch).not.toHaveBeenCalled();
+      expect(readdirSync(path.join(tmp, '.context-hub'))).toEqual(['config.json']);
+      expect(readFileSync(path.join(tmp, '.context-hub', 'config.json'), 'utf8')).toBe('broken JSON');
+    } finally {
+      process.chdir(cwd);
+      io.restore();
+      locate.mockRestore();
+      discover.mockRestore();
+      fetch.mockRestore();
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("context handlers (hub-client mocked: wiring + output contract)", () => {
   let io: ReturnType<typeof captureIo>;
 
@@ -408,6 +560,19 @@ describe("context handlers (hub-client mocked: wiring + output contract)", () =>
 
   afterEach(() => {
     io.restore();
+  });
+
+  it.each(['publish', 'worker publish'])('%s forwards identical payloads and reports Hub failures', async route => {
+    const args = [...route.split(' '), 't1', '--role', 'executor', '--content-type', 'note', '--summary', 'checked', '--body', 'evidence', '--url=http://hub.test'];
+    vi.mocked(hubPublish).mockResolvedValueOnce({ task_id: 't1', version: 2 });
+    expect(await main(args)).toBe(0);
+    expect(io.out()).toBe('{"task_id":"t1","version":2}\n');
+    expect(hubPublish).toHaveBeenLastCalledWith('http://hub.test', {
+      task_id: 't1', role: 'executor', content_type: 'note', payload: { summary: 'checked', body: 'evidence' },
+    });
+    vi.mocked(hubPublish).mockRejectedValueOnce(new Error('write failed'));
+    expect(await main(args)).toBe(1);
+    expect(io.err()).toContain('write failed');
   });
 
   it("create calls hubCreate on the default URL and prints compact JSON", async () => {
@@ -624,7 +789,8 @@ describe("context handlers (hub-client mocked: wiring + output contract)", () =>
   });
 
   it("read --json prints the raw result as JSON", async () => {
-    const result = { task_id: "t1", title: "T", status: "designing", versions: [] };
+    const { FOLD_MACHINE, publicationOptions } = await import("../../../src/hub/publication-protocol.js");
+    const result = { task_id: "t1", title: "T", status: "designing", versions: [], publication_options: publicationOptions(FOLD_MACHINE, { status: "designing" }) };
     vi.mocked(hubRead).mockResolvedValue(result);
 
     const code = await main(["read", "t1", "--json"]);
@@ -673,6 +839,21 @@ describe("context handlers (hub-client mocked: wiring + output contract)", () =>
     expect(io.out()).toBe("no tasks\n");
   });
 
+  it.each([false, true])('status --tasks and list preserve output, filtering and errors (json=%s)', async json => {
+    const result = { tasks: [{ task_id: 'project', title: 'project', updated_at: 'x', scope: 'project' as const }] };
+    const invoke = async (argv: string[]) => {
+      io.restore(); io = captureIo();
+      const code = await main(argv);
+      return { code, out: io.out(), err: io.err() };
+    };
+    const flags = ['--status=closed', '--url=http://hub.test', ...(json ? ['--json'] : [])];
+    vi.mocked(hubList).mockResolvedValue(result);
+    expect(await invoke(['status', '--tasks', ...flags])).toEqual(await invoke(['list', ...flags]));
+    expect(hubList).toHaveBeenLastCalledWith('http://hub.test', 'closed');
+    vi.mocked(hubList).mockRejectedValue(new HubError('HUB_DOWN', 'unavailable'));
+    expect(await invoke(['status', '--tasks', ...flags])).toEqual(await invoke(['list', ...flags]));
+  });
+
   // Shared fixture for the status view: two attention tasks (newest first),
   // then normal tasks by updated_at desc with a task_id tiebreak, a closed
   // task in the mix, and a project-scope entry that must never appear.
@@ -685,7 +866,7 @@ describe("context handlers (hub-client mocked: wiring + output contract)", () =>
       { task_id: "tie-a", title: "Tie A (closed)", updated_at: "2026-08-16T09:00:00.000Z", status: "closed", waiting_for: "none", needs_attention: false },
       { task_id: "normal-fresh", title: "Fresh Task", updated_at: "2026-08-16T13:30:00.000Z", status: "implementing", waiting_for: "agent:executor", needs_attention: false },
       { task_id: "project", title: "project", updated_at: "2026-08-16T23:00:00.000Z", scope: "project" as const },
-    ],
+    ].map(entry=>entry.scope==='project'?entry:frozenTask(entry)),
   };
   const STATUS_ORDER = ["att-new", "att-old", "normal-fresh", "tie-a", "tie-b", "normal-stale"];
 
@@ -869,10 +1050,13 @@ describe("mode / start-next handlers (real hub)", () => {
     running = await startServer({ root, port: 0 });
     baseUrl = running.url;
     io = captureIo();
+    vi.stubEnv("TUT_HUB_ROOT",tmp);
+    vi.mocked(hubRead).mockImplementation(async (_url,id)=>new Store(root).readTask(id));
   });
 
   afterEach(async () => {
     io.restore();
+    vi.unstubAllEnvs();
     await running.close().catch(() => undefined);
     rmSync(tmp, { recursive: true, force: true });
   });
@@ -884,6 +1068,16 @@ describe("mode / start-next handlers (real hub)", () => {
     expect(io.out()).toContain('"flow_mode":"auto"');
     const state = (await (await fetch(`${baseUrl}/state`)).json()) as { flow_mode: string };
     expect(state.flow_mode).toBe("auto");
+  });
+
+  it('mode remains the online compatibility alias of config set flow_mode', async () => {
+    expect(await main(['config', 'set', 'flow_mode', 'auto', '--root', root])).toBe(0);
+    expect(((await (await fetch(`${baseUrl}/state`)).json()) as { flow_mode: string }).flow_mode).toBe('auto');
+    expect(await main(['mode', 'manual', '--url', baseUrl])).toBe(0);
+    expect(io.out()).toContain('{"flow_mode":"manual"}\n');
+    expect(((await (await fetch(`${baseUrl}/state`)).json()) as { flow_mode: string }).flow_mode).toBe('manual');
+    expect(await main(['config', 'get', 'flow_mode', '--root', root])).toBe(0);
+    expect(io.out()).toMatch(/manual\n$/);
   });
 
   it("mode against an unreachable hub exits 1 with the unified HUB_UNREACHABLE line", async () => {
@@ -900,21 +1094,7 @@ describe("mode / start-next handlers (real hub)", () => {
     const created = await store.createTask({ title: "Start Next Task", description: "d", creator: "t", role: "architect" });
     await store.append(created.task_id, { role: "architect", content_type: "design", payload: { summary: "s", body: "b" } });
     // now implementing → waiting_for agent:executor
-    vi.mocked(hubRead).mockResolvedValue({
-      task_id: created.task_id,
-      title: "Start Next Task",
-      status: "implementing",
-      versions: [
-        {
-          version: 1,
-          task_id: created.task_id,
-          role: "architect",
-          content_type: "design",
-          timestamp: "2026-08-17T00:00:00.000Z",
-          payload: { summary: "design", body: "design" },
-        },
-      ],
-    });
+
     vi.mocked(hubPublish).mockResolvedValue({ task_id: created.task_id, version: 1, status: "implementing", needs_attention: false });
 
     const prev = process.env.TUT_DRY_RUN;
@@ -936,37 +1116,11 @@ describe("mode / start-next handlers (real hub)", () => {
   });
 
   it("start-next blocks a duplicate launch before appending or spawning", async () => {
-    vi.mocked(hubRead).mockResolvedValue({
-      task_id: "already-task",
-      title: "Already launched",
-      status: "implementing",
-      versions: [
-        {
-          version: 1,
-          task_id: "already-task",
-          role: "architect",
-          content_type: "design",
-          timestamp: "2026-08-17T00:00:00.000Z",
-          payload: { summary: "design", body: "design" },
-        },
-        {
-          version: 2,
-          task_id: "already-task",
-          role: "human",
-          content_type: "note",
-          timestamp: "2026-08-17T00:01:00.000Z",
-          payload: {
-            summary: "launch: executor (base v1)",
-            body: "launch",
-            launch: { role: "executor", base_version: 1, via: "start-next" },
-          },
-        },
-      ],
-    });
+
     const store = new Store(root);
     const created = await store.createTask({ title: "Duplicate Task", description: "d", creator: "t", role: "architect" });
     await store.append(created.task_id, { role: "architect", content_type: "design", payload: { summary: "s", body: "b" } });
-    await store.append(created.task_id, { role: "human", content_type: "note", payload: { summary: "operator note", body: "operator note" } });
+    await store.append(created.task_id, { role: "human", content_type: "note", payload: { summary: "operator marker", body: "operator marker", launch: { role: "executor", base_version: 1, via: "start-next" } } });
 
     const code = await main(["start-next", created.task_id, "--url", baseUrl]);
 
@@ -978,29 +1132,7 @@ describe("mode / start-next handlers (real hub)", () => {
   });
 
   it("start-next --force appends a fresh marker and launches despite a duplicate", async () => {
-    vi.mocked(hubRead).mockResolvedValue({
-      task_id: "force-task",
-      title: "Force task",
-      status: "implementing",
-      versions: [
-        {
-          version: 1,
-          task_id: "force-task",
-          role: "architect",
-          content_type: "design",
-          timestamp: "2026-08-17T00:00:00.000Z",
-          payload: { summary: "design", body: "design" },
-        },
-        {
-          version: 2,
-          task_id: "force-task",
-          role: "human",
-          content_type: "note",
-          timestamp: "2026-08-17T00:01:00.000Z",
-          payload: { summary: "launch", body: "launch", launch: { role: "executor", base_version: 1, via: "auto" } },
-        },
-      ],
-    });
+
     vi.mocked(hubPublish).mockResolvedValue({ task_id: "force-task", version: 3, status: "implementing", needs_attention: false });
     const store = new Store(root);
     const created = await store.createTask({ title: "Force Task", description: "d", creator: "t", role: "architect" });
@@ -1030,21 +1162,7 @@ describe("mode / start-next handlers (real hub)", () => {
   });
 
   it("start-next does not spawn when the launch marker append loses the version race", async () => {
-    vi.mocked(hubRead).mockResolvedValue({
-      task_id: "race-task",
-      title: "Race task",
-      status: "implementing",
-      versions: [
-        {
-          version: 1,
-          task_id: "race-task",
-          role: "architect",
-          content_type: "design",
-          timestamp: "2026-08-17T00:00:00.000Z",
-          payload: { summary: "design", body: "design" },
-        },
-      ],
-    });
+
     vi.mocked(hubPublish).mockRejectedValue(new HubError("VERSION_CONFLICT", "expected_version 1 does not match current version 2"));
     const store = new Store(root);
     const created = await store.createTask({ title: "Race Task", description: "d", creator: "t", role: "architect" });
@@ -1512,15 +1630,13 @@ describe("CLI-side fetch timeout wiring", () => {
 describe("create unknown-role warning", () => {
   const base = ["create", "--title", "T", "--description", "D", "--creator", "C"] as const;
 
-  it("warns (non-blocking) for a role outside the conventional set, naming the codex fallback", async () => {
+  it("preserves the self-reported creator role without inventing a launch fallback", async () => {
     vi.mocked(hubCreate).mockResolvedValue({ task_id: "role-1", status: "designing", version: 0 });
     const io = captureIo();
     try {
       const code = await main([...base, "--role", "architekt"]); // typo shape
       expect(code).toBe(0); // non-blocking: the task is still created
-      expect(io.err()).toContain("warning: role 'architekt' is outside the conventional set (architect|executor|reviewer|human)");
-      expect(io.err()).toContain("falls back to the 'codex' builtin");
-      expect(io.err()).toContain("no skills/architekt.md ships");
+      expect(io.err()).toBe("");
       expect(vi.mocked(hubCreate)).toHaveBeenCalledWith("http://127.0.0.1:3001", expect.objectContaining({ role: "architekt" }));
     } finally {
       io.restore();

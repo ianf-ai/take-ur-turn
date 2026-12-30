@@ -1,16 +1,18 @@
+import { prepareWorkflowLaunch, workflowPrompt, verifyWorkflowLaunch } from '../../core/launcher/frozen-workflow.js';
+import { assertWorkflowProtocol } from '../../protocol/workflow-consumption.js';
+import { assertLaunchStateGate } from '../../protocol/launch-policy.js';
 /** Herdr-only launch planning, child chains, auxiliary events and pane cleanup.
  * Done sweeps register their barriers synchronously and never join compare.
  * All event/working timers are owned here and disarmed by close(). */
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { createEnterRepress, RemediationAttempts, type Remediator } from '../launcher/remediator.js';
 import { createRemediationAudit, type DeliveryDiagnostics } from '../launcher/delivery.js';
 import { parseDeliveryV2, giveUpGuidance } from '../launcher/escalation.js';
 import { runInternalLaunch, runInternalLaunchInvocation, DEFAULT_CHILD_TIMEOUT_MS } from '../launcher/process.js';
 import { requireBirthAnchor, resolveExecutionContext } from '../launcher/anchor.js';
 import { HerdrClient } from '../launcher/legacy-herdr-client.js';
-import { resolveRigRoot } from '../../hub/rig-discovery.js';
-import { rigLabel, rigEnvironment, unscopedLabel } from '../../hub/rig-identity.js';
+import { resolveRigRoot } from '../../core/rig/discovery.js';
+import { rigLabel, rigEnvironment, unscopedLabel } from '../../core/rig/identity.js';
 import { commandHead, commandArgs } from '../../protocol/agent-command.js';
 import { launchBlocked, resolveLaunchTargetWithSource, type NoteWake } from '../../core/launcher/launch.js';
 import { buildLaunchInvocation } from "../../protocol/launch-codec.js";
@@ -150,7 +152,7 @@ async function buildAutoInvocation(
   const agentPlan = plan.platform === "posix" ? plan.posix_direct : plan.effective_agent;
   agentPlan.env = { ...agentPlan.env, ...rigEnvironment(context.hubRoot, hubUrl, environment.TUT_EVENT_PORT_URL || "http://127.0.0.1:3002/agent-event") };
   const template = resolveTabLabelTemplateFromSnapshot(workspaceSnapshot);
-  const skillPath = fileURLToPath(new URL(`../../../skills/${role}.md`, import.meta.url));
+  const workflow = await prepareWorkflowLaunch(task, role, context.hubRoot);
   const request: LaunchRequest = {
     kind: "round",
     task_id: task.task_id,
@@ -160,6 +162,7 @@ async function buildAutoInvocation(
   };
   return buildLaunchInvocation({
     request,
+    workflow,
     base_version: baseVersion,
     hub_url: hubUrl,
     route: normalized,
@@ -169,7 +172,7 @@ async function buildAutoInvocation(
       tab_label: renderTabLabel(template, role, task.task_id, normalized.agent),
       pane_label: rigLabel(`${task.task_id}.${role}`, context.hubRoot),
     },
-    prompt: `轮到你了（role: ${role}）：请用 Context Hub 读取任务 ${task.task_id} 的完整上下文（context.read），按你的 role skill（${skillPath}）开始本轮工作，完成后发布相应记录（context.publish）。`,
+    prompt: workflowPrompt(task.task_id, role, workflow),
     ...(plan.platform === "posix"
       ? { posix_direct: plan.posix_direct }
       : { resolved_target: plan.resolved_target, effective_agent: plan.effective_agent }),
@@ -274,7 +277,7 @@ export async function defaultLoadRouting(
     ...(opts?.projectRoot !== undefined ? { projectRoot: opts.projectRoot } : {}),
     ...(opts?.userConfigDir !== undefined ? { userConfigDir: opts.userConfigDir } : {}),
   });
-  for (const role of KNOWN_ROLES) {
+  for (const role of new Set([...KNOWN_ROLES, ...Object.keys(snapshot.roles[0]), ...Object.keys(snapshot.roles[1])])) {
     if (snapshot.authoritative && !Object.hasOwn(snapshot.roles[0], role)) continue;
     const resolved = await resolveAgentRouteFromSnapshot(role, undefined, snapshot); // never touches the filesystem again
     const agent = commandHead(resolved.route);
@@ -508,17 +511,19 @@ export class TuiLane {
     return watch;
   }
 
-  private roundRoleFromPane(taskId: string, pane: string): string | undefined {
+  /** Undefined means no role suffix; null rejects a parsed non-worker suffix. */
+  private roundRoleFromPane(taskId: string, pane: string): string | null | undefined {
     const label = unscopedLabel(pane.trim(), this.rigRoot) ?? pane.trim();
     const prefix = `${taskId}.`;
     if (!label.startsWith(prefix)) return undefined;
     const role = label.slice(prefix.length).split(".", 1)[0];
-    return role !== undefined && role.length > 0 ? role : undefined;
+    return role !== undefined && [...(this.context.snapshot?.values() ?? [])].some(task => task.workflow_snapshot?.roles.some(candidate => candidate.id === role)) ? role : null;
   }
 
   private async workingWatchForEvent(evt: AgentEvent, taskId: string): Promise<{ key: string; watch: WorkingWatch } | undefined> {
     const task = this.context.snapshot?.get(taskId);
     const paneRole = this.roundRoleFromPane(taskId, evt.pane);
+    if (paneRole === null) return undefined;
     for (const [key, watch] of this.workingWatches) {
       if (watch.task.task_id !== taskId) continue;
       if (task?.waiting_for !== `agent:${watch.role}`) continue;
@@ -548,6 +553,7 @@ export class TuiLane {
   private async inFlightLaunchForEvent(evt: AgentEvent, taskId: string): Promise<{ key: string; launch: InFlightLaunch } | undefined> {
     const task = this.context.snapshot?.get(taskId);
     const paneRole = this.roundRoleFromPane(taskId, evt.pane);
+    if (paneRole === null) return undefined;
     for (const [key, launch] of this.inFlightLaunches) {
       if (launch.task.task_id !== taskId) continue;
       if (task?.waiting_for !== `agent:${launch.role}`) continue;
@@ -569,6 +575,7 @@ export class TuiLane {
     if (task === undefined || !task.waiting_for.startsWith("agent:")) return false;
     const currentRole = task.waiting_for.slice("agent:".length);
     const paneRole = this.roundRoleFromPane(taskId, evt.pane);
+    if (paneRole === null) return false;
     if (paneRole !== undefined) {
       return paneRole === currentRole && (unscopedLabel(evt.pane.trim(), this.rigRoot) ?? evt.pane.trim()) === `${taskId}.${currentRole}`;
     }
@@ -661,10 +668,13 @@ export class TuiLane {
     const evidence = parseDeliveryV2(evt.delivery_v2);
     if (this.remediationMode === "enter-repress" && evidence && paneRole) {
       const task = this.context.snapshot?.get(taskId);
-      const eligible = (current: StateTask | undefined) => !!task && !!current &&
-        current.status === task.status && current.waiting_for === `agent:${paneRole}` && !current.needs_attention &&
-        (paneRole === 'architect' ? current.status === 'designing' :
-          paneRole === 'reviewer' ? current.status === 'reviewing' : ['implementing', 'revising'].includes(current.status));
+      const eligible = (current: StateTask | undefined) => {
+        if (!task || !current || current.status !== task.status || current.workflow_digest !== task.workflow_digest) return false;
+        try {
+          assertLaunchStateGate({kind:'round',task_id:taskId,role:paneRole,fresh:false,via:'auto'}, current);
+          return true;
+        } catch { return false; }
+      };
       let stopped = false;
       const canAct = async () => {
         if (stopped || this.closed || this.remediationMode !== 'enter-repress' || !eligible(this.context.snapshot?.get(taskId))) {
@@ -675,6 +685,7 @@ export class TuiLane {
           // Read through HTTP without running another compare/launch cycle.
           // Notes may advance version while the same role round remains active.
           const latest = await this.deps.fetchState(`${this.stateUrl}?include=closed`);
+          assertWorkflowProtocol(latest);
           const enabled = remediationModeOf({ flow_mode: latest.flow_mode, auto: latest.auto }) === 'enter-repress';
           stopped = this.closed || this.remediationMode !== 'enter-repress' || !enabled || (latest.degraded ?? []).includes(taskId) ||
             !eligible(latest.tasks.find(t => t.task_id === taskId)) || !eligible(this.context.snapshot?.get(taskId));
@@ -916,7 +927,7 @@ export class TuiLane {
   /** Handles a validated event; safe to call from the HTTP handler directly. */
   receiveEvent(evt: AgentEvent): void {
     if (this.closed) return;
-    if (/\.(architect|executor|reviewer)-[a-f0-9]{8}$/.test(evt.pane.trim()) && unscopedLabel(evt.pane.trim(), this.rigRoot) === undefined) return;
+    if ([...(this.context.snapshot?.values() ?? [])].some(task => task.workflow_snapshot?.roles.some(role => role.id === (evt.pane.trim().match(/\.([^.]+)-[a-f0-9]{8}$/)?.[1] ?? ''))) && unscopedLabel(evt.pane.trim(), this.rigRoot) === undefined) return;
     const taskId = this.resolveEventTask(evt.pane);
     switch (evt.event) {
       case "working":
@@ -1202,6 +1213,14 @@ export class TuiLane {
     });
   }
 
+  reportLaunchRefusal(task: StateTask, role: string, reason: string, notify: unknown): void {
+    const report = { task_id: task.task_id, status: task.status, waiting_for: task.waiting_for, event: 'launch_refused' as const, role, reason };
+    // Same one-shot, non-blocking Host channel as approval/attention signals.
+    void Promise.resolve().then(() => this.deps.relayHostStatus!(report, notify)).catch((e: unknown) => {
+      this.context.log(`[${task.task_id}] host launch refusal relay failed: ${(e as Error).message}`);
+    });
+  }
+
   /**
    * Hand the close-cleanup child OFF the compare queue, mirroring
    * the auto-launch child's detachment: the compare returns
@@ -1319,9 +1338,14 @@ export class TuiLane {
     if (this.closed) return;
     let launchVersion: number | undefined;
     try {
+      await verifyWorkflowLaunch(invocation.hub_url, task.task_id, role, invocation.workflow, baseVersion);
       const marker = await this.deps.markLaunched(task.task_id, role, baseVersion, "auto", invocation.marker_projection);
       launchVersion = versionOf(marker) ?? task.version;
     } catch (e) {
+      if ((e as Error).message.includes('WORKFLOW_PROTOCOL_MISMATCH')) {
+        await this.context.autoLaunchFailed(task, role, e);
+        return;
+      }
       // A manual start-next or another notifier may have won the optimistic
       // append race. Re-read once: if its marker is now present, converge on
       // the same harmless skipped outcome instead of reporting a false error.
@@ -1331,7 +1355,7 @@ export class TuiLane {
       // incremental since cached.version + 1 and therefore sees the marker.
       try {
         const after = await this.context.fullLog(task.task_id);
-        const afterBlocked = launchBlocked(after, role, noteWake, task.flow);
+        const afterBlocked = launchBlocked(after, role, noteWake, task.flow, task.workflow_snapshot);
         if (afterBlocked.blocked) {
           await this.context.autoLaunchSkipped(task, role, afterBlocked.noteVersion);
           return;

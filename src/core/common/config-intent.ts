@@ -1,9 +1,10 @@
+import { WORKER_ROLES } from '../../hub/role-catalog.js';
 import {parseStoredInvocationBinding,parseLegacyInvocationBinding, type InvocationBinding} from '../../agents/public/declarations.js';
 /** Pure declarations for the rig's human routing and invocation intent. */
 import { parseAgentRoute, validateAgentRoute } from "../../protocol/agent-command.js";
 import type { AgentRoute } from "../../protocol/types.js";
 
-export const KNOWN_ROLES = ["architect", "executor", "reviewer"] as const;
+export const KNOWN_ROLES = WORKER_ROLES;
 export type RoleDeclarations = Record<string, { agent: string; args?: string[]; [key: string]: unknown }>;
 export type LegacyAgentBinding = { executable: string; args: string[]; prompt: { kind: "stdin" } | { kind: "argv"; index: number } };
 

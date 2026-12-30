@@ -1,13 +1,7 @@
 /** Frozen v2 launch wire types. No runtime or compatibility-facade dependencies. */
 
-/** A command route with explicit argv semantics (agent-command.ts). */
-export interface AgentCommand {
-  agent: string;
-  args: string[];
-}
-
-/** Legacy bare agent name or a parameterized command. */
-export type AgentRoute = string | AgentCommand;
+export type { AgentCommand, AgentRoute } from "./agent-route-types.js";
+import type { AgentCommand, AgentRoute } from "./agent-route-types.js";
 
 /**
  * The two canonical launch doors and the legacy POSIX entry.  The request is
@@ -94,6 +88,7 @@ export interface PosixDirectPlan {
  * the public Context Hub schema.
  */
 export interface LaunchInvocation {
+  workflow?: FrozenWorkflowLaunch;
   protocol_version: 2;
   kind: "round";
   task_id: string;
@@ -121,4 +116,13 @@ export interface LaunchInvocation {
   };
   /** Omitted for the legacy thin-shim transport, which has no approval gate. */
   marker_projection?: LaunchMarkerProjection;
+}
+
+export interface FrozenWorkflowLaunch {
+  continuity_roles: string[];
+  workflow_protocol_version: 1;
+  digest: string;
+  position: string;
+  role: import('./workflow.js').FrozenWorkflowRole;
+  skill_path: string;
 }

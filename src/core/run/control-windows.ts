@@ -15,7 +15,7 @@ import type { listRuns as posixList } from './control-posix.js';
 import { quarantinedMarker } from './repair.js';
 import { CONTROL_PROTOCOL } from './protocol.js';
 import { assertRunIdentity } from './validation.js';
-import { openRunFile, type RunFile } from '../../hub/run-file.js';
+import { openRunFile, type RunFile } from './run-file.js';
 import { WINDOWS_PROTOCOL, WINDOWS_SCOPE, windowsMeta } from './windows-protocol.js';
 /** Resolve native executables once before reserving a run; shell/npm shims belong to the target planner. */
 function nativeExecutable(command: string, cwd: string, env: NodeJS.ProcessEnv): string {

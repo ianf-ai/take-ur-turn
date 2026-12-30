@@ -1,3 +1,4 @@
+import { hostSkillFile } from '../../../src/hub/builtin-machine.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -129,7 +130,7 @@ describe("createTask", () => {
     const { store, root } = newStore();
     const result = await store.createTask({ title: "Auth Refactor!", description: "d", creator: "alice", role: "agent:architect" });
 
-    expect(result).toEqual({ task_id: "auth-refactor", status: "designing", version: 0, warning: "warning: 缺少验收场景节" });
+    expect(result).toMatchObject({ task_id: "auth-refactor", status: "designing", version: 0, warning: "warning: 缺少验收场景节" });
     expect(recordFiles(root, "auth-refactor")).toEqual([]);
     const meta = readMeta(root, "auth-refactor");
     expect(meta.version).toBe(0);
@@ -195,7 +196,7 @@ describe("append", () => {
       model: "gpt-5",
     });
 
-    expect(result).toEqual({ task_id, version: 1, status: "implementing", needs_attention: false });
+    expect(result).toMatchObject({ task_id, version: 1, status: "implementing", needs_attention: false });
     expect(recordFiles(root, task_id)).toEqual(["v001.design.json"]);
     const record = readRecordFile(root, task_id, "v001.design.json");
     expect(record.version).toBe(1);
@@ -946,9 +947,35 @@ describe("snapshotTasks degraded visibility", () => {
       for (const id of [badMeta.task_id, badRecords.task_id, "no-meta-task"]) {
         expect(stderr).toContain(`task ${id} degraded`);
       }
+      stderrWrite.mockClear();
+      expect((await store.snapshotTasks()).degraded).toEqual(snap.degraded);
+      await store.listTasks();
+      expect(stderrWrite).not.toHaveBeenCalled();
     } finally {
       stderrWrite.mockRestore();
     }
+  });
+
+  it("logs changed damage and recurrence after recovery, while probing failed reads on every scan", async () => {
+    const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    try {
+      const { store, root } = newStore();
+      const { task_id } = await store.createTask({ title: "Damage Edges", description: "d", creator: "human", role: "human" });
+      const file = path.join(taskDir(root, task_id), "meta.json");
+      const healthy = readFileSync(file, "utf8");
+      writeFileSync(file, '{ broken');
+      expect((await store.snapshotTasks()).degraded).toEqual([task_id]);
+      await store.snapshotTasks();
+      expect(stderr).toHaveBeenCalledTimes(1);
+      writeFileSync(file, JSON.stringify({ task_id }));
+      expect((await store.snapshotTasks()).degraded).toEqual([task_id]);
+      expect(stderr).toHaveBeenCalledTimes(2);
+      writeFileSync(file, healthy);
+      expect((await store.snapshotTasks()).degraded).toEqual([]);
+      writeFileSync(file, JSON.stringify({ task_id }));
+      expect((await store.snapshotTasks()).degraded).toEqual([task_id]);
+      expect(stderr).toHaveBeenCalledTimes(3);
+    } finally { stderr.mockRestore(); }
   });
 
   it("one degraded task reports every corrupt record file in its warning", async () => {
@@ -1272,6 +1299,7 @@ describe("repairMeta (meta-rebuild)", () => {
     expect(meta.created_at).toBe("2026-08-30T08:00:00.000Z");
     // records untouched — append-only invariant
     expect(readRecordFile(root, task_id, "v002.code_changes.json")).toEqual(originalRecord);
+    await store.freezeExisting(); // repaired legacy metadata requires explicit binding
     // the task is back: append works again
     const appended = await store.append(task_id, { role: "human", content_type: "decision", payload: { ...validPayload(), decision: "close" } });
     expect(appended.version).toBe(3);
@@ -1313,6 +1341,7 @@ describe("repairMeta (meta-rebuild)", () => {
 
     const result = await store.repairMeta(task_id, { title: "Interrupted", flow: "full" });
     expect(result.version).toBe(0);
+    await store.freezeExisting();
     const snap2 = await store.snapshotTasks();
     expect(snap2.degraded).toEqual([]);
     expect(snap2.tasks.map((t) => t.task_id)).toEqual([task_id]);
@@ -1647,6 +1676,7 @@ describe("task ID dot hygiene", () => {
     const original = readFileSync(recordPath);
     if (damage === "corrupt") writeFileSync(path.join(taskDir(root, id), "meta.json"), "{bad");
     expect(await store.repairMeta(id, { title: "Recovered" })).toMatchObject({ task_id: id, version: 1 });
+    await store.freezeExisting();
     expect(await store.readTask(id)).toMatchObject({ title: "Recovered", status: "implementing" });
     expect((await store.snapshotTasks()).degraded).not.toContain(id);
     expect(readFileSync(recordPath)).toEqual(original);
@@ -1679,8 +1709,10 @@ describe("spec diagnostic contract", () => {
     vi.mocked(derive).mockImplementation(actual.derive);
   });
   it("uses all four headings from the actual host freeze template (each mutation breaks parity)", () => {
-    const host = readFileSync(new URL('../../../skills/host.md', import.meta.url), 'utf8');
-    const template = host.split('### 开工盘点与范围冻结')[1]!.match(/```markdown\n([\s\S]*?)```/u)![1]!;
+    const host = readFileSync(hostSkillFile('host.md'), 'utf8');
+    const templates = [...host.matchAll(/^```markdown\n([\s\S]*?)^```/gmu)];
+    expect(templates).toHaveLength(1);
+    const template = templates[0]![1]!;
     const headings = (text: string) => [...text.matchAll(/^## (.+)$/gmu)].map(m => m[1]);
     expect(headings(template)).toEqual([...TASK_SPEC_HEADINGS]);
     for (const heading of TASK_SPEC_HEADINGS) {
@@ -1711,6 +1743,7 @@ describe("spec diagnostic contract", () => {
     const recordsBefore = recordFiles(root, task_id).map(name => readFileSync(path.join(taskDir(root, task_id), name), 'utf8'));
     writeFileSync(path.join(taskDir(root, task_id), 'meta.json'), '{'); // isolated corruption fixture
     await store.repairMeta(task_id, {description, flow: 'direct'});
+    await store.freezeExisting();
     expect(readMeta(root, task_id).warnings).toEqual(published.warnings);
     expect(recordFiles(root, task_id).map(name => readFileSync(path.join(taskDir(root, task_id), name), 'utf8'))).toEqual(recordsBefore);
     expect((await store.append(task_id, {role: 'human', content_type: 'note', payload: validPayload({ack: true})})).needs_attention).toBe(false);

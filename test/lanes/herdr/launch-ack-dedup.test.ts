@@ -1,3 +1,5 @@
+import { frozenTask, frozenState } from '../../helpers/frozen-workflow.js';
+vi.mock('../../../src/core/launcher/frozen-workflow.js', async original => (await import('../../helpers/frozen-workflow.js')).workflowUnitMocks(await original()));
 import { planForPlatform } from '../../../src/core/launcher/target-resolver.js';
 import { fixtureExecutable } from "../../helpers/executable.js";
 import { mkdtempSync } from 'node:fs';
@@ -43,7 +45,7 @@ it.each(['tui', 'detached'] as const)('%s: ack returning waiting_for to reviewer
   const paneMark = vi.fn(async () => ({ version: entry.version + 1 }));
   const logs: string[] = [];
   const notifier = new Notifier({ url: 'http://hub.test', eventPort: 1, interval: 1, stallTimeoutMin: 0 }, {
-    fetchState: async () => structuredClone(state), readLog: async () => [...records],
+    fetchState: async () => frozenState(structuredClone(state)), readLog: async () => [...records],
     readLaunchMode: async () => mode, headlessRuntime: runtime,
     launchInvocation: paneLaunch, markLaunched: paneMark,
     // Dedup is the subject; supply an already-frozen modeled host plan.

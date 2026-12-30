@@ -15,8 +15,8 @@ import { stopRun, attachRun } from '../../../src/core/run/control-windows.js';
 import { BrokerClient, MAX_BROKER_FRAME } from '../../../src/core/run/windows-broker.js';
 import { taskOccupants } from '../../../src/core/run/admission.js';
 import { requireRunPlatform } from '../../../src/core/run/control-contract.js';
-vi.mock('../../../src/hub/windows-run-file.js', async original => ({
-    ...await original<typeof import('../../../src/hub/windows-run-file.js')>(),
+vi.mock('../../../src/core/run/windows-run-file.js', async original => ({
+    ...await original<typeof import('../../../src/core/run/windows-run-file.js')>(),
     readWindowsRunMeta: (file: string) => readFileSync(file),
     createWindowsRunFileSession: () => ({ open: (file: string) => open(file, 'r'), close: async () => {} }),
 }));
@@ -54,10 +54,10 @@ function environment(f: Awaited<ReturnType<typeof fixture>>) {
     const controller = new WindowsStopController(f.store, f.meta, broker, { now: () => time });
     return { controller, broker, calls, advance: (n: number) => { time += n; }, observe: (o: WindowsObservation) => { observation = o; } };
 }
-it('freezes POSIX process control apart from invocation and contract snapshot transport and preserves its platform guard', async () => {
+it('freezes the POSIX control baseline including sealed-stop reevaluation and preserves its platform guard', async () => {
+    // Sealed-stop reevaluation belongs to this POSIX control baseline.
     // Invocation and contract snapshot transport add options, IPC facts and
-    // pre-spawn intent fields. Keep the original blob ruler
-    // unchanged: every other byte, including all control flow, must match.
+    // pre-spawn intent fields; every other byte must match the baseline.
     const current = readFileSync(new URL('../../../src/core/run/control-posix.ts', import.meta.url), 'utf8');
     const original = Buffer.from(current
       .replace("import {validateInput,type InvocationInput} from './input.js';\n", '')
@@ -73,7 +73,7 @@ it('freezes POSIX process control apart from invocation and contract snapshot tr
       .replace('StartOptions { profile?: string;', 'StartOptions {')
       .replace('supervisor.send({ profile:contract, root:', 'supervisor.send({ root:'));
 
-    expect(createHash('sha1').update(`blob ${original.length}\0`).update(original).digest('hex')).toBe('c587f0b51c90a5498e78a10c9e12556fa2b609b8');
+    expect(createHash('sha1').update(`blob ${original.length}\0`).update(original).digest('hex')).toBe('18b559ffd024a7c770e8624b089e5d9da3c57673');
     expect(() => requireRunPlatform('win32')).not.toThrow();
 });
 it('serializes overlapping steps and performs Break /T /F once with separate budgets and durable intents', async () => {

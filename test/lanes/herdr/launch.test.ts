@@ -1,12 +1,13 @@
+import { frozenTask, frozenState } from '../../helpers/frozen-workflow.js';
 import { describe, expect, it, vi } from "vitest";
 import type { ContextRecord } from "../../../src/protocol/types.js";
 
-vi.mock("../../../src/hub/hub-client.js", () => ({
+vi.mock("../../../src/core/hub-client.js", () => ({
   hubPublish: vi.fn(),
   hubRead: vi.fn(),
 }));
 
-import { hubPublish } from "../../../src/hub/hub-client.js";
+import { hubPublish, hubRead } from "../../../src/core/hub-client.js";
 import { launchBlocked, markLaunched, resolveLaunchTarget } from "../../../src/core/launcher/launch.js";
 
 function record(
@@ -33,12 +34,11 @@ function launch(version: number, role = "executor", via: "start-next" | "auto" =
 }
 
 describe("launchBlocked", () => {
-  it("releases only the completed marker verified by the detached owner", () => {
+  it("keeps notes-only and historical recovery markers effective", () => {
     const records = [launch(1), record(2, "note", {}, "executor"), record(3, "note", {}, "executor")];
     expect(launchBlocked(records, "executor", undefined, "direct")).toEqual({ blocked: true, noteVersion: 1 });
-    expect(launchBlocked(records, "executor", undefined, "direct", new Set([1]))).toEqual({ blocked: false, recoveryVersion: 1 });
-    expect(launchBlocked([...records, launch(4)], "executor", undefined, "direct", new Set([1]))).toEqual({ blocked: true, noteVersion: 4 });
-    expect(launchBlocked(records, "executor", undefined, "direct", new Set([2]))).toEqual({ blocked: true, noteVersion: 1 });
+    const historical = record(4, "note", { launch: { role: "executor", base_version: 3, recovery_of_version: 1 } });
+    expect(launchBlocked([...records, historical], "executor", undefined, "direct")).toEqual({ blocked: true, noteVersion: 4 });
   });
   it("allows a role with no launch marker", () => {
     expect(launchBlocked([record(1, "design")], "executor")).toEqual({ blocked: false });
@@ -238,12 +238,13 @@ describe("resolveLaunchTarget", () => {
   });
 
   it("cast hit overrides the file chain; partial cast falls back for unlisted roles", async () => {
+    vi.mocked(hubRead).mockResolvedValue(frozenTask({task_id:"t-cast",title:"cast",status:"implementing",versions:[]}));
     vi.stubGlobal(
       "fetch",
       vi.fn(async () => ({
         ok: true,
         status: 200,
-        json: async () => ({
+        json: async () => frozenState({
           tasks: [
             { task_id: "other", cast: {} },
             { task_id: "t-cast", cast: { executor: "codex", reviewer: "codex" } },

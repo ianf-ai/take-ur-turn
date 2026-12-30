@@ -1,3 +1,4 @@
+import { assertWorkflowProtocol, checkedWorkflow, WorkflowProtocolError } from '../../protocol/workflow-consumption.js';
 /**
  * One serialized compare queue and one successful /state snapshot.
  * Gate → whitelist → dedup → lane planning/marker stays on this queue.
@@ -5,20 +6,24 @@
  * The shared cache and notification clocks each have a single injected owner.
  */
 import path from 'node:path';
+import { CheckoutPreflightError } from '../preflight/index.js';
 import { RepeatedDiagnostics, diagnosticLedger } from '../logging/repeated-diagnostics.js';
 import { readConfigFile, type LaunchMode } from '../common/config.js';
-import { HUB_FETCH_TIMEOUT_MS } from '../../hub/hub-client.js';
-import { launchBlocked, isWakeNote, latestRecordVersion, currentRoundStartedAt, type NoteWake } from '../launcher/launch.js';
+import { HUB_FETCH_TIMEOUT_MS, hubRead } from '../hub-client.js';
+import { latestStatusFlipVersion } from '../../hub/state-machine.js';
+import { isWakeNote, latestRecordVersion, currentRoundStartedAt, type NoteWake } from '../launcher/launch.js';
 import { assertLaunchStateGate, bindLaunchBaseVersion } from "../../protocol/launch-policy.js";
 import type { ContextRecord, LaunchRequest } from '../../protocol/types.js';
 import type { StateTask, StateResponse, StateAuto, NotifyOptions, SharedNotifierDeps, InteractiveLanePort, DetachedLanePort } from './shared-contracts.js';
-import { autoWhitelisted } from './shared-contracts.js';
+import { DEFAULT_NOTIFIER_ELIGIBILITY, type NotifierEligibilityPort, type PollEligibilityFacts } from './eligibility.js';
 import type { NotifierLogCache } from './log-cache.js';
 import type { NotifierNotifications } from './notifications.js';
 
 export function stateUrlOf(url: string): string {
   return `${url.replace(/\/+$/, "")}/state`;
 }
+
+const workflowCache = new Map<string, import("../../protocol/workflow.js").WorkflowSnapshot>();
 
 export async function defaultFetchState(url: string): Promise<StateResponse> {
   // Every Hub fetch is bounded — a wedged/half-open hub
@@ -35,7 +40,21 @@ export async function defaultFetchState(url: string): Promise<StateResponse> {
     throw e;
   }
   if (!res.ok) throw new Error(`GET ${url} → HTTP ${res.status}`);
-  return (await res.json()) as StateResponse;
+  const state = (await res.json()) as StateResponse;
+  assertWorkflowProtocol(state);
+  for (const task of state.tasks) {
+    if (!task.workflow_digest) continue;
+    let snapshot = workflowCache.get(task.workflow_digest);
+    if (!snapshot) {
+      const read = await hubRead(url.replace(/\/state.*$/u, ''), task.task_id);
+      if (read.workflow_digest !== task.workflow_digest || !read.workflow_snapshot) throw new Error('workflow state/read digest mismatch');
+      snapshot = read.workflow_snapshot;
+      if (workflowCache.size >= 64) workflowCache.delete(workflowCache.keys().next().value!);
+      workflowCache.set(task.workflow_digest, snapshot);
+    }
+    task.workflow_snapshot = snapshot;
+  }
+  return state;
 }
 
 /** An unchanged flow_mode is re-echoed at most this often, so the
@@ -69,6 +88,10 @@ export class NotifierEngine {
    *  task's records or round actually change. */
   private catchupAttempted = new Map<string, { waitingFor: string; version: number }>();
 
+  /** A checkout refusal survives progress notes and ack. Only an online human
+   * instruction or a later real round can re-arm automatic launch. */
+  private checkoutRefusals = new Map<string, { version: number }>();
+
   /** Degraded ids as of the last successful poll;
    *  null before the first fetch. */
   private lastDegraded: Set<string> | null = null;
@@ -78,6 +101,7 @@ export class NotifierEngine {
 
   /** Last observed flow_mode; null before the first successful fetch. */
   private lastFlowMode: string | null = null;
+  private notifyConfig: unknown;
 
   /** When the last flow_mode line (change or echo) was logged. */
   private lastModeEchoAt = 0;
@@ -98,6 +122,7 @@ export class NotifierEngine {
     private readonly notifications: NotifierNotifications,
     private readonly interactive: InteractiveLanePort,
     private readonly detached: DetachedLanePort,
+    private readonly eligibility: NotifierEligibilityPort = DEFAULT_NOTIFIER_ELIGIBILITY,
   ) {
     this.diagnostics = new RepeatedDiagnostics(line => this.log(line), () => this.deps.now(), undefined, undefined, diagnosticLedger(rigRoot, 'notifier'));
     this.stateUrl = stateUrlOf(options.url);
@@ -109,6 +134,7 @@ export class NotifierEngine {
     this.pending = false;
     if (this.pollTimer !== null) { clearInterval(this.pollTimer); this.pollTimer = null; }
     this.pendingNoteScans.clear();
+    this.checkoutRefusals.clear();
     this.diagnostics.clear();
   }
 
@@ -143,6 +169,12 @@ export class NotifierEngine {
     let state: StateResponse;
     try {
       state = await this.deps.fetchState(`${this.stateUrl}?include=closed`);
+      assertWorkflowProtocol(state);
+      for (const task of state.tasks) {
+        if (task.workflow_snapshot) checkedWorkflow(task);
+        const previous = this.currentSnapshot?.get(task.task_id);
+        if (previous?.workflow_digest && previous.workflow_digest !== task.workflow_digest) throw new WorkflowProtocolError(`task ${task.task_id} changed its frozen workflow digest`);
+      }
     } catch (e) {
       // Output-only aggregation; retain the snapshot, interval and retries.
       await this.diagnostics.repeat('poll', (e as Error).message, `poll failed: ${(e as Error).message}; keeping snapshot, retrying next interval`);
@@ -154,6 +186,7 @@ export class NotifierEngine {
     await this.diagnostics.recover('poll');
     // Channel set rebuilt from /state's notify key EVERY poll.
     this.notifications.configure(state);
+    this.notifyConfig = state.notify;
     // routing maps refreshed every poll too — workspace.json edits apply
     // without restart; a failed load keeps the previous maps (events before
     // the first successful load degrade to the no-mapping path).
@@ -177,6 +210,9 @@ export class NotifierEngine {
     const prevDegraded = this.lastDegraded;
     const now = this.deps.now();
     this.currentSnapshot = new Map(state.tasks.map((t) => [t.task_id, t]));
+    for (const id of this.checkoutRefusals.keys()) {
+      if (!this.currentSnapshot.has(id) && !state.degraded?.includes(id)) this.checkoutRefusals.delete(id);
+    }
     // Catch-up bookkeeping tracks live candidates only; a task absent from
     // tasks[] (degraded/vanished) rebuilds its streak after recovery anyway.
     if (this.zeroActionStreaks.size > 0) {
@@ -194,7 +230,7 @@ export class NotifierEngine {
       const task = this.currentSnapshot.get(taskId);
       if (state.flow_mode !== "auto" || task === undefined || task.needs_attention ||
         task.status !== scan.status || task.waiting_for !== scan.waiting_for ||
-        !autoWhitelisted(state.auto, task.waiting_for.slice("agent:".length)) ||
+        !this.eligibility.whitelisted(state.auto, task.waiting_for.slice("agent:".length)) ||
         task.version === undefined || task.version < (prev?.get(taskId)?.version ?? scan.version)) {
         this.pendingNoteScans.delete(taskId);
       }
@@ -308,7 +344,7 @@ export class NotifierEngine {
     // notification branches: the close itself stays notification-silent (the
     // waiting_for → "none" early return below), and a rising needs_attention
     // must not swallow the reap either.
-    if (before !== undefined && before.status !== "closed" && after.status === "closed") {
+    if (before !== undefined && before.state_properties?.absorbing === false && after.state_properties?.absorbing === true) {
       if (await this.detached.closeTask(after)) this.interactive.cleanupTaskResources(after.task_id);
     }
     const pendingApprovalEntering = this.notifications.updatePendingApprovalEdge(after);
@@ -317,7 +353,7 @@ export class NotifierEngine {
     // before, so brand-new tasks notify (absent → agent:* is a change) but a
     // snapshot-miss with waiting_for "none" stays silent.
     const beforeWf = before?.waiting_for ?? "none";
-    const wfChanged = beforeWf !== after.waiting_for;
+    const wfChanged = beforeWf !== after.waiting_for || (after.waiting_for.startsWith("agent:") && before?.status !== after.status);
     const attentionRising = after.needs_attention && before?.needs_attention !== true;
     // Reuse the existing edge bookkeeping. Detach I/O just like cleanup:
     // failure is logged once and never retried by subsequent quiet polls.
@@ -327,7 +363,7 @@ export class NotifierEngine {
     // Merge log (log-only, no behavior change): version jumped
     // by more than 1 → intermediate rounds landed between polls and were never
     // observed as separate snapshots — including same-endpoint merges (e.g.
-    // code_changes + fail review both landing: executor→reviewer→executor,
+    // code_changes + fail review both landing: implementation→review→implementation,
     // waiting_for unchanged end-to-end, a full round silently swallowed).
     // Not gated on wfChanged for exactly that reason.
     // before absent (new task) or version field absent (older hub) → ignore.
@@ -341,78 +377,51 @@ export class NotifierEngine {
       );
     }
 
-    if (attentionRising) {
-      // Anomaly notification; suppresses the same-tick FLOW notification
-      // (the waiting_for edge below) but never the approval edge: a
-      // task entering pending_approval with needs_attention set in the same
-      // poll gets BOTH — the human must still receive the decide guidance,
-      // or the approval chain is lost until a restart. Never contains
-      // warnings content; the human runs `tut read` for
-      // the cause.
-      await this.notifications.sendAll({
-        title: `TUT ${after.task_id}: needs attention`,
-        body: `${after.title} — status: ${after.status}: run \`tut read ${after.task_id}\` for warnings`,
-        task_id: after.task_id,
-      });
-      return;
+    const decision = this.eligibility.edge({
+      task: after, flowMode, auto, attentionRising, approvalEntering: pendingApprovalEntering,
+      waitingForChanged: wfChanged, noteWake: noteWake !== undefined, catchup,
+    });
+    switch (decision.kind) {
+      case 'attention':
+        await this.notifications.sendAll({
+          title: `TUT ${after.task_id}: needs attention`,
+          body: `${after.title} — status: ${after.status}: run \`tut read ${after.task_id}\` for warnings`,
+          task_id: after.task_id,
+        });
+        return;
+      case 'approval':
+      case 'none':
+        return;
+      case 'catchup':
+        await this.autoLaunch(after, decision.role);
+        return;
+      case 'manual':
+        await this.notifications.sendAll({
+          title: `TUT ${after.task_id}: waiting for ${after.waiting_for}`,
+          body: `${after.title} — status: ${after.status}; waiting for: ${after.waiting_for}`,
+          task_id: after.task_id,
+        });
+        return;
+      case 'gate':
+        await this.notifications.sendAll({
+          title: `TUT ${after.task_id}: human decision needed`,
+          body: `${after.title} — status: ${after.status}; waiting for: ${after.waiting_for}; auto launch withheld (${decision.reason})`,
+          task_id: after.task_id,
+        });
+        return;
+      case 'whitelist':
+        this.log(
+          `[${after.task_id}] auto launch withheld: role '${decision.role}' not in launch whitelist (config.json auto.launch_roles)`,
+        );
+        await this.notifications.sendAll({
+          title: `TUT ${after.task_id}: auto launch withheld`,
+          body: `${after.title} — status: ${after.status}; waiting for: ${after.waiting_for}; auto launch withheld: role '${decision.role}' not in launch whitelist (config.json auto.launch_roles)`,
+          task_id: after.task_id,
+        });
+        return;
+      case 'launch':
+        await this.autoLaunch(after, decision.role, noteWake);
     }
-    if (pendingApprovalEntering) {
-      // Approval is a first-class state edge rather than a side effect of
-      // waiting_for. This also covers snapshots where the task was already
-      // waiting for a human before it entered pending_approval.
-      return;
-    }
-    if (!wfChanged && !noteWake) {
-      // Catch-up acting: the decision line announced it for this exact
-      // round-state (action=launch (catch-up)); autoLaunch re-runs every gate
-      // and the dedup internally, so a state that moved between line and act
-      // stays safe.
-      if (catchup && flowMode === "auto" && after.waiting_for.startsWith("agent:")) {
-        await this.autoLaunch(after, after.waiting_for.slice("agent:".length));
-      }
-      return;
-    }
-    if (after.waiting_for === "none") return; // human closed / wound down — silent
-
-    if (flowMode !== "auto") {
-      // Manual mode only reports the task, status, and who moves next.
-      await this.notifications.sendAll({
-        title: `TUT ${after.task_id}: waiting for ${after.waiting_for}`,
-        body: `${after.title} — status: ${after.status}; waiting for: ${after.waiting_for}`,
-        task_id: after.task_id,
-      });
-      return;
-    }
-
-    // --- auto branch gate (see module doc for the exact rule) ---
-    const gated = this.autoGateReason(after);
-    if (gated !== null) {
-      await this.notifications.sendAll({
-        title: `TUT ${after.task_id}: human decision needed`,
-        body: `${after.title} — status: ${after.status}; waiting for: ${after.waiting_for}; auto launch withheld (${gated})`,
-        task_id: after.task_id,
-      });
-      return;
-    }
-    const role = after.waiting_for.slice("agent:".length);
-    // --- auto-mode launch whitelist ---
-    // Order is pinned: gate → WHITELIST → dedup (launch note) → markLaunched →
-    // launch. A withheld round must NOT append a launch marker — the human's
-    // `tut start-next` for the same round would hit ALREADY_LAUNCHED otherwise.
-    // Absent/empty/malformed whitelist withholds everything (conservative
-    // default; the enabler fills launch_roles in explicitly).
-    if (!autoWhitelisted(auto, role)) {
-      this.log(
-        `[${after.task_id}] auto launch withheld: role '${role}' not in launch whitelist (config.json auto.launch_roles)`,
-      );
-      await this.notifications.sendAll({
-        title: `TUT ${after.task_id}: auto launch withheld`,
-        body: `${after.title} — status: ${after.status}; waiting for: ${after.waiting_for}; auto launch withheld: role '${role}' not in launch whitelist (config.json auto.launch_roles)`,
-        task_id: after.task_id,
-      });
-      return;
-    }
-    await this.autoLaunch(after, role, noteWake);
   }
 
   /**
@@ -423,16 +432,11 @@ export class NotifierEngine {
    * including pending_approval) reports "pending human decision". Previous
    * status is deliberately NOT consulted: pending_approval → revising can only
    * happen via decision(reject) — a human has already acted, and the only legal
-   * revising → reviewing → pending_approval cycle relies on the executor being
+   * revising → reviewing → pending_approval cycle relies on the implementation worker being
    * auto-launched there. Returns the withhold reason, or null to launch.
    */
   autoGateReason(after: StateTask): string | null {
-    if (after.needs_attention) return "needs_attention set";
-    if (!after.waiting_for.startsWith("agent:")) {
-      if (after.waiting_for === "human") return "pending human decision";
-      return `waiting_for ${after.waiting_for} is not launchable`;
-    }
-    return null;
+    return this.eligibility.gateReason(after);
   }
 
   /**
@@ -469,9 +473,10 @@ export class NotifierEngine {
       if (!task.waiting_for.startsWith("agent:")) continue;
       const role = task.waiting_for.slice("agent:".length);
       const gate = this.autoGateReason(task);
-      const whitelisted = autoWhitelisted(state.auto, role);
+      const whitelisted = this.eligibility.whitelisted(state.auto, role);
       let dedup = gate !== null ? "n/a (gate withheld)" : "n/a (not whitelisted)";
       let roundStartedAt: number | undefined;
+      let refusalWithheld = this.checkoutRefusals.has(task.task_id);
       if (gate === null && whitelisted) {
         const beforeVersion = this.pendingNoteScans.get(task.task_id)?.version ?? prev?.get(task.task_id)?.version;
         const afterVersion = task.version;
@@ -481,7 +486,7 @@ export class NotifierEngine {
           const records = await this.logs.fullLog(task.task_id, task);
           // The current round's start — the stop-cancellation scope for the
           // catch-up decision below (same log read, same flow discipline).
-          roundStartedAt = currentRoundStartedAt(records, task.flow);
+          roundStartedAt = currentRoundStartedAt(records, task.flow, task.workflow_snapshot);
           this.pendingNoteScans.delete(task.task_id);
           if (scanNotes) {
             // Keep this cutoff across read retries: observing stop cancels
@@ -492,7 +497,23 @@ export class NotifierEngine {
                 ? Math.max(max, record.version) : max, 0);
             if (version > 0) noteWakes.set(task.task_id, { version });
           }
-          const blocked = launchBlocked(records, role, noteWakes.get(task.task_id), task.flow, this.detached.completedLaunches?.(task, records));
+          const refusal = this.checkoutRefusals.get(task.task_id);
+          if (refusal !== undefined) {
+            // Never consume records beyond the /state snapshot, even when the
+            // incremental read raced a newer append. Progress and ack do not
+            // constitute a new instruction, including after a manual repair.
+            const observed = records.filter(record => task.version !== undefined && record.version <= task.version);
+            const newRound = latestStatusFlipVersion(observed, task.flow, task.workflow_snapshot) > refusal.version;
+            const humanInstruction = scanNotes && observed.some(record =>
+              record.version > Math.max(refusal.version, beforeVersion) && record.role === 'human' && isWakeNote(record));
+            if (newRound || humanInstruction) {
+              this.checkoutRefusals.delete(task.task_id);
+              refusalWithheld = false;
+            } else {
+              noteWakes.delete(task.task_id);
+            }
+          }
+          const blocked = this.eligibility.dedup(records, role, noteWakes.get(task.task_id), task.flow, task.workflow_snapshot);
           dedup = blocked.blocked ? `launched@v${blocked.noteVersion}` : "fresh";
         } catch (e) {
           dedup = `unreadable (${(e as Error).message})`;
@@ -501,80 +522,27 @@ export class NotifierEngine {
           });
         }
       }
-      // Recovery tick: the first tasks[] sight after a
-      // degraded / vanished stay suppresses flow edges below — the decision
-      // line must say so instead of announcing a launch that will not happen.
-      const recoveryEdge = recoveredIntoTasks?.has(task.task_id) === true;
-      let action: string;
-      // Only the exact quiet arm (below) may count toward catch-up; every
-      // other verdict resets the streak — the situation changed.
-      let quiet = false;
-      if (recoveryEdge) {
-        action = "none (recovery edge — first tasks[] sight after degraded/vanished; flow edges suppressed this poll)";
-      } else if (gate !== null) {
-        action = `withheld (gate: ${gate})`;
-      } else if (!whitelisted) {
-        action = `withheld (role '${role}' not in launch whitelist)`;
-      } else if (dedup === "fresh") {
-        if (prev === null) {
-          action = "none (baseline poll; acting is edge-triggered)";
-        } else {
-          const beforeWf = prev.get(task.task_id)?.waiting_for ?? "none";
-          if (beforeWf !== task.waiting_for) {
-            action = `launch (waiting_for edge ${beforeWf} → ${task.waiting_for})`;
-          } else if (noteWakes.has(task.task_id)) {
-            action = "launch (non-ack note edge)";
-          } else {
-            // A /state entry without a version (older hub) can never prove a
-            // stable round-state — the same discipline as pendingNoteScans:
-            // no bookkeeping, plain quiet line, edge-only acting.
-            if (task.version !== undefined) {
-              quiet = true;
-              const entry = this.zeroActionStreaks.get(task.task_id);
-              if (entry !== undefined && entry.waitingFor === task.waiting_for && entry.version === task.version) {
-                entry.streak += 1;
-              } else {
-                this.zeroActionStreaks.set(task.task_id, { waitingFor: task.waiting_for, version: task.version, streak: 1 });
-              }
-              const attempted = this.catchupAttempted.get(task.task_id);
-              const attemptedThisState = attempted !== undefined && attempted.waitingFor === task.waiting_for && attempted.version === task.version;
-              // An observed stop cancels only the round it interrupted: the
-              // catch-up is withheld without a human instruction registered
-              // after the stop AND while the current round still started at
-              // or before it (a flip strictly after the stop is a genuinely
-              // new round whose candidate was never cancelled).
-              const catchupWithheld = this.zeroActionStreaks.get(task.task_id)!.streak >= 2 && !attemptedThisState &&
-                !this.detached.catchupAllowed(task.task_id, roundStartedAt);
-              if (this.zeroActionStreaks.get(task.task_id)!.streak >= 2 && !attemptedThisState && !catchupWithheld) {
-                action = "launch (catch-up)";
-                catchups.add(task.task_id);
-                this.catchupAttempted.set(task.task_id, { waitingFor: task.waiting_for, version: task.version });
-                this.zeroActionStreaks.delete(task.task_id);
-              } else if (catchupWithheld) {
-                action = "none (catch-up withheld: an observed stop cancelled this round's launch; a new human instruction or round re-arms it)";
-              } else {
-                action = attemptedThisState
-                  ? "none (no waiting_for edge since last poll; catch-up already attempted for this round-state)"
-                  : "none (no waiting_for edge since last poll)";
-              }
-            } else {
-              action = "none (no waiting_for edge since last poll)";
-            }
-          }
-        }
-      } else if (dedup.startsWith("launched@")) {
-        action = `none (already launched; ${dedup})`;
-      } else {
-        // Edge-on-this-poll leftover: with an edge on THIS poll the
-        // action is not "none" — autoLaunch re-reads the log inside its own
-        // dedup stage and acts on that read, not on this poll's failed one.
-        const edge = prev !== null
-          && ((prev.get(task.task_id)?.waiting_for ?? "none") !== task.waiting_for || noteWakes.has(task.task_id));
-        action = edge
-          ? `launch attempt this poll (dedup re-read inside autoLaunch; poll read ${dedup})`
-          : `none this poll; an edge would re-read the log (dedup ${dedup})`;
+      const facts: PollEligibilityFacts = {
+        task, before: prev?.get(task.task_id), baseline: prev === null,
+        recovered: recoveredIntoTasks?.has(task.task_id) === true,
+        gate, whitelisted, dedup, noteWake: noteWakes.has(task.task_id),
+        streak: this.zeroActionStreaks.get(task.task_id), attempted: this.catchupAttempted.get(task.task_id),
+      };
+      let decision = this.eligibility.poll(facts);
+      if (refusalWithheld) {
+        decision = { action: 'none (checkout preflight refused; waiting for an explicit human instruction or new round)', quiet: false, catchup: false };
       }
-      if (!quiet) this.zeroActionStreaks.delete(task.task_id);
+      if (decision.catchup && !this.detached.catchupAllowed(task.task_id, roundStartedAt)) {
+        decision = this.eligibility.poll({ ...facts, catchupAllowed: false });
+      }
+      if (decision.nextStreak !== undefined) this.zeroActionStreaks.set(task.task_id, decision.nextStreak);
+      if (decision.catchup) {
+        catchups.add(task.task_id);
+        this.catchupAttempted.set(task.task_id, { waitingFor: decision.nextStreak.waitingFor, version: decision.nextStreak.version });
+        this.zeroActionStreaks.delete(task.task_id);
+      }
+      if (!decision.quiet) this.zeroActionStreaks.delete(task.task_id);
+      const { action } = decision;
       const decisionLine =
         `[${task.task_id}] auto-decision: waiting_for=${task.waiting_for}` +
         ` | gate=${gate === null ? "pass" : `blocked (${gate})`}` +
@@ -627,6 +595,10 @@ export class NotifierEngine {
 
   async autoLaunch(task: StateTask, role: string, noteWake?: NoteWake): Promise<void> {
     if (this.closed) return;
+    if (this.checkoutRefusals.has(task.task_id)) {
+      this.log(`[${task.task_id}] auto launch withheld after checkout preflight refusal; waiting for an explicit human instruction or new round`);
+      return;
+    }
     const request: LaunchRequest = {
       kind: "round",
       task_id: task.task_id,
@@ -662,7 +634,7 @@ export class NotifierEngine {
       return;
     }
 
-    const blocked = launchBlocked(records, role, noteWake, task.flow);
+    const blocked = this.eligibility.dedup(records, role, noteWake, task.flow, task.workflow_snapshot);
     // A covering marker can have arrived after /state. It already registered
     // this note attempt, even though binding the now-stale state would fail.
     if (noteWake !== undefined && blocked.blocked) {
@@ -701,6 +673,12 @@ export class NotifierEngine {
 
   async autoLaunchFailed(task: StateTask, role: string, error: unknown): Promise<void> {
     const message = (error as Error).message;
+    if (error instanceof CheckoutPreflightError) {
+      // Without a version, no later record can safely prove it postdates the
+      // refused attempt. The independent manual start-next door remains usable.
+      this.checkoutRefusals.set(task.task_id, { version: task.version ?? Infinity });
+      this.interactive.reportLaunchRefusal?.(task, role, message, this.notifyConfig);
+    }
     this.log(`launch failed for ${task.task_id} (${role}): ${message}`);
     await this.notifications.sendAll({
       title: `TUT ${task.task_id}: auto launch failed`,

@@ -1,15 +1,22 @@
+vi.mock('../../../src/herdr/launcher/process.js', async original => {
+ const actual=await original<typeof import('../../../src/herdr/launcher/process.js')>();
+ return {...actual,runInternalLaunchInvocation:(invocation:import('../../../src/protocol/launch-types.js').LaunchInvocation,options?:any)=>fixtureInvocationChild(invocation,actual.runInternalLaunchInvocation,options)};
+});
+import {fixtureInvocationChild} from '../../helpers/launch-hub.js';
+vi.mock('../../../src/core/launcher/frozen-workflow.js', async original => (await import('../../helpers/frozen-workflow.js')).workflowUnitMocks(await original()));
+import { frozenTask, frozenState } from '../../helpers/frozen-workflow.js';
 import { measurement } from '../../environment.js';
 import { spawnFactProbeDefault } from "../../../src/core/launcher/target/windows-facts.js";
 import { fixtureExecutable } from "../../helpers/executable.js";
 import { withTemporaryDirectoryCleanup } from "../../helpers/temporary-directory.js";
 // Endpoint ownership/discovery is exercised with real HTTP in rig-discovery.test.ts.
-vi.mock("../../../src/hub/rig-discovery.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../../src/hub/rig-discovery.js")>()),
+vi.mock("../../../src/core/rig/discovery.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../src/core/rig/discovery.js")>()),
   resolveCliHubUrl: async (url: string) => url,
 }));
 
 import { agentFixture } from "../../rig-fixtures.js";
-import { rigLabel } from "../../../src/hub/rig-identity.js";
+import { rigLabel } from "../../../src/core/rig/identity.js";
 /**
  * Platform target resolution and executable-presence boundary.
  *
@@ -33,14 +40,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // The start-next wiring test mocks the Hub client the same way as
 // test/lanes/herdr/cli-start-next.test.ts: the door must fail its Windows target pre-check
 // BEFORE the launch marker (hubPublish must never fire).
-vi.mock("../../../src/hub/hub-client.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../../src/hub/hub-client.js")>()),
+vi.mock("../../../src/core/hub-client.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../src/core/hub-client.js")>()),
   hubPublish: vi.fn(),
   hubRead: vi.fn(),
 }));
 
 import { main } from "../../../src/cli.js";
-import { hubPublish, hubRead } from "../../../src/hub/hub-client.js";
+import { hubPublish, hubRead } from "../../../src/core/hub-client.js";
 
 import {
   AgentTargetError,
@@ -596,6 +603,14 @@ describe("streaming fact-probe isolation (a stalled candidate cannot sink its ba
   const mzRow = (index: number, resolved: string): string =>
     JSON.stringify([index, resolved, 4, 0x4d, 0x5a, 2]);
 
+  async function withProbeClock(run: () => Promise<void>): Promise<void> {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    try {
+      await run();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
+  }
+
   measurement("resolves a healthy candidate streamed BEFORE the stall — the verdict stops the child, the stall is never awaited", async () => {
     const healthy = "C:\\Program Files\\TUT\\pi";
     const kills: number[] = [];
@@ -610,83 +625,114 @@ describe("streaming fact-probe isolation (a stalled candidate cannot sink its ba
     expect(Date.now() - started).toBeLessThan(400); // the stalled batch-mate was never awaited
   });
 
-  measurement("resumes past a stalled candidate and resolves a healthy native AFTER the stall", async () => {
+  measurement("resumes past a stalled candidate and resolves a healthy native AFTER the stall", async () => withProbeClock(async () => {
     const dead = "\\\\dead-server\\share\\pi";
     const healthy = "\\\\alive-server\\share\\pi";
     const spawns: string[][] = [];
+    const killedAt: number[] = [];
     let call = 0;
     const factProbe: NonNullable<WindowsTargetDeps["factProbe"]> = (argv) => {
       call += 1;
       spawns.push([...argv]);
-      if (call === 1) return scriptedFactProbe([], {})(argv); // stalls on candidate 0 (dead)
+      if (call === 1) return scriptedFactProbe([], { onKilled: () => killedAt.push(performance.now()) })(argv); // stalls on candidate 0 (dead)
       return scriptedFactProbe(
         argv.map((candidate, i) => (candidate === healthy ? mzRow(i, candidate) : JSON.stringify([i, candidate, 0]))),
         { exitAfterRows: true },
       )(argv);
     };
-    const started = Date.now();
-    const result = await resolveWindowsExecutableTarget("pi", {
+    const started = performance.now();
+    let settled = false;
+    const resolving = resolveWindowsExecutableTarget("pi", {
       environment: { TUT_PROBE_TIMEOUT_MS: "300" },
       candidates: cands(dead, healthy),
       factProbe,
-    });
+    }).then(result => { settled = true; return result; });
+    await vi.advanceTimersByTimeAsync(299);
+    expect(settled).toBe(false);
+    expect(killedAt).toEqual([]);
+    expect(spawns).toEqual([[dead, healthy]]);
+    await vi.advanceTimersByTimeAsync(1);
+    const result = await resolving;
+    expect(killedAt).toEqual([started + 300]);
     expect(result).toMatchObject({ kind: "native", executable: healthy });
     // one stalled batch (dead+healthy in argv), one resume from the healthy
     // candidate — never a third probe
     expect(spawns).toEqual([[dead, healthy], [healthy]]);
-    const elapsed = Date.now() - started;
+    const elapsed = performance.now() - started;
     expect(elapsed).toBeGreaterThanOrEqual(300); // the budget really burned once
     expect(elapsed).toBeLessThan(3000); // …and stays bounded
-  });
+  }));
 
-  measurement("marks the stalled candidate's directory-mates without probing them (one dead share, one budget)", async () => {
+  measurement("marks the stalled candidate's directory-mates without probing them (one dead share, one budget)", async () => withProbeClock(async () => {
     const deadDir = "\\\\dead-server\\share";
     const healthy = "\\\\alive-server\\share\\pi";
     const spawns: string[][] = [];
+    const killedAt: number[] = [];
     let call = 0;
     const factProbe: NonNullable<WindowsTargetDeps["factProbe"]> = (argv) => {
       call += 1;
       spawns.push([...argv]);
-      if (call === 1) return scriptedFactProbe([], {})(argv);
+      if (call === 1) return scriptedFactProbe([], { onKilled: () => killedAt.push(performance.now()) })(argv);
       return scriptedFactProbe([mzRow(0, healthy)], { exitAfterRows: true })(argv);
     };
-    const started = Date.now();
-    const result = await resolveWindowsExecutableTarget("pi", {
+    const started = performance.now();
+    let settled = false;
+    const resolving = resolveWindowsExecutableTarget("pi", {
       environment: { TUT_PROBE_TIMEOUT_MS: "300" },
       candidates: cands(`${deadDir}\\pi`, `${deadDir}\\pi.exe`, healthy),
       factProbe,
-    });
+    }).then(result => { settled = true; return result; });
+    await vi.advanceTimersByTimeAsync(299);
+    expect(settled).toBe(false);
+    expect(killedAt).toEqual([]);
+    expect(spawns).toEqual([[`${deadDir}\\pi`, `${deadDir}\\pi.exe`, healthy]]);
+    await vi.advanceTimersByTimeAsync(1);
+    const result = await resolving;
+    expect(killedAt).toEqual([started + 300]);
     expect(result).toMatchObject({ kind: "native", executable: healthy });
     // the resume probe starts at the healthy candidate — pi.exe was marked
     // with its directory, never re-probed
     expect(spawns).toEqual([[`${deadDir}\\pi`, `${deadDir}\\pi.exe`, healthy], [healthy]]);
-    const elapsed = Date.now() - started;
+    const elapsed = performance.now() - started;
     expect(elapsed).toBeGreaterThanOrEqual(300);
     expect(elapsed).toBeLessThan(1500); // one budget, not one per dead-directory candidate
-  });
+  }));
 
-  measurement("walks through two dead directories bounded and resolves the healthy candidate after both", async () => {
+  measurement("walks through two dead directories bounded and resolves the healthy candidate after both", async () => withProbeClock(async () => {
     const healthy = "\\\\alive-server\\share\\pi";
+    const killedAt: number[] = [];
     let call = 0;
     const factProbe: NonNullable<WindowsTargetDeps["factProbe"]> = (argv) => {
       call += 1;
-      if (call <= 2) return scriptedFactProbe([], {})(argv); // one budget per dead directory
+      if (call <= 2) return scriptedFactProbe([], { onKilled: () => killedAt.push(performance.now()) })(argv); // one budget per dead directory
       return scriptedFactProbe(
         argv.map((candidate, i) => (candidate === healthy ? mzRow(i, candidate) : JSON.stringify([i, candidate, 0]))),
         { exitAfterRows: true },
       )(argv);
     };
-    const started = Date.now();
-    const result = await resolveWindowsExecutableTarget("pi", {
+    const started = performance.now();
+    let settled = false;
+    const resolving = resolveWindowsExecutableTarget("pi", {
       environment: { TUT_PROBE_TIMEOUT_MS: "300" },
       candidates: cands("\\\\dead-one\\share\\pi", "\\\\dead-two\\share\\pi", healthy),
       factProbe,
-    });
+    }).then(result => { settled = true; return result; });
+    await vi.advanceTimersByTimeAsync(299);
+    expect(settled).toBe(false);
+    expect(killedAt).toEqual([]);
+    expect(call).toBe(1);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(settled).toBe(false);
+    expect(killedAt).toEqual([started + 300]);
+    expect(call).toBe(2);
+    await vi.advanceTimersByTimeAsync(1);
+    const result = await resolving;
+    expect(killedAt).toEqual([started + 300, started + 600]);
     expect(result).toMatchObject({ kind: "native", executable: healthy });
-    const elapsed = Date.now() - started;
+    const elapsed = performance.now() - started;
     expect(elapsed).toBeGreaterThanOrEqual(600); // two budgets, one per dead directory
     expect(elapsed).toBeLessThan(3500);
-  });
+  }));
 
   it("resolves a node-entry candidate after the stall too (not just natives)", async () => {
     const entry = "C:\\tools\\pi.js";
@@ -766,7 +812,7 @@ describe("streaming fact-probe isolation (a stalled candidate cannot sink its ba
     expect((error as AgentTargetError).hint).toContain("native executable");
   });
 
-  measurement("the win32 door resolves a plan bounded through a stall — nothing is mutated before the door settles", async () => {
+  measurement("the win32 door resolves a plan bounded through a stall — nothing is mutated before the door settles", async () => withProbeClock(async () => {
     const healthy = "\\\\alive-server\\share\\pi";
     let call = 0;
     const factProbe: NonNullable<WindowsTargetDeps["factProbe"]> = (argv) => {
@@ -778,9 +824,10 @@ describe("streaming fact-probe isolation (a stalled candidate cannot sink its ba
       )(argv);
     };
     vi.mocked(hubPublish).mockReset();
-    const started = Date.now();
+    const started = performance.now();
     try {
-      const plan = await resolvePlatformExecutionPlan(
+      let settled = false;
+      const resolving = resolvePlatformExecutionPlan(
         { agent: "pi", args: [] },
         {
           platform: "win32",
@@ -790,19 +837,25 @@ describe("streaming fact-probe isolation (a stalled candidate cannot sink its ba
             factProbe,
           },
         },
-      );
+      ).then(plan => { settled = true; return plan; });
+      await vi.advanceTimersByTimeAsync(299);
+      expect(settled).toBe(false);
+      expect(call).toBe(1);
+      expect(hubPublish).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      const plan = await resolving;
       expect(plan.platform).toBe("windows");
       if (plan.platform === "windows") {
         expect(plan.resolved_target.executable).toBe(healthy);
       }
-      const elapsed = Date.now() - started;
+      const elapsed = performance.now() - started;
       expect(elapsed).toBeGreaterThanOrEqual(300);
       expect(elapsed).toBeLessThan(3000);
       expect(hubPublish).not.toHaveBeenCalled(); // 无痕: no marker/mutation before the door settled
     } finally {
       vi.mocked(hubPublish).mockReset();
     }
-  });
+  }));
 });
 
 // --- POSIX which preflight ----------------------------------------------------------
@@ -1158,6 +1211,8 @@ describe("compat boundary with a Windows platform plan", () => {
     process.env.TUT_HUB_URL = "http://127.0.0.1:1";
     process.env.TUT_USER_CONFIG_DIR = path.join(userConfig, "no-config");
     process.env.TUT_PANE_SHELL = "pwsh";
+    vi.stubGlobal('fetch',vi.fn(async()=>new Response(JSON.stringify(frozenState({tasks:[{task_id:'t-win',status:'implementing',waiting_for:'agent:executor'}]})))));
+    vi.mocked(hubRead).mockResolvedValue(frozenTask({task_id:'t-win',title:'win',status:'implementing',versions:[]}));
     try {
       const code = await runLaunchEntry({
         kind: "round",
@@ -1193,6 +1248,8 @@ describe("compat boundary with a Windows platform plan", () => {
         if (value === undefined) delete process.env[key];
         else process.env[key] = value;
       }
+      vi.unstubAllGlobals();
+      vi.mocked(hubRead).mockReset();
       rmSync(userConfig, { recursive: true, force: true });
     }
   });
@@ -1236,9 +1293,9 @@ describe("start-next Windows target pre-check (before the marker)", () => {
     process.chdir(bin); // the generated `C:\npm\pi.cmd` candidate resolves relative to cwd
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ flow_mode: "manual", tasks: [{ task_id: "t-win", status: "implementing", waiting_for: "agent:executor", cast: { executor: "pi" } }] }) })),
+      vi.fn(async () => ({ ok: true, status: 200, json: async () => (frozenState({ flow_mode: "manual", tasks: [{ task_id: "t-win", status: "implementing", waiting_for: "agent:executor", cast: { executor: "pi" } }] })) })),
     );
-    vi.mocked(hubRead).mockResolvedValue({ task_id: "t-win", title: "Win", status: "implementing", versions: [] });
+    vi.mocked(hubRead).mockResolvedValue(frozenTask({ task_id: "t-win", title: "Win", status: "implementing", versions: [] }));
     vi.mocked(hubPublish).mockResolvedValue({ task_id: "t-win", version: 1, status: "implementing", needs_attention: false });
 
     try {
@@ -1302,9 +1359,9 @@ describe("start-next Windows target pre-check (before the marker)", () => {
     process.chdir(mzDir);
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ flow_mode: "manual", tasks: [{ task_id: "t-mz", status: "implementing", waiting_for: "agent:executor" }] }) })),
+      vi.fn(async () => ({ ok: true, status: 200, json: async () => (frozenState({ flow_mode: "manual", tasks: [{ task_id: "t-mz", status: "implementing", waiting_for: "agent:executor" }] })) })),
     );
-    vi.mocked(hubRead).mockResolvedValue({ task_id: "t-mz", title: "MZ", status: "implementing", versions: [] });
+    vi.mocked(hubRead).mockResolvedValue(frozenTask({ task_id: "t-mz", title: "MZ", status: "implementing", versions: [] }));
     vi.mocked(hubPublish).mockResolvedValue({ task_id: "t-mz", version: 1, status: "implementing", needs_attention: false });
 
     try {
@@ -1320,7 +1377,7 @@ describe("start-next Windows target pre-check (before the marker)", () => {
       const childOut = outText.join("");
       // The real chain: the enumerated extensionless candidate C:\pi + suppression env,
       // rendered by the platform-default dialect (posix here) from the placeholder anchor.
-      expect(childOut).toContain(
+      expect(childOut.replace(/TUT_HUB_URL=http:\/\/127\.0\.0\.1:\d+/g, "TUT_HUB_URL=http://hub.test")).toContain(
         agentFixture(`pane run <root> cd -- '<cwd>' && env 'PI_SKIP_VERSION_CHECK=1' '${fixtureCandidate(mzDir, "pi")}'`, "<hub-root>", "http://hub.test"),
       );
       // Read-only discovery (pane list) is legal; NO mutation command anywhere.
@@ -1369,9 +1426,9 @@ describe("start-next Windows target pre-check (before the marker)", () => {
     process.chdir(elfDir);
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ flow_mode: "manual", tasks: [{ task_id: "t-elf", status: "implementing", waiting_for: "agent:executor" }] }) })),
+      vi.fn(async () => ({ ok: true, status: 200, json: async () => (frozenState({ flow_mode: "manual", tasks: [{ task_id: "t-elf", status: "implementing", waiting_for: "agent:executor" }] })) })),
     );
-    vi.mocked(hubRead).mockResolvedValue({ task_id: "t-elf", title: "ELF", status: "implementing", versions: [] });
+    vi.mocked(hubRead).mockResolvedValue(frozenTask({ task_id: "t-elf", title: "ELF", status: "implementing", versions: [] }));
     vi.mocked(hubPublish).mockResolvedValue({ task_id: "t-elf", version: 1, status: "implementing", needs_attention: false });
 
     await withTemporaryDirectoryCleanup(elfDir, async () => {

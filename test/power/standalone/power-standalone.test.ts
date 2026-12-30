@@ -19,7 +19,8 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type ChildProcess, execFile, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync, chmodSync, readdirSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -35,6 +36,7 @@ import * as windowsPower from "../../../src/standalone/power/windows.js";
 import { writeNodeExecutable } from "../../helpers/executable.js";
 import { stopWindowsFixtureRuns } from "../../helpers/run-cleanup.js";
 import { FixtureReaper } from "../../helpers/fixture-reaper.js";
+import { seedPreSnapshotTasks } from "../../helpers/pre-snapshot-fixture.js";
 
 const WINDOWS = process.platform === "win32";
 const fixtureChildren = new FixtureReaper();
@@ -76,6 +78,19 @@ function makeRig(tag: string, usageAudit: "on" | "off" = "off"): string {
   process.env.TUT_UP_CLI_SELF = CLI;
   process.chdir(dir);
   return dir;
+}
+
+async function captureWebhook() {
+  const messages: { title: string; task_id?: string }[] = [];
+  const server = createServer(async (request, response) => {
+    let body = '';
+    for await (const chunk of request) body += String(chunk);
+    messages.push(JSON.parse(body));
+    response.writeHead(200, { Connection: 'close' }); response.end('{}');
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  return { messages, url: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+    close: () => new Promise<void>(resolve => server.close(() => resolve())) };
 }
 
 function captureIo(): { out: () => string; err: () => string; restore: () => void } {
@@ -279,7 +294,7 @@ async function windowsCleanupChain(phase: "single" | "before-registration" | "af
   const io = captureIo();
   try {
     const { Store } = await import("../../../src/hub/store.js");
-    const { hubPublish } = await import("../../../src/hub/hub-client.js");
+    const { hubPublish } = await import("../../../src/core/hub-client.js");
     const task = await new Store(storage).createTask({ title: "native power cleanup fixture", description: "temporary", creator: "test", role: "human", flow: "direct" });
     expect(await main(["up"])).toBe(0);
     const first = readState(root);
@@ -395,6 +410,105 @@ afterEach(async () => {
 });
 
 describe("standalone full journey (real hub + notifier + down)", () => {
+  it.each(['clean', 'corrupt-audit', ...(WINDOWS ? [] : ['unreadable-audit'])])("up upgrades a 0.9.2 store with %s, with one audit and no migration notification flood", async auditState => {
+    const root = makeRig('legacy-upgrade');
+    const storage = path.join(root, '.context-hub');
+    const { ids, originals } = await seedPreSnapshotTasks(storage);
+    const { hubRead, hubCreate } = await import('../../../src/core/hub-client.js');
+    const auditFile = path.join(storage, 'migration-audit.json');
+    if (auditState !== 'clean') {
+      writeFileSync(auditFile, '{ torn audit state');
+      if (auditState === 'unreadable-audit') chmodSync(auditFile, 0o000);
+    }
+    const webhook = await captureWebhook();
+    const { messages } = webhook;
+    const configFile = path.join(storage, 'config.json');
+    writeFileSync(configFile, JSON.stringify({ ...JSON.parse(readFileSync(configFile, 'utf8')),
+      notify: { channels: ['webhook'], webhook_url: webhook.url } }));
+    try {
+      const { stdout } = await exec(process.execPath, [CLI, 'up'], { cwd: root, timeout: WINDOWS ? 90_000 : 20_000 });
+      expect(stdout).toContain('power state recorded');
+      let live = readState(root);
+      const states = async () => (await (await fetch(`${live.hub.url}/state?include=closed`)).json()) as { tasks: { task_id: string }[]; degraded?: string[] };
+      for (let i = 0; i < 3; i++) {
+        const state = await states();
+        expect(state.tasks).toHaveLength(5);
+        expect(state.degraded).toEqual(['legacy-corrupt']);
+      }
+      const audit = (await hubRead(live.hub.url, 'project')).versions;
+      expect(audit).toHaveLength(1);
+      expect(audit[0]!.payload.summary).toBe('已自动迁移 5 个任务');
+      if (auditState !== 'clean') {
+        const preserved = readdirSync(storage).filter(name => name.startsWith('migration-audit.json.') && name.endsWith('.corrupt'));
+        expect(preserved).toHaveLength(1);
+        const copy = path.join(storage, preserved[0]!);
+        if (auditState === 'unreadable-audit') chmodSync(copy, 0o600);
+        expect(readFileSync(copy, 'utf8')).toBe('{ torn audit state');
+        expect(audit[0]!.payload.body).toContain('迁移审计状态已通过 rescan 恢复');
+      }
+      const diagnostics = path.join(storage, 'logs', 'diagnostics');
+      const notifyLog = path.join(diagnostics, 'power-notify.log');
+      await vi.waitFor(() => expect(readFileSync(notifyLog, 'utf8')).toContain('baseline'), { timeout: 10_000 });
+      const log = readFileSync(notifyLog, 'utf8');
+      for (const id of ids) {
+        expect(log).not.toContain(`TUT ${id}: storage degraded`);
+      }
+      expect(messages.filter(message => message.title.includes('storage degraded'))).toEqual([]);
+      if (auditState !== 'clean') {
+        await exec(process.execPath, [CLI, 'down'], { cwd: root, timeout: WINDOWS ? 90_000 : 20_000 });
+        await exec(process.execPath, [CLI, 'up'], { cwd: root, timeout: WINDOWS ? 90_000 : 20_000 });
+        live = readState(root);
+        expect((await hubRead(live.hub.url, 'project')).versions).toEqual(audit);
+        expect((await states()).degraded).toEqual(['legacy-corrupt']);
+      }
+      // The same real channel still receives corruption first discovered after startup.
+      const late = await hubCreate(live.hub.url, { title: 'late runtime damage', description: 'scope', creator: 'test', role: 'human' });
+      writeFileSync(path.join(storage, 'tasks', late.task_id, 'meta.json'), '{ broken runtime metadata');
+      await vi.waitFor(() => expect(messages.some(message => message.title === `TUT ${late.task_id}: storage degraded`)).toBe(true), { timeout: 12_000 });
+      expect(messages.filter(message => ids.includes(message.task_id ?? '') && message.title.includes('storage degraded'))).toEqual([]);
+      const hubLog = readFileSync(path.join(diagnostics, 'power-hub.log'), 'utf8');
+      // Each Hub process reports the damage once; the recovery samples boot twice.
+      expect(hubLog.split('\n').filter(line => line.includes('task legacy-corrupt degraded'))).toHaveLength(auditState === 'clean' ? 1 : 2);
+      expect(hubLog).not.toContain('freeze-existing before resuming');
+      for (const [file, bytes] of originals) expect(readFileSync(file, 'utf8')).toBe(bytes);
+      expect((await exec(process.execPath, [CLI, 'down'], { cwd: root, timeout: WINDOWS ? 90_000 : 20_000 })).stdout).toContain('standalone rig');
+    } finally { await webhook.close(); }
+  }, WINDOWS ? 180_000 : 90_000);
+
+  it('ordinary startup reports frozen storage damage once without creating a migration audit', async () => {
+    const root = makeRig('ordinary-frozen-damage');
+    const storage = path.join(root, '.context-hub');
+    const { Store } = await import('../../../src/hub/store.js');
+    const { hubRead } = await import('../../../src/core/hub-client.js');
+    const store = new Store(storage);
+    const healthy = await store.createTask({ title: 'healthy frozen', description: 'scope', creator: 'human', role: 'human', flow: 'direct' });
+    const damaged = await store.createTask({ title: 'damaged frozen', description: 'scope', creator: 'human', role: 'human', flow: 'direct' });
+    const file = path.join(storage, 'tasks', damaged.task_id, 'meta.json');
+    const meta = JSON.parse(readFileSync(file, 'utf8')); meta.workflow_snapshot_ref.digest = '0'.repeat(64);
+    const original = JSON.stringify(meta); writeFileSync(file, original);
+    const webhook = await captureWebhook();
+    const configFile = path.join(storage, 'config.json');
+    writeFileSync(configFile, JSON.stringify({ ...JSON.parse(readFileSync(configFile, 'utf8')),
+      notify: { channels: ['webhook'], webhook_url: webhook.url } }));
+    try {
+      await exec(process.execPath, [CLI, 'up'], { cwd: root, timeout: WINDOWS ? 90_000 : 20_000 });
+      const live = readState(root);
+      for (let i = 0; i < 4; i++) {
+        const response = await fetch(`${live.hub.url}/state?include=closed`);
+        expect(response.status).toBe(200);
+        const state = await response.json() as { tasks: { task_id: string }[]; degraded?: string[]; migration_degraded?: string[] };
+        expect(state.tasks.map(task => task.task_id)).toEqual([healthy.task_id]);
+        expect(state.degraded).toEqual([damaged.task_id]);
+        expect(state.migration_degraded).toBeUndefined();
+      }
+      await vi.waitFor(() => expect(webhook.messages.filter(message => message.title === `TUT ${damaged.task_id}: storage degraded`)).toHaveLength(1), { timeout: 12_000 });
+      await expect(hubRead(live.hub.url, 'project')).rejects.toMatchObject({ code: 'TASK_NOT_FOUND' });
+      expect(existsSync(path.join(storage, 'migration-audit.json'))).toBe(false);
+      expect(readFileSync(file, 'utf8')).toBe(original);
+      await exec(process.execPath, [CLI, 'down'], { cwd: root, timeout: WINDOWS ? 90_000 : 20_000 });
+    } finally { await webhook.close(); }
+  }, WINDOWS ? 180_000 : 90_000);
+
   it("up closes its terminal streams while all three daemons stay live and logs remain readable", async () => {
     const root = makeRig("file-only", "on");
     // exec waits for stdout/stderr EOF. An inherited daemon descriptor keeps
@@ -859,7 +973,7 @@ describe("real notifier leftover group (registry-attributed cleanup)", () => {
       // A task that exists before up; closing it drives the real notifier →
       // `launch --cleanup` child chain (spawnDirect: same process group).
       const { Store } = await import("../../../src/hub/store.js");
-      const { hubPublish } = await import("../../../src/hub/hub-client.js");
+      const { hubPublish } = await import("../../../src/core/hub-client.js");
       const task = await new Store(path.join(root, ".context-hub")).createTask({
         title: "Leftover cleanup fixture", description: "temporary", creator: "test", role: "human", flow: "direct",
       });
@@ -939,7 +1053,7 @@ describe("an idempotent up keeps reused-service sessions and live member registr
       const io = captureIo();
       try {
         const { Store } = await import("../../../src/hub/store.js");
-        const { hubPublish } = await import("../../../src/hub/hub-client.js");
+        const { hubPublish } = await import("../../../src/core/hub-client.js");
         const task = await new Store(path.join(root, ".context-hub")).createTask({
           title: "power fixture", description: "temporary", creator: "test", role: "human", flow: "direct",
         });
@@ -1029,7 +1143,7 @@ describe("an up overlapping a real launch registration never loses the member", 
     const io = captureIo();
     try {
       const { Store } = await import("../../../src/hub/store.js");
-      const { hubPublish } = await import("../../../src/hub/hub-client.js");
+      const { hubPublish } = await import("../../../src/core/hub-client.js");
       const { readPowerMembers } = await import("../../../src/standalone/power/standalone-up.js");
       const task = await new Store(path.join(root, ".context-hub")).createTask({
         title: "power fixture", description: "temporary", creator: "test", role: "human", flow: "direct",

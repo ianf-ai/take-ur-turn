@@ -8,7 +8,7 @@ import * as codec from "../../../src/protocol/launch-codec.js";
 import * as policy from "../../../src/protocol/launch-policy.js";
 import { LaunchInvocationError } from "../../../src/protocol/launch-error.js";
 import { paneEnvArgs } from "../../../src/herdr/launcher/command-context.js";
-import { rigEnvironment } from "../../../src/hub/rig-identity.js";
+import { rigEnvironment } from "../../../src/core/rig/identity.js";
 import { CommandInputError, PaneCommandError, psq } from "../../../src/core/common/shell-quote.js";
 
 describe("launch compatibility identities", () => {

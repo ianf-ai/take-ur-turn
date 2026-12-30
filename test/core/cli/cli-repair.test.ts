@@ -21,7 +21,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 
 import { DEFAULT_HUB_URL, USAGE, main, parseArgs } from "../../../src/cli.js";
 import { createMcpServer } from "../../../src/hub/mcp-server.js";
-import { startServer, type RunningServer } from "../../../src/hub/server.js";
+import { startServer, type RunningServer } from "../../../src/app/server.js";
 import { Store } from "../../../src/hub/store.js";
 
 // --- parsing (pure parseArgs) ---------------------------------------------------
@@ -83,7 +83,7 @@ describe("tut repair-meta parsing", () => {
     expect(parseArgs(["repair-meta", "t", "--nope"])).toEqual({ command: "usage", error: "unknown argument: --nope" });
     expect(parseArgs(["repair-meta", "t", "--flow", "bogus"])).toEqual({
       command: "usage",
-      error: "--flow must be full|direct|solo, got: bogus",
+      error: "--flow must be full|direct|solo|design, got: bogus",
     });
     expect(parseArgs(["repair-meta", "t", "--cast", "boss=pi"]).command).toBe("usage");
     expect(parseArgs(["repair-meta", "t", "--checkout", "sideways"]).command).toBe("usage");
@@ -164,7 +164,7 @@ describe("repair guidance and verdict vocabulary surfaces", () => {
       const tools = await client.listTools();
       const publish = (tools.tools ?? []).find((t) => t.name === "context.publish");
       expect(publish?.description).toContain('"pass" | "blocked_external" | "fail_code" | "fail_design"');
-      expect(tools.tools).toHaveLength(5);
+      expect(tools.tools).toHaveLength(6);
       for (const tool of tools.tools) expect(tool.description).toContain("Side effects:");
       expect(publish?.description).toContain("launch an agent");
       expect(publish?.description).toContain("launch note");
@@ -230,6 +230,14 @@ describe("repair-meta / recover-record handlers (real hub)", () => {
     rmSync(tmp, { recursive: true, force: true });
   });
 
+  // Metadata reconstructed without a surviving workflow is intentionally
+  // unready until explicit fixed-baseline maintenance runs on this fixture Hub.
+  async function repairAndFreeze(argv: string[]): Promise<number> {
+    const code = await main(argv);
+    if (code === 0) await store.freezeExisting();
+    return code;
+  }
+
   function taskDir(): string {
     return path.join(root, "tasks", taskId);
   }
@@ -242,11 +250,11 @@ describe("repair-meta / recover-record handlers (real hub)", () => {
     return (await (await fetch(`${baseUrl}/state`)).json()) as { tasks: Array<Record<string, unknown>>; degraded?: string[] };
   }
 
-  it("repair-meta rebuilds a corrupt meta end to end (the doctor guidance spelling), task leaves degraded", async () => {
+  it.each([['repair-meta'], ['repair', 'meta']])("%j rebuilds corrupt meta end to end, task leaves degraded", async (...route) => {
     writeFileSync(path.join(taskDir(), "meta.json"), "{ broken");
     expect((await state()).degraded).toEqual([taskId]);
 
-    const code = await main(["repair-meta", taskId, "--title", "Repair Task", "--url", baseUrl]);
+    const code = await repairAndFreeze([...route, taskId, "--title", "Repair Task", "--url", baseUrl]);
 
     expect(code).toBe(0);
     const out = JSON.parse(io.out()) as { task_id: string; version: number; status?: string };
@@ -259,7 +267,7 @@ describe("repair-meta / recover-record handlers (real hub)", () => {
   it("repair-meta backfills flow/cast/checkout and falls back to the task_id title when --title is omitted", async () => {
     writeFileSync(path.join(taskDir(), "meta.json"), "{ broken");
 
-    const code = await main([
+    const code = await repairAndFreeze([
       "repair-meta", taskId,
       "--flow", "direct", "--cast", "executor=pi", "--checkout", "current",
       "--url", baseUrl,
@@ -284,7 +292,7 @@ describe("repair-meta / recover-record handlers (real hub)", () => {
     writeFileSync(file, JSON.stringify(snapshot));
     const originalRecord = readFileSync(path.join(taskDir(), recordFiles()[0]!), "utf8");
     writeFileSync(path.join(taskDir(), "meta.json"), "{ broken");
-    expect(await main(["repair-meta", taskId, "--from-snapshot", file, "--title", "Explicit", "--cast", "executor=codex", "--url", baseUrl])).toBe(0);
+    expect(await repairAndFreeze(["repair-meta", taskId, "--from-snapshot", file, "--title", "Explicit", "--cast", "executor=codex", "--url", baseUrl])).toBe(0);
     expect((await state()).tasks.find(t => t.task_id === taskId)).toMatchObject({
       title: "Explicit", flow: "direct", cast: { executor: "codex", reviewer: { agent: "codex", args: ["-m", "example"] } },
     });
@@ -298,7 +306,7 @@ describe("repair-meta / recover-record handlers (real hub)", () => {
     const file = path.join(tmp, "state.json");
     writeFileSync(file, JSON.stringify(snapshot));
     writeFileSync(path.join(taskDir(), "meta.json"), "{ broken");
-    expect(await main(["repair-meta", taskId, "--from-snapshot", file, "--url", baseUrl])).toBe(0);
+    expect(await repairAndFreeze(["repair-meta", taskId, "--from-snapshot", file, "--url", baseUrl])).toBe(0);
     expect((await state()).tasks.find(t => t.task_id === taskId)).toMatchObject({ title: "Repair Task", flow: "solo" });
   });
 
@@ -308,9 +316,9 @@ describe("repair-meta / recover-record handlers (real hub)", () => {
     if (kind === "malformed") writeFileSync(file, "{ bad");
     else if (kind !== "missing") writeFileSync(file, JSON.stringify({ tasks:
       kind === "unmatched" ? [] : kind === "duplicate" ? [entry, entry] :
-        [{ ...entry, ...(kind === "bad-flow" ? { flow: "bogus" } : {}), ...(kind === "bad-cast" ? { cast: { boss: "pi" } } : {}) }] }));
+        [{ ...entry, ...(kind === "bad-flow" ? { flow: "bogus" } : {}), ...(kind === "bad-cast" ? { cast: { "bad/role": "pi" } } : {}) }] }));
     writeFileSync(path.join(taskDir(), "meta.json"), "{ broken");
-    expect(await main(["repair-meta", taskId, "--from-snapshot", file, "--title", "Manual", "--flow", "direct", "--url", baseUrl])).toBe(0);
+    expect(await repairAndFreeze(["repair-meta", taskId, "--from-snapshot", file, "--title", "Manual", "--flow", "direct", "--url", baseUrl])).toBe(0);
     expect(io.err()).toContain("snapshot unavailable");
     expect(io.err()).toContain("manual fields");
     expect((await state()).tasks.find(t => t.task_id === taskId)).toMatchObject({ title: "Manual", flow: "direct" });
@@ -320,13 +328,13 @@ describe("repair-meta / recover-record handlers (real hub)", () => {
     const file = path.join(tmp, "state.json");
     writeFileSync(file, JSON.stringify(await state()));
     const before = readFileSync(path.join(taskDir(), "meta.json"), "utf8");
-    expect(await main(["repair-meta", taskId, "--from-snapshot", file, "--url", baseUrl])).toBe(1);
+    expect(await repairAndFreeze(["repair-meta", taskId, "--from-snapshot", file, "--url", baseUrl])).toBe(1);
     expect(io.err()).toContain("readable — nothing to repair");
     expect(readFileSync(path.join(taskDir(), "meta.json"), "utf8")).toBe(before);
   });
 
   it("repair-meta on a readable meta exits 1 with the HTTP 400 line (repair is not an overwrite path)", async () => {
-    const code = await main(["repair-meta", taskId, "--title", "rogue overwrite", "--url", baseUrl]);
+    const code = await repairAndFreeze(["repair-meta", taskId, "--title", "rogue overwrite", "--url", baseUrl]);
 
     expect(code).toBe(1);
     expect(io.err()).toContain("tut: repair-meta failed: HTTP 400:");
@@ -334,14 +342,14 @@ describe("repair-meta / recover-record handlers (real hub)", () => {
   });
 
   it("repair-meta on an unknown task exits 1 with the HTTP 404 line", async () => {
-    const code = await main(["repair-meta", "ghost-task", "--url", baseUrl]);
+    const code = await repairAndFreeze(["repair-meta", "ghost-task", "--url", baseUrl]);
 
     expect(code).toBe(1);
     expect(io.err()).toContain("tut: repair-meta failed: HTTP 404:");
     expect(io.err()).toContain("task not found: ghost-task");
   });
 
-  it("recover-record registers recovery end to end (the doctor guidance spelling), corrupt bytes stay pinned", async () => {
+  it.each([['recover-record'], ['repair', 'record']])("%j registers recovery end to end, corrupt bytes stay pinned", async (...route) => {
     const recordFile = recordFiles()[0]!;
     const original = readFileSync(path.join(taskDir(), recordFile));
     const snapshotPath = path.join(tmp, "external-snapshot.json");
@@ -351,7 +359,7 @@ describe("repair-meta / recover-record handlers (real hub)", () => {
     expect((await state()).degraded).toEqual([taskId]);
 
     const code = await main([
-      "recover-record", taskId, recordFile,
+      ...route, taskId, recordFile,
       "--from", snapshotPath, "--source", "nightly backup",
       "--url", baseUrl,
     ]);
@@ -387,7 +395,7 @@ describe("repair-meta / recover-record handlers (real hub)", () => {
 
   it("both subcommands against an unreachable hub exit 1 with the unified HUB_UNREACHABLE line", async () => {
     const deadUrl = "http://127.0.0.1:9";
-    const repairCode = await main(["repair-meta", taskId, "--url", deadUrl]);
+    const repairCode = await repairAndFreeze(["repair-meta", taskId, "--url", deadUrl]);
     const recoverCode = await main(["recover-record", taskId, "v001.note.json", "--from", "/tmp/x", "--url", deadUrl]);
 
     expect(repairCode).toBe(1);

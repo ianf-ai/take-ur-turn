@@ -1,3 +1,6 @@
+import { frozenTask, frozenState } from '../../helpers/frozen-workflow.js';
+import { createHash } from 'node:crypto';
+import { canonicalJson } from '../../../src/protocol/canonical-json.js';
 import { stopWindowsFixtureRuns } from '../../helpers/run-cleanup.js';
 import { writeNodeExecutable, fixtureHeadlessOwnership } from '../../helpers/executable.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -9,6 +12,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { RunStore, complete, type RunMeta, type HeadlessOwnership } from '../../../src/core/run/store.js';
 import { stopRun } from '../../../src/core/run/control.js';
+import { stopRun as stopPosixRun } from '../../../src/core/run/control-posix.js';
 import { sessionOccupants, taskOccupants, metaCarriesSession, withAdmissionLock } from '../../../src/core/run/admission.js';
 import {
   planResume, executeResume, executeManagedResume, ResumeError,
@@ -20,8 +24,8 @@ import {
 // same-package module used in installed execution (never a PATH tut).
 // Policy fixtures declare a dead source PID; do not recompile the native
 // reader for each modeled gate refresh. Actual live/CLI cases remain native.
-vi.mock('../../../src/hub/windows-run-file.js', async original => {
-  const actual = await original<typeof import('../../../src/hub/windows-run-file.js')>();
+vi.mock('../../../src/core/run/windows-run-file.js', async original => {
+  const actual = await original<typeof import('../../../src/core/run/windows-run-file.js')>();
   return { ...actual, readWindowsRunMeta: (file: string) => {
     const raw = readFileSync(file);
     try { if (JSON.parse(raw.toString()).pid === 2147483000) return raw; } catch { /* actual reader classifies malformed data */ }
@@ -60,8 +64,8 @@ async function completedPolicySource(...args: Parameters<typeof nativeStartRun>)
 import { CONTROL_PROTOCOL } from '../../../src/core/run/protocol.js';
 import type { ContextRecord } from '../../../src/protocol/types.js';
 import type { GateTaskLog } from '../../../src/core/run/resume.js';
-import { startServer, type RunningServer } from '../../../src/hub/server.js';
-import { hubCreate, hubRead, hubPublish, hubDecide } from '../../../src/hub/hub-client.js';
+import { startServer, type RunningServer } from '../../../src/app/server.js';
+import { hubCreate, hubRead, hubPublish, hubDecide } from '../../../src/core/hub-client.js';
 
 const roots: string[] = []; const groups: number[] = []; const servers: RunningServer[] = [];
 afterEach(async () => {
@@ -177,6 +181,42 @@ async function windowsPlainRefusal(store: RunStore, id: string): Promise<boolean
 }
 
 describe('planResume', () => {
+  async function sealedSource(ended = true) {
+    const r = root(); const store = new RunStore(r); const id = store.create();
+    const at = '2026-12-29T02:03:48.895Z', completed = '2026-12-29T02:04:00.000Z', exited = '2026-12-29T02:04:00.105Z';
+    await store.initialize(id, { run_id: id, pid: 2147483000, pgid: 2147483000, supervisor_pid: 2147482999,
+      argv: [fakeCodex(r), 'exec', '--json', 'original prompt'], cwd: r, status: 'stopped', started_at: at,
+      agent_session_id: 'thread-sealed', stopped_at: completed, stopped_by: 'original-operator',
+      root_exited_at: exited, ...(ended ? { ended_at: exited } : {}), exit_code: 0, control_protocol: CONTROL_PROTOCOL,
+      stop_request: { id: 'a'.repeat(32), requested_at: completed, requested_by: 'original-operator', phase: 'incomplete', signals: [],
+        result: { success: false, outcome: 'incomplete', completed_at: completed, root_exited: false, group_alive: null,
+          scope: 'root-and-original-group', descendants_check: 'not-performed', error: 'process group liveness unknown' } } });
+    return { r, store, id };
+  }
+  it.skipIf(process.platform === 'win32').each(['resume', 'stop then resume'])('%s accepts later completion evidence without changing the sealed result', async entry => {
+    const f = await sealedSource(); const before = f.store.read(f.id);
+    expect(complete(before)).toBe(false);
+    if (entry === 'stop then resume') expect((await stopPosixRun(f.store, f.id)).success).toBe(true);
+    const plan = await planResume(f.store, f.id, { instruction: 'continue authorized work' });
+    expect(complete(plan.from)).toBe(true); expect(plan.from.stop_request!.reevaluation!.group_alive).toBe(false);
+    expect(plan.from.stop_request!.result).toEqual(before.stop_request!.result);
+    expect(plan.session.session_id).toBe('thread-sealed'); expect(plan.argv).toContain('resume');
+    expect(plan.prompt).toBe('continue authorized work'); expect(f.store.list()).toEqual([f.id]);
+  });
+  it.skipIf(process.platform === 'win32').each(['no-ended-at', 'unknown-group', 'live-group'])('resume keeps %s incomplete without a metadata write', async condition => {
+    const f = await sealedSource(condition !== 'no-ended-at');
+    const file = path.join(f.store.directory(f.id), 'meta.json'), before = readFileSync(file);
+    const kill = process.kill.bind(process);
+    const calls = vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+      if (pid !== -2147483000) return kill(pid, signal);
+      expect(signal).toBe(0);
+      if (condition === 'live-group') return true;
+      throw Object.assign(new Error('unknown'), { code: 'EPERM' });
+    });
+    await expect(planResume(f.store, f.id)).rejects.toMatchObject({ reason: 'source-run-incomplete' });
+    expect(readFileSync(file)).toEqual(before); expect(complete(f.store.read(f.id))).toBe(false);
+    calls.mockRestore();
+  });
   it('refuses incomplete sources with classified reasons and never stops them', async () => {
     const r = root(); const store = new RunStore(r);
     const id = await startRun(store, [process.execPath, '-e', `setTimeout(()=>{},${process.platform === 'win32' ? 180000 : 30000})`], r);
@@ -409,18 +449,25 @@ describe('managed resume execution (admission critical section)', () => {
     spawns?: number;
   } = {}, rigRoot = 'rig'): { deps: ManagedResumeDeps; stateReads: () => number; logReads: () => number; markersPublished: { attempt_id: string }[]; spawnCount: () => number } {
     let stateReads = 0; let logReads = 0; let spawnCount = 0;
+    let landed: ContextRecord | undefined;
     const markersPublished: { attempt_id: string }[] = [];
+    const logAt = (index: number) => overrides.logs?.[Math.min(index, overrides.logs.length - 1)] ?? recs(3);
     const deps: ManagedResumeDeps = {
-      fetchState: async () => { stateReads++; return overrides.states?.[Math.min(stateReads - 1, overrides.states.length - 1)] ?? { hub_root: rigRoot, tasks: [{ task_id: 'task-g', status: 'implementing', waiting_for: 'agent:executor', needs_attention: false }] }; },
-      readLog: async () => { logReads++; return overrides.logs?.[Math.min(logReads - 1, overrides.logs.length - 1)] ?? recs(3); },
+      fetchState: async () => {
+        stateReads++;
+        const state:StateSnapshot=overrides.states?.[Math.min(stateReads - 1, overrides.states.length - 1)] ?? frozenState({ hub_root: rigRoot, tasks: [{ task_id: 'task-g', status: 'implementing', waiting_for: 'agent:executor', needs_attention: false }] });
+        const version=landed?.version ?? Math.max(0,...logAt(logReads).versions.map(r=>r.version));
+        return {...state,tasks:(state.tasks??[]).map(task=>({...task,version:task.version??version}))};
+      },
+      readLog: async () => { const log=logAt(logReads++);return {...log,versions:[...log.versions,...(landed?[landed]:[])]}; },
       publishMarker: async (_url: string, marker: { attempt_id: string }, expected?: number) => {
         markersPublished.push({ attempt_id: marker.attempt_id });
         if (overrides.markers !== undefined) {
           const conflict = overrides.markers.shift();
           if (conflict?.role === 'conflict') { const e = new Error('VERSION_CONFLICT: task log advanced'); (e as Error & { code?: string }).code = 'VERSION_CONFLICT'; throw e; }
         }
-        void expected;
-        return { version: 4 };
+        landed=rec(expected!+1,{launch:marker});
+        return { version: landed.version };
       },
       start: async () => { spawnCount++; throw new Error('spawn seam not used in gate tests'); },
     };
@@ -428,7 +475,7 @@ describe('managed resume execution (admission critical section)', () => {
   }
   function rec(version: number, payload: Record<string, unknown> = {}): ContextRecord { return { version, role: 'human', content_type: 'note', task_id: 'task-g', timestamp: 't', payload: { summary: 's', body: 'b', ...payload } } as ContextRecord; }
   function recs(top: number, extra: ContextRecord[] = []): GateTaskLog {
-    return { status: 'implementing', waiting_for: 'agent:executor', needs_attention: false, versions: [...Array.from({ length: top }, (_, i) => rec(i + 1)), ...extra] };
+    return frozenTask({ status: 'implementing', waiting_for: 'agent:executor', needs_attention: false, versions: [...Array.from({ length: top }, (_, i) => rec(i + 1)), ...extra] });
   }
   function spawnDeps(spawned: string[]): ManagedResumeDeps {
     return { start: async (store: RunStore, argv: string[], cwd: string) => { const id = store.create(); closeSync(store.openLog(id, true)); spawned.push(id); return id; } };
@@ -436,7 +483,7 @@ describe('managed resume execution (admission critical section)', () => {
 
   it('the default state URL hits /state (not the site root)', async () => {
     const seen: string[] = [];
-    const fetchState = async (url: string) => { seen.push(url); return { hub_root: 'rig', tasks: [] }; };
+    const fetchState = async (url: string) => { seen.push(url); return frozenState({ hub_root: 'rig', tasks: [] }); };
     const r = root(); const store = new RunStore(r);
     const codex = fakeCodex(r);
     const own = ownership('executor', 'task-g');
@@ -446,7 +493,7 @@ describe('managed resume execution (admission critical section)', () => {
     const plan = await planResume(store, id, {});
     // Wire the REAL fetchStateDefault through a spying fetch.
     const originalFetch = globalThis.fetch;
-    (globalThis as { fetch: unknown }).fetch = async (input: unknown) => { seen.push(String(input)); return new Response(JSON.stringify({ hub_root: r, tasks: [] }), { status: 200 }); };
+    (globalThis as { fetch: unknown }).fetch = async (input: unknown) => { seen.push(String(input)); return new Response(JSON.stringify(frozenState({ hub_root: r, tasks: [] })), { status: 200 }); };
     try {
       await expect(executeManagedResume(store, plan, { hubUrl: 'http://127.0.0.1:9', hubRoot: r })).rejects.toMatchObject({ reason: expect.any(String) });
     } finally { (globalThis as { fetch: unknown }).fetch = originalFetch; }
@@ -464,14 +511,14 @@ describe('managed resume execution (admission critical section)', () => {
     await store.updateMeta(id, m => ({ ...m, agent_session_id: 'thread-g1' }));
     const plan = await planResume(store, id, {});
     await expect(executeManagedResume(store, plan, { hubUrl: 'http://127.0.0.1:1', hubRoot: r })).rejects.toMatchObject({ reason: 'hub-unreachable' });
-    await expect(executeManagedResume(store, plan, { hubUrl: 'http://127.0.0.1:3001', hubRoot: r }, gateDeps({ states: [{ hub_root: '/somewhere/else', tasks: [] }] }).deps)).rejects.toMatchObject({ reason: 'hub-root-mismatch' });
+    await expect(executeManagedResume(store, plan, { hubUrl: 'http://127.0.0.1:3001', hubRoot: r }, gateDeps({ states: [frozenState({ hub_root: '/somewhere/else', tasks: [] })] }).deps)).rejects.toMatchObject({ reason: 'hub-root-mismatch' });
     for (const shapes of [
-      { states: [{ hub_root: r, tasks: [{ task_id: 'task-g', status: 'implementing', waiting_for: 'agent:executor', needs_attention: true }] }] },
-      { states: [{ hub_root: r, tasks: [{ task_id: 'task-g', status: 'implementing', waiting_for: 'agent:reviewer', needs_attention: false }] }] },
-      { states: [{ hub_root: r, tasks: [{ task_id: 'task-g', status: 'closed', waiting_for: 'none', needs_attention: false }] }] },
-      { states: [{ hub_root: r, tasks: [{ task_id: 'task-g', status: 'pending_approval', waiting_for: 'human', needs_attention: false }] }] },
-      { logs: [{ status: 'closed', waiting_for: 'none', versions: [] }] },
-      { states: [{ hub_root: r, tasks: [] }] },
+      { states: [frozenState({ hub_root: r, tasks: [{ task_id: 'task-g', status: 'implementing', waiting_for: 'agent:executor', needs_attention: true }] })] },
+      { states: [frozenState({ hub_root: r, tasks: [{ task_id: 'task-g', status: 'implementing', waiting_for: 'agent:reviewer', needs_attention: false }] })] },
+      { states: [frozenState({ hub_root: r, tasks: [{ task_id: 'task-g', status: 'closed', waiting_for: 'none', needs_attention: false }] })] },
+      { states: [frozenState({ hub_root: r, tasks: [{ task_id: 'task-g', status: 'pending_approval', waiting_for: 'human', needs_attention: false }] })] },
+      { logs: [frozenTask({ status: 'closed', waiting_for: 'none', versions: [] })] },
+      { states: [frozenState({ hub_root: r, tasks: [] })] },
     ]) {
       await expect(executeManagedResume(store, plan, { hubUrl: 'http://127.0.0.1:3001', hubRoot: r }, gateDeps(shapes, r).deps)).rejects.toMatchObject({ reason: expect.any(String) });
     }
@@ -508,8 +555,8 @@ describe('managed resume execution (admission critical section)', () => {
     // First marker publish conflicts; the re-gate then sees closed.
     const harness = gateDeps({
       states: [
-        { hub_root: r, tasks: [{ task_id: 'task-g', status: 'implementing', waiting_for: 'agent:executor', needs_attention: false }] },
-        { hub_root: r, tasks: [{ task_id: 'task-g', status: 'closed', waiting_for: 'none', needs_attention: false }] },
+        frozenState({ hub_root: r, tasks: [{ task_id: 'task-g', status: 'implementing', waiting_for: 'agent:executor', needs_attention: false }] }),
+        frozenState({ hub_root: r, tasks: [{ task_id: 'task-g', status: 'closed', waiting_for: 'none', needs_attention: false }] }),
       ],
       markers: [{ role: 'conflict' }],
     }, r);
@@ -527,11 +574,11 @@ describe('managed resume execution (admission critical section)', () => {
     await store.updateMeta(id, m => ({ ...m, agent_session_id: 'thread-g4' }));
     const plan = await planResume(store, id, {});
     const events: string[] = [];
+    const harness=gateDeps({},r);
     const deps: ManagedResumeDeps = {
-      fetchState: async () => ({ hub_root: r, tasks: [{ task_id: 'task-g', status: 'implementing', waiting_for: 'agent:executor', needs_attention: false }] }),
-      readLog: async () => recs(3),
-      publishMarker: async () => { events.push('marker'); return { version: 4 }; },
-      start: async (store2, argv, cwd, taskId, options) => { events.push('spawn'); expect(options?.headless).toMatchObject({ base_version: 3, trigger_version: 3, resume_from_run_id: id }); return await startRun(store2, argv, cwd, taskId, options); },
+      ...harness.deps,
+      publishMarker: async (...args) => { events.push('marker'); return harness.deps.publishMarker!(...args); },
+      start: async (store2, argv, cwd, taskId, options) => { events.push('spawn'); expect(plan.prompt).toContain('view:{kind:"turn",position:"implementing"}'); expect(plan.prompt).toContain(plan.workflow!.skill_path); expect(options?.headless).toMatchObject({ base_version: 3, trigger_version: 3, resume_from_run_id: id }); return await startRun(store2, argv, cwd, taskId, options); },
     };
     const result = await executeManagedResume(store, plan, { hubUrl: 'http://127.0.0.1:3001', hubRoot: r }, deps);
     expect(events).toEqual(['marker', 'spawn']);
@@ -555,6 +602,60 @@ describe('managed resume execution (admission critical section)', () => {
 });
 
 describe('closure: version-consistent gate on a real Hub (interleaved writes)', () => {
+  it.each(['missing-protocol', 'protocol-2', 'digest', 'gate', 'terminal', 'role', 'position', 'attention'])('retains the resume marker with zero spawn or replay after %s', async change => {
+    const r=root(),store=new RunStore(r);
+    const server=await startServer({root:path.join(r,'.context-hub'),port:0});servers.push(server);
+    const created=await hubCreate(server.url,{title:`post marker ${change}`,description:'scope',creator:'test',role:'human',flow:'direct'});
+    const codex=fakeCodex(r),own=ownership('executor',created.task_id);
+    const source=await completedPolicySource(store,[codex,'exec','--json','p'],r,created.task_id,{headless:own});
+    await until(()=>store.read(source).ended_at!==undefined);
+    await store.updateMeta(source,m=>({...m,agent_session_id:'thread-post-marker'}));
+    const plan=await planResume(store,source,{hubUrl:server.url});
+    expect(plan.prompt).toContain(plan.workflow!.skill_path);
+    expect(plan.prompt).toContain('view:{kind:"turn",position:"implementing"}');
+    expect(plan.prompt).toBe((await import('../../../src/core/launcher/frozen-workflow.js')).workflowPrompt(created.task_id, 'executor', plan.workflow!));
+    const authored = await planResume(store, source, { hubUrl: server.url, instruction: 'explicit instruction' });
+    expect(authored.prompt).toBe('explicit instruction');
+    let landed=false,publications=0;
+    const start=vi.fn<typeof nativeStartRun>();
+    const publish=(role:string,content_type:string,payload:Record<string,unknown>)=>hubPublish(server.url,{task_id:created.task_id,role,content_type,payload:{summary:'post marker record',body:'actual evidence',...payload}});
+    const changedSnapshot={...plan.workflow!.role,skill_body:plan.workflow!.role.skill_body+' changed'};
+    const changeDigest=(log: Awaited<ReturnType<typeof hubRead>>)=>{
+      const snapshot=structuredClone(log.workflow_snapshot!);
+      const {digest:_,...data}={...snapshot,roles:snapshot.roles.map(role=>role.id===changedSnapshot.id?changedSnapshot:role)};
+      return {...log,workflow_snapshot:{...data,digest:createHash('sha256').update(canonicalJson(data)).digest('hex')}};
+    };
+    await expect(executeManagedResume(store,plan,{hubUrl:server.url,hubRoot:r},{
+      fetchState:async url=>{
+        const state=await (await fetch(`${url}/state?include=closed`)).json() as StateSnapshot;
+        if(landed&&change==='missing-protocol')delete state.workflow_protocol_version;
+        if(landed&&change==='protocol-2')state.workflow_protocol_version=2;
+        if(landed&&change==='digest')for(const task of state.tasks??[])task.workflow_digest=changeDigest(await hubRead(server.url,created.task_id)).workflow_snapshot.digest;
+        return state;
+      },
+      readLog:async id=>{
+        const log=await hubRead(server.url,id);
+        if(!landed||change!=='digest')return log;
+        const next=changeDigest(log);return {...next,workflow_digest:next.workflow_snapshot.digest};
+      },
+      publishMarker:async (_url,marker,expected)=>{
+        publications++;
+        const result=await hubPublish(server.url,{task_id:created.task_id,role:'human',content_type:'note',expected_version:expected!,payload:{summary:'manual resume marker',body:'operational marker, not approval',launch:marker}});
+        landed=true;
+        if(change==='terminal')await publish('human','decision',{decision:'close',by:'test'});
+        else if(change==='attention')await publish('human','decision',{decision:'approve',by:'test'});
+        else if(['gate','role','position'].includes(change)) {
+          await publish('executor','code_changes',{});
+          if(change!=='role')await publish('reviewer','review',{verdict:change==='gate'?'pass':'fail_code',ref_version:2});
+        }
+        return {version:result.version};
+      },start
+    })).rejects.toThrow();
+    expect(publications).toBe(1);expect(start).not.toHaveBeenCalled();expect(store.list()).toEqual([source]);
+    const log=await hubRead(server.url,created.task_id);
+    expect(log.versions.filter(record=>record.payload.launch)).toHaveLength(1);
+  });
+
   it('a role-changing record landing between state and log reads refuses with zero spawn', { timeout: process.platform === 'win32' ? 120000 : 30_000 }, async () => {
     const r = root();
     const server = await startServer({ root: path.join(r, '.context-hub'), port: 0 }); servers.push(server);
@@ -632,8 +733,8 @@ describe('closure: version-consistent gate on a real Hub (interleaved writes)', 
     // version 3: refresh cannot establish consistency → refuse.
     let stateReads = 0;
     await expect(executeManagedResume(store, plan, { hubUrl: 'http://127.0.0.1:3001', hubRoot: r }, {
-      fetchState: async () => ({ hub_root: r, tasks: [{ task_id: 'task-inc', status: 'implementing', waiting_for: 'agent:executor', needs_attention: false, version: 1 }] }),
-      readLog: async () => ({ status: 'implementing', waiting_for: 'agent:executor', needs_attention: false, versions: [1, 2, 3].map(v => ({ version: v, role: 'human', content_type: 'note', task_id: 'task-inc', timestamp: 't', payload: { summary: 's', body: 'b' } })) }),
+      fetchState: async () => (frozenState({ hub_root: r, tasks: [{ task_id: 'task-inc', status: 'implementing', waiting_for: 'agent:executor', needs_attention: false, version: 1 }] })),
+      readLog: async () => (frozenTask({ status: 'implementing', waiting_for: 'agent:executor', needs_attention: false, versions: [1, 2, 3].map(v => ({ version: v, role: 'human', content_type: 'note', task_id: 'task-inc', timestamp: 't', payload: { summary: 's', body: 'b' } })) })),
       start: async () => { throw new Error('must not spawn'); },
     })).rejects.toMatchObject({ reason: 'state-inconsistent' });
     expect(stateReads).toBe(0); void stateReads;
@@ -661,6 +762,20 @@ describe('closure: real Hub + dist CLI managed resume', () => {
     });
     // Closure: the source's own auto marker exists in the log.
     await hubPublish(server.url, { task_id: created.task_id, role: 'human', content_type: 'note', payload: { summary: 'launch', body: 'b', launch: { protocol_version: 2, role: 'executor', base_version: 0, via: 'auto', route: { agent: codex, args: [] }, route_source: 'task-cast', target_kind: 'headless-posix', launch_mode: 'headless', attempt_id: own.attempt_id, trigger_version: 0 } } });
+    writeFileSync(path.join(r, '.context-hub', 'config.json'), JSON.stringify({ flow_mode: 'manual', launch_mode: 'detached' }));
+    const beforeForce = await hubRead(server.url, created.task_id);
+    const runsBeforeForce = store.list().length;
+    for (const flags of [[], ['--force']]) {
+      const blocked = await run(['start-next', created.task_id, ...flags]);
+      expect(blocked.code).toBe(1);
+      expect(blocked.err).toContain(flags.length ? 'start-next --force is not supported in detached mode' : 'ALREADY_LAUNCHED');
+      if (flags.length) {
+        expect(blocked.err).toContain('tut resume <run-id>');
+        expect(blocked.err).toContain('report to a human for a decision');
+      }
+      expect((await hubRead(server.url, created.task_id)).versions).toEqual(beforeForce.versions);
+      expect(store.list().length).toBe(runsBeforeForce);
+    }
     const ok = await run(['resume', source]);
     expect(ok.code).toBe(0);
     const newId = ok.out.trim();
@@ -784,8 +899,8 @@ describe.skipIf(process.platform==='win32')('capability resume admission closure
   await store.updateMeta(id,m=>({...m,task_id:'task-b'}));
   const publishMarker=vi.fn(async()=>({version:1})),start=vi.fn<typeof nativeStartRun>(async()=> 'fixture-run');
   await expect(executeManagedResume(store,plan,{hubRoot:r,hubUrl:'http://127.0.0.1:1'},{
-    fetchState:async()=>({hub_root:r,tasks:[{task_id:'task-a',status:'implementing',waiting_for:'agent:executor',version:0}]}),
-    readLog:async()=>({status:'implementing',waiting_for:'agent:executor',versions:[]}),publishMarker,start
+    fetchState:async()=>(frozenState({hub_root:r,tasks:[{task_id:'task-a',status:'implementing',waiting_for:'agent:executor',version:0}]})),
+    readLog:async()=>(frozenTask({status:'implementing',waiting_for:'agent:executor',versions:[]})),publishMarker,start
   })).rejects.toMatchObject({reason:'SESSION_SOURCE_INVALID'});
   expect(publishMarker).not.toHaveBeenCalled();expect(start).not.toHaveBeenCalled();expect(store.list()).toEqual([id]);
   expect(store.read(id).task_id).toBe('task-b');

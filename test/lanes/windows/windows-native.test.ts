@@ -14,8 +14,8 @@ native('launches a Windows OpenCode-named basic binding through the real planner
     copyFileSync(process.execPath,executable);
     // This path really forks a supervisor; use shipped JS, as the other live cases do.
     await import(path.resolve('dist/app/agents.js'));
-    const {startServer}=await import('../../../src/hub/server.js');
-    const {hubCreate,hubRead}=await import('../../../src/hub/hub-client.js');
+    const {startServer}=await import('../../../src/app/server.js');
+    const {hubCreate,hubRead}=await import('../../../src/core/hub-client.js');
     const {writeConfigKey,writeAgentBinding}=await import('../../../src/core/common/config.js');
     const {runStartNextHeadless}=await import(path.resolve('dist/standalone/launcher-detached/start-next.js')) as typeof import('../../../src/standalone/launcher-detached/start-next.js');
     const {decodeContract}=await import('../../../src/agents/public/index.js');
@@ -36,7 +36,7 @@ native('launches a Windows OpenCode-named basic binding through the real planner
         expect(meta.argv[0]).toBe(executable);
         const output=JSON.parse(readFileSync(store.logPath(id),'utf8').trim());
         expect(output).toMatchObject({cwd:root,pwd:root,hub:server.url});
-        expect(output.args).toHaveLength(1);expect(output.args[0]).toContain('完整上下文');
+        expect(output.args).toHaveLength(1);expect(output.args[0]).toContain('view:{kind:"turn",position:"implementing"}');
         expect((await hubRead(server.url,task.task_id)).versions.filter(r=>r.payload.launch)).toHaveLength(1);
     }finally {
         if(id&&!complete(await store.readAsync(id)))await stopRun(store,id);

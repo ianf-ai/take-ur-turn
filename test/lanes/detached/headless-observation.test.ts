@@ -1,3 +1,5 @@
+vi.mock('../../../src/core/launcher/frozen-workflow.js', async original => ({...await original<typeof import('../../../src/core/launcher/frozen-workflow.js')>(),verifyWorkflowLaunch:async()=>{}}));
+import { frozenTask } from '../../helpers/frozen-workflow.js';
 import { START, END, NOW, fixture, notifierFixture, windowsInventory } from '../../helpers/headless-observation.js';
 import { describe, expect, it, vi } from 'vitest';
 import { closeSync, lstatSync, readFileSync, renameSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
@@ -5,7 +7,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { HeadlessRuntime } from '../../../src/standalone/launcher-detached/runtime.js';
-import { HubError } from '../../../src/hub/hub-client.js';
+import { HubError } from '../../../src/core/hub-client.js';
 import { StartRunError } from '../../../src/core/run/control.js';
 import { RunStore, type HeadlessOwnership, type RunMeta } from '../../../src/core/run/store.js';
 import type { Notification } from '../../../src/core/common/channels.js';
@@ -23,10 +25,55 @@ function metaReadFault(store: RunStore, reader: (id: string) => RunMeta, once = 
 }
 
 function completionView(f: { task: string }, status = 'implementing') {
-  return { now: NOW, stallMs: 60_000, completeView: true, tasks: new Map([[f.task, { status }]]) };
+  return { now: NOW, stallMs: 60_000, completeView: true, tasks: new Map([[f.task, frozenTask({ status })]]) };
 }
 
 describe('successful completion reconciliation', () => {
+  it.each(['executor', 'reviewer', 'architect'])('notifies a notes-only %s exit once across observers and restarts', async role => {
+    const f = await fixture();
+    const meta = await f.run({ started_at: new Date(Date.now() - 1000).toISOString() });
+    await f.runtime.store.updateMeta(meta.run_id, m => ({ ...m, ended_at: new Date(Date.now() + 1000).toISOString(),
+      headless: { ...m.headless!, role } }));
+    await f.append('note', role);
+    const first = new HeadlessRuntime(f.root, f.deps), second = new HeadlessRuntime(f.root, f.deps);
+    first.restore(); second.restore();
+    await Promise.all([first.observe(completionView(f)), second.observe(completionView(f))]);
+    await first.observe(completionView(f));
+    const cold = new HeadlessRuntime(f.root, f.deps); cold.restore(); await cold.observe(completionView(f));
+    expect(f.messages).toHaveLength(1);
+    expect(f.messages[0]!.body).toContain(`task_id=${f.task}`);
+    expect(f.messages[0]!.body).toContain(`role=${role}`);
+    expect(f.messages[0]!.body).toContain(`run_id=${meta.run_id}`);
+    expect(f.messages[0]!.body).toContain('task context');
+    expect(f.runtime.store.readCompletionCheck(f.runtime.store.read(meta.run_id))?.outcome).toBe('missing-delivery-notification-reserved');
+  });
+  it.each(['ack', 'other-role', 'launch', 'before-start', 'after-end', 'invalid-time', 'prior-generation', 'delivered'] as const)(
+    'keeps %s evidence from producing a notes-only channel notification', async kind => {
+      const f = await fixture(); const meta = await f.run();
+      const note = await f.append('note', kind === 'other-role' ? 'reviewer' : 'executor',
+        kind === 'ack' ? { ack: true } : kind === 'launch' ? { launch: { role: 'executor', base_version: 1 } } : {});
+      const records = (await f.hub.readTask(f.task)).versions.map(r => r.version === note.version ? { ...r, timestamp:
+        kind === 'before-start' ? new Date(Date.parse(START) - 1).toISOString() :
+        kind === 'after-end' ? new Date(Date.parse(END) + 1).toISOString() : kind === 'invalid-time' ? 'invalid' : START } : r);
+      if (kind === 'prior-generation') records.push({ ...note, version: 3, role: 'human', payload: { summary: 'next', body: 'next', launch: { role: 'executor', base_version: 1 } } });
+      if (kind === 'delivered') records.push({ ...note, version: 3, content_type: 'code_changes' });
+      f.read.mockResolvedValue(records);
+      f.runtime.restore(); await f.runtime.observe(completionView(f)); await f.runtime.observe(completionView(f));
+      expect(f.messages).toEqual([]);
+      expect(f.diagnostics('stopped-without-publish')).toHaveLength(kind === 'delivered' ? 0 : 1);
+      expect(f.runtime.store.readCompletionCheck(meta)).toBeDefined();
+    });
+  it('reserves a notes-only notification before a failed channel send without retrying', async () => {
+    const f = await fixture(); await f.run({ started_at: new Date(Date.now() - 1000).toISOString(), ended_at: new Date(Date.now() + 1000).toISOString() });
+    await f.append('note');
+    const send = vi.fn(async () => { throw new Error('channel offline'); });
+    for (let restart = 0; restart < 2; restart++) {
+      const runtime = new HeadlessRuntime(f.root, { ...f.deps, send });
+      runtime.restore(); await runtime.observe(completionView(f)); await runtime.observe(completionView(f));
+    }
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(f.logs.some(l => l.includes('notification failed') && l.includes('channel offline'))).toBe(true);
+  });
   it('restores an exit during downtime, retries failed Hub reads without busy or duplicate reads', async () => {
     const f = await fixture(); await f.run();
     f.runtime.restore(); expect(f.runtime.busy(f.task)).toBe(false);
@@ -264,7 +311,7 @@ describe('log mtime silence edges', () => {
     f.runtime.restore();
     if (kind === 'unknown') metaReadFault(f.runtime.store, () => { throw new Error('unknown'); });
     const info = vi.spyOn(f.runtime.store, 'logInfo');
-    for (const now of [0, 100, 200]) await f.runtime.observe({ now, stallMs: 0, tasks: new Map([[f.task, { status: kind === 'closed' ? 'closed' : 'implementing' }]]) });
+    for (const now of [0, 100, 200]) await f.runtime.observe({ now, stallMs: 0, tasks: new Map([[f.task, frozenTask({ status: kind === 'closed' ? 'closed' : 'implementing' })]]) });
     expect(info).not.toHaveBeenCalled(); expect(f.reasons('suspected-blocked/silent')).toHaveLength(0); expect(m.run_id).toBeTruthy();
   });
   it('active stop and completed stop never produce silence or successful-exit diagnostics', async () => {
@@ -311,10 +358,13 @@ describe('log mtime silence edges', () => {
       const logs = [], messages = []; let launches = 0;
       const read = async id => (await hub.readTask(id)).versions;
       const runtime = new HeadlessRuntime(root, { read, log: l => logs.push(l), send: async m => messages.push(m) });
-      const row = (task_id, version) => ({ task_id, title: task_id, version, status: 'implementing', waiting_for: 'agent:executor', needs_attention: false, updated_at: new Date().toISOString() });
+      const {startServer}=await import(${JSON.stringify(path.resolve('dist/app/server.js'))});
+      const server=await startServer({root:path.join(root,'.context-hub'),port:0});
+      const frozen=await hub.readTask(task);
+      const row = (task_id, version) => ({workflow_snapshot:frozen.workflow_snapshot,workflow_digest:frozen.workflow_digest,state_properties:frozen.state_properties, task_id, title: task_id, version, status: 'implementing', waiting_for: 'agent:executor', needs_attention: false, updated_at: new Date().toISOString() });
       const tasks = [row(task, 1)];
-      const n = new Notifier({ url: 'http://127.0.0.1:1', eventPort: 1, interval: 5, stallTimeoutMin: 0 }, {
-        headlessRuntime: runtime, fetchState: async () => ({ flow_mode: 'auto', auto: { launch_roles: ['executor'] }, tasks }),
+      const n = new Notifier({ url: server.url, eventPort: 1, interval: 5, stallTimeoutMin: 0 }, {
+        headlessRuntime: runtime, fetchState: async () => ({ workflow_protocol_version: 1, flow_mode: 'auto', auto: { launch_roles: ['executor'] }, tasks }),
         readLog: read, readLaunchMode: async () => 'tui', resolveTarget: async () => process.execPath,
         listAnchorPanes: async () => [{ pane_id: 'fixture:anchor', label: 'tut-hub', workspace_id: 'fixture', cwd: root }],
         loadRouting: async () => ({ labelToAgent: new Map(), roleToAgent: new Map() }),
@@ -325,17 +375,18 @@ describe('log mtime silence edges', () => {
       });
       await n.requestCompare();
       const other = await hub.createTask({ title: 'other', description: 'fixture', creator: 'test', role: 'human', flow: 'direct' });
-      tasks.push(row(other.task_id, 0));
+      const otherRead=await hub.readTask(other.task_id);
+      tasks.push({...row(other.task_id, 0),workflow_snapshot:otherRead.workflow_snapshot,workflow_digest:otherRead.workflow_digest,state_properties:otherRead.state_properties});
       await n.requestCompare();
       for (let i = 0; i < 20 && launches === 0; i++) await new Promise(r => setTimeout(r, 5));
-      await n.close();
+      await n.close();await server.close();
       console.log(JSON.stringify({ rejected, logs, messages, launches }));
     `, f.root, f.task, m.run_id], { encoding: 'utf8', timeout: 3000, killSignal: 'SIGKILL' });
     const result = JSON.parse(output);
     expect(result.rejected).toContain('not a regular run file');
     expect(result.logs.filter((l: string) => l.includes('detached log observation failed') && l.includes('not a regular'))).toHaveLength(1);
     expect(result.messages.some((m: Notification) => m.body.includes('reason=suspected-blocked/silent'))).toBe(false);
-    expect(result.launches).toBe(1);
+    expect(result.launches,JSON.stringify(result)).toBe(1);
   });
   it('RunStore rejects a symlink and a non-regular log without reading content', async () => {
     const f = await fixture(); const id = f.runtime.store.create();
@@ -350,6 +401,38 @@ describe('log mtime silence edges', () => {
 });
 
 describe('delivery timeline and Notifier version intervals', () => {
+  it('continues auto traversal and both tasks delivery checks beside missing-meta archives', async () => {
+    const f = await fixture(); await f.run({ exit_code: 2 });
+    const { task_id: other } = await f.hub.createTask({ title: 'other', description: 'fixture', creator: 'test', role: 'human', flow: 'direct' });
+    const second = await f.run({ task_id: other, exit_code: 2 }, 0, false);
+    await f.hub.append(other, { role: 'human', content_type: 'note', payload: { summary: 'launch', body: 'launch',
+      launch: { role: 'executor', base_version: 0, launch_mode: 'headless', attempt_id: second.headless!.attempt_id } } });
+    const missing = f.runtime.store.create();
+    const { Notifier } = await import('../../../src/core/notifier/notifier.js');
+    vi.stubEnv('TUT_HUB_ROOT', f.root);
+    let version = 1;
+    const read = vi.fn(async (id: string) => (await f.hub.readTask(id)).versions);
+    const n = new Notifier({ url: 'http://127.0.0.1:1', eventPort: 1, interval: 5, stallTimeoutMin: 30 }, {
+      headlessRuntime: f.runtime, fetchState: async () => ({ workflow_protocol_version: 1, flow_mode: 'auto', truncated: false,
+        auto: { launch_roles: [] }, tasks: [f.task, other].map(task_id => frozenTask({ task_id, title: task_id, version,
+          status: 'implementing', waiting_for: 'agent:executor', needs_attention: false, updated_at: String(version) })) }),
+      readLog: read, readLaunchMode: async () => 'detached', readLaunchCatchup: async () => 'off', now: () => NOW,
+      loadRouting: async () => ({ labelToAgent: new Map(), roleToAgent: new Map() }),
+      channelsFor: () => [{ name: 'fixture', send: f.deps.send }], log: f.deps.log, relayHostStatus: async () => {},
+    });
+    try {
+      await n.requestCompare();
+      await f.append('code_changes');
+      await f.hub.append(other, { role: 'executor', content_type: 'code_changes', payload: { summary: 'delivery', body: 'delivery' } });
+      version = 2;
+      await n.requestCompare(); await n.requestCompare();
+      expect(f.diagnostics('ghost-delivery').map(d => d.task_id).sort()).toEqual([f.task, other].sort());
+      for (const id of [f.task, other]) expect(f.logs.some(l => l.includes(`[${id}] auto-decision:`))).toBe(true);
+      expect(read.mock.calls.map(([id]) => id).sort()).toEqual([f.task, other].sort());
+      expect(f.logs.some(l => l.includes('skipped_missing_meta=1') && l.includes(missing))).toBe(true);
+      expect(f.logs.filter(l => /delivery observation unknown|delivery context check failed/.test(l))).toEqual([]);
+    } finally { await n.close(); }
+  });
   it('alerts once for late delivery, excludes note/decision and caps reads at the state version', async () => {
     const f = await fixture(); await f.run(); const h = await notifierFixture(f); await h.tick();
     await f.append('note', 'human'); await f.append('decision', 'human', { decision: 'approve' }); const delivery = await f.append('code_changes');
@@ -516,12 +599,12 @@ describe('persistent completion consumption', () => {
     const metaFile = path.join(f.runtime.store.directory(run.run_id), 'meta.json');
     const beforeMeta = readFileSync(metaFile), beforeLog = readFileSync(f.runtime.store.logPath(run.run_id));
     const { Notifier } = await import('../../../src/core/notifier/notifier.js');
-    const { startServer } = await import('../../../src/hub/server.js');
+    const { startServer } = await import('../../../src/app/server.js');
     const server = await startServer({ root: path.join(f.root, '.context-hub'), port: 0 });
     vi.stubEnv('TUT_HUB_ROOT', f.root);
     const make = () => new Notifier({ url: server.url, eventPort: 1, interval: 5, stallTimeoutMin: 30 }, {
       headlessRuntime: new HeadlessRuntime(f.root, f.deps),
-      fetchState: async url => (await fetch(url)).json() as Promise<import('../../../src/core/notifier/notifier.js').StateResponse>, readLog: f.read, readLaunchMode: async () => 'detached', now: () => NOW,
+      fetchState: async url => (await import('../../../src/core/notifier/engine.js')).defaultFetchState(url), readLog: f.read, readLaunchMode: async () => 'detached', now: () => NOW,
       loadRouting: async () => ({ labelToAgent: new Map(), roleToAgent: new Map() }),
       channelsFor: () => [{ name: 'fixture', send: f.deps.send }], log: f.deps.log, relayHostStatus: async () => {},
     });
@@ -556,14 +639,14 @@ describe('persistent completion consumption', () => {
     const active = await f.run(); await f.append('code_changes');
     const before = histories.map(m => ({ meta: readFileSync(path.join(f.runtime.store.directory(m.run_id), 'meta.json'), 'utf8'), log: readFileSync(f.runtime.store.logPath(m.run_id), 'utf8') }));
     const records = await Promise.all(closed.map(id => f.hub.readTask(id)));
-    const state = { flow_mode: 'manual', truncated: false, tasks: [...closed.map(task_id => ({ task_id, title: task_id, version: 1, status: 'closed' as const, waiting_for: 'none', needs_attention: false, updated_at: END })),
+    const state = { workflow_protocol_version: 1, flow_mode: 'manual', truncated: false, tasks: [...closed.map(task_id => ({ task_id, title: task_id, version: 1, status: 'closed' as const, waiting_for: 'none', needs_attention: false, updated_at: END })),
       { task_id: f.task, title: f.task, version: 2, status: 'implementing' as const, waiting_for: 'agent:executor', needs_attention: false, updated_at: END }], degraded: ['degraded-fixture'] };
     const { Notifier } = await import('../../../src/core/notifier/notifier.js');
     vi.stubEnv('TUT_HUB_ROOT', f.root);
     for (let restart = 0; restart < 4; restart++) {
       const runtime = new HeadlessRuntime(f.root, f.deps);
       const n = new Notifier({ url: 'http://127.0.0.1:1', eventPort: 1, interval: 5, stallTimeoutMin: 30 }, {
-        headlessRuntime: runtime, fetchState: async url => { expect(url).toContain('include=closed'); return state; },
+        headlessRuntime: runtime, fetchState: async url => { expect(url).toContain('include=closed'); return {...state,tasks:state.tasks.map(frozenTask)}; },
         readLog: f.read, readLaunchMode: async () => 'detached', now: () => NOW,
         loadRouting: async () => ({ labelToAgent: new Map(), roleToAgent: new Map() }),
         channelsFor: () => [{ name: 'echo', send: async m => { f.logs.push(`[task] ${m.title}: ${m.body}`); f.messages.push(m); } }],
@@ -693,7 +776,7 @@ describe('persistent completion consumption', () => {
     const raw = kind === 'json' ? '{' : JSON.stringify(value); writeFileSync(file, raw);
     const other = await f.hub.createTask({ title: 'other', description: 'fixture', creator: 'test', role: 'human', flow: 'direct' });
     const good = await f.run({ task_id: other.task_id }, 0, false);
-    f.runtime.restore(); const view = completionView(f); view.tasks.set(other.task_id, { status: 'implementing' });
+    f.runtime.restore(); const view = completionView(f); view.tasks.set(other.task_id, frozenTask({ status: 'implementing' }));
     await f.runtime.observe(view); await f.runtime.observe(view);
     expect(readFileSync(file, 'utf8')).toBe(raw);
     expect(f.diagnostics('stopped-without-publish')).toHaveLength(1);
@@ -751,7 +834,7 @@ describe('completion filtering preserves other observation mechanisms', () => {
     const n = new Notifier({ url: 'http://127.0.0.1:1', eventPort: 1, interval: 5, stallTimeoutMin: 30 }, {
       headlessRuntime: f.runtime, fetchState: async () => {
         if (offline) throw new Error('state unavailable');
-        return { flow_mode: 'manual', ...(truncated !== undefined ? { truncated } : {}), tasks: [{ task_id: f.task, title: f.task, status: 'implementing', waiting_for: 'agent:executor', needs_attention: false, updated_at: END }] };
+        return { workflow_protocol_version: 1, flow_mode: 'manual', ...(truncated !== undefined ? { truncated } : {}), tasks: [frozenTask({ task_id: f.task, title: f.task, status: 'implementing', waiting_for: 'agent:executor', needs_attention: false, updated_at: END })] };
       },
       readLog: f.read, readLaunchMode: async () => 'detached', now: () => NOW,
       loadRouting: async () => ({ labelToAgent: new Map(), roleToAgent: new Map() }),
@@ -778,7 +861,7 @@ describe('completion filtering preserves other observation mechanisms', () => {
     const launch = vi.fn(async () => 'launched');
     vi.useFakeTimers();
     const n = new Notifier({ url: 'http://127.0.0.1:1', eventPort: 1, interval: 5, stallTimeoutMin: 30, workingTimeoutSec: 5 }, {
-      headlessRuntime: f.runtime, fetchState: async () => ({ flow_mode: 'auto', auto: { launch_roles: ['executor'] }, tasks }),
+      headlessRuntime: f.runtime, fetchState: async () => ({ workflow_protocol_version: 1, flow_mode: 'auto', auto: { launch_roles: ['executor'] }, tasks:tasks.map(frozenTask) }),
       readLog: async () => [], readLaunchMode: async () => 'tui', readLaunchCatchup: async () => 'off', now: () => NOW,
       resolveTargetWithSource: async () => ({ route: 'pi', source: 'builtin-default', plan: { platform: 'posix', posix_direct: posixDirectPlanFor(normalizeAgentRoute('pi'), process.env) } }),
       listAnchorPanes: async () => [{ pane_id: 'anchor', label: 'tut-hub', cwd: f.root, workspace_id: 'fixture' }],
@@ -805,7 +888,11 @@ describe('diagnostic output hygiene', () => {
     const broken = f.runtime.store.create();
     writeFileSync(path.join(f.runtime.store.directory(broken), 'meta.json'), JSON.stringify({ pid: 2147483000, pgid: 2147483000, status: 'exited' }));
     const { repairRun } = await import('../../../src/core/run/repair.js');
-    expect((await repairRun(f.runtime.store, broken)).disposition).toBe('quarantined');
+    // This diagnostic fixture models a dead synthetic root/group. Native
+    // Windows cannot use a POSIX negative-PID probe as liveness evidence.
+    expect((await repairRun(f.runtime.store, broken, {
+      probe: pid => Math.abs(pid) === 2147483000 ? false : null,
+    })).disposition).toBe('quarantined');
     const record = await f.append('code_changes');
     const records = (await f.hub.readTask(f.task)).versions;
     f.deps.send = async message => { f.messages.push(message); f.logs.push(`${message.title}: ${message.body}`); };
@@ -822,15 +909,46 @@ describe('diagnostic output hygiene', () => {
     expect(f.logs.filter(l => /delivery observation unknown|delivery-inventory|ENOENT/.test(l))).toEqual([]);
     expect(f.runtime.store.isQuarantined(broken)).toBe(true);
   });
-  it('still reports genuine unreadable runs once, without assigning them to an observed task', async () => {
-    const f = await fixture(); await f.run();
-    const broken = f.runtime.store.create();
+  it('skips unmarked missing-meta archives with a degraded count across restarts', async () => {
+    const f = await fixture(); const meta = await f.run();
+    const missing = [f.runtime.store.create(), f.runtime.store.create()].sort();
     const record = await f.append('revision');
     const records = (await f.hub.readTask(f.task)).versions;
     for (let restart = 0; restart < 3; restart++) {
       const runtime = new HeadlessRuntime(f.root, { ...f.deps, now: () => NOW + restart * 1000 });
       runtime.restore();
-      await expect(runtime.reconcileDeliveries(f.task, records, 1, record.version, NOW)).rejects.toThrow('ENOENT');
+      await expect(runtime.reconcileDeliveries(f.task, records, 1, record.version, NOW)).resolves.toBe(true);
+    }
+    const degraded = f.logs.filter(l => l.includes('delivery inventory degraded'));
+    expect(degraded).toHaveLength(1);
+    expect(degraded[0]).toContain('skipped_missing_meta=2');
+    for (const id of missing) {
+      expect(degraded[0]).toContain(id);
+      expect(f.runtime.store.isQuarantined(id)).toBe(false);
+      expect(() => f.runtime.store.read(id)).toThrow('ENOENT');
+    }
+    expect(degraded[0]).not.toContain(`task=${f.task}`);
+    expect(f.diagnostics('ghost-delivery')).toHaveLength(1);
+    expect(f.logs.filter(l => l.includes('delivery observation unknown'))).toEqual([]);
+    expect(f.messages).toEqual([]);
+    for (const id of missing) {
+      const recovered = { ...meta, run_id: id }; delete recovered.task_id; delete recovered.headless;
+      await f.runtime.store.initialize(id, recovered);
+    }
+    f.runtime.restore();
+    await f.runtime.reconcileDeliveries(f.task, records, 1, record.version, NOW);
+    expect(f.logs.some(l => l.includes('skipped_missing_meta=2') && l.includes('diagnostic=recovered'))).toBe(true);
+  });
+  it('still reports corrupt runs once, without assigning them to an observed task', async () => {
+    const f = await fixture(); await f.run();
+    const broken = f.runtime.store.create();
+    writeFileSync(path.join(f.runtime.store.directory(broken), 'meta.json'), '{damaged');
+    const record = await f.append('revision');
+    const records = (await f.hub.readTask(f.task)).versions;
+    for (let restart = 0; restart < 3; restart++) {
+      const runtime = new HeadlessRuntime(f.root, { ...f.deps, now: () => NOW + restart * 1000 });
+      runtime.restore();
+      await expect(runtime.reconcileDeliveries(f.task, records, 1, record.version, NOW)).rejects.toThrow();
     }
     const failures = f.logs.filter(l => l.includes('delivery observation unknown'));
     expect(failures).toHaveLength(1);
@@ -873,11 +991,15 @@ describe('Windows delivery inventory transport', () => {
       expect(windowsInventory).toMatchObject({ single: 0, batch: 2 });
       expect(disposition).toHaveBeenLastCalledWith(isolated);
       expect(f.logs.filter(l => /delivery observation unknown|ENOENT/.test(l))).toEqual([]);
+      const missing = f.runtime.store.create();
+      await expect(f.runtime.reconcileDeliveries(f.task, records, 0, record.version, NOW)).resolves.toBe(true);
+      expect(windowsInventory).toMatchObject({ single: 0, batch: 3 });
+      expect(f.logs.some(l => l.includes('skipped_missing_meta=1') && l.includes(missing))).toBe(true);
       const broken = f.runtime.store.create();
       writeFileSync(path.join(f.runtime.store.directory(broken), 'meta.json'), '{damaged');
       writeFileSync(path.join(f.runtime.store.directory(broken), 'meta.json.broken'), '{old marker');
       await expect(f.runtime.reconcileDeliveries(f.task, records, 0, record.version, NOW)).rejects.toThrow();
-      expect(windowsInventory).toMatchObject({ single: 1, batch: 3 });
+      expect(windowsInventory).toMatchObject({ single: 1, batch: 4 });
       const failures = f.logs.filter(l => l.includes('delivery observation unknown'));
       expect(failures).toHaveLength(1);
       expect(failures[0]).toContain(`run_id=${broken}`);

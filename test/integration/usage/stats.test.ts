@@ -60,6 +60,29 @@ function fingerprint(dir: string): unknown {
 }
 
 describe("local read-only stats", () => {
+  it.each([
+    ["code_changes", "revision", "revision"],
+    ["code_changes", "revision", "code_changes"],
+    ["revision", "code_changes", "revision"],
+  ])("counts mixed solo deliveries %j as revision rounds and usage anchors", async (first, second, third) => {
+    const id = await task("solo mixed rework", "solo");
+    const deliveries: Delivery[] = [];
+    let reject: number | undefined;
+    for (const type of [first, second, third]) {
+      deliveries.push(await delivery(id, "executor", type, "codex", type === "revision" && reject !== undefined ? { ref_version: reject } : {}));
+      const entry = (await store.listTasks()).find(t => t.task_id === id)!;
+      expect(entry).toMatchObject({ status: "pending_approval", waiting_for: "human", needs_attention: false,
+        warnings: [], round_count: deliveries.length });
+      expect((await new Store(root).listTasks()).find(t => t.task_id === id)).toEqual(entry);
+      if (deliveries.length < 3) reject = (await append(id, "human", "decision", { decision: "reject" })).version;
+    }
+    validateWithProducer(usage(id, deliveries));
+    const report = await collectStats(root, [id]);
+    expect(report.tasks[0]).toMatchObject({ status: "pending_approval", revision_rounds: first === "revision" ? 3 : 2,
+      review_count: 0, per_role: { executor: 3 }, usage: { status: "complete", by_agent: { codex: { rounds: 3 } } } });
+    expect(report.batch.revision_rounds).toBe(first === "revision" ? 3 : 2);
+  });
+
   it("distinguishes first pass, later pass, blocked verification, solo rework, and current blockers", async () => {
     await append("project", "human", "note");
     const revised = await task("revised");

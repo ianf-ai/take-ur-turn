@@ -1,3 +1,4 @@
+import { machineFile } from '../../../dist/hub/builtin-machine.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs/promises';
@@ -8,12 +9,12 @@ import { once } from 'node:events';
 import { windowsPiEncodedCwd } from '../../../dist/agents/public/native-compat.js';
 import { createServer } from 'node:http';
 import { Store } from '../../../dist/hub/store.js';
-import { startServer } from '../../../dist/hub/server.js';
+import { startServer } from '../../../dist/app/server.js';
 import { readConfigFile, writeConfigKey, parseConfigValue } from '../../../dist/core/common/config.js';
 import { extract } from '../lib/rounds.mjs';
-import { attribute, measure, readSession } from './helpers.mjs';
+import { attribute, measure, readSession, frozenTask } from './helpers.mjs';
 import { run, collect, enabled, lock, lockPath, merge, writeUsage, loadUsage, source, validateUsage } from '../lib/audit.mjs';
-import { canonicalRoot } from '../../../dist/hub/rig-discovery.js';
+import { canonicalRoot } from '../../../dist/core/rig/discovery.js';
 import { parse } from '../run.mjs';
 import { installServiceLog } from '../../../dist/core/logging/service-log.js';
 // Real native fixture directory: legacy POSIX encoding is not a Windows filename.
@@ -22,13 +23,22 @@ const T = n => new Date(Date.UTC(2026,0,1,0,0,0,n)).toISOString();
 async function temp(t) { const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),'usage-test-'))); t.after(() => fs.rm(dir,{recursive:true,force:true})); await fs.mkdir(path.join(dir,'.context-hub','runtime'),{recursive:true}); return dir; }
 const launch = (v, n, agent='pi', role='executor') => ({ version:v, timestamp:T(n), role:'human', content_type:'note', payload:{launch:{role, base_version:v-1,route:{agent,args:[]}}} });
 const delivery = (v,n,role='executor') => ({ version:v,timestamp:T(n),role,content_type:role==='executor'?'code_changes':role==='architect'?'design':'review',payload:{} });
-const task = (root,versions,id='one') => ({task_id:id, versions});
+const task = (root,versions,id='one') => frozenTask({task_id:id, versions});
 const piHead = root => ({type:'session',version:3,cwd:root,timestamp:T(0)});
 const user = n => ({type:'message',id:`u${n}`,timestamp:T(n),message:{role:'user'}});
 const pi = (n,stop='toolUse',id=`a${n}`) => ({type:'message',id,timestamp:T(n),message:{role:'assistant',stopReason:stop,usage:{input:10,output:5,cacheRead:20,cacheWrite:2,reasoning:4,totalTokens:37,cost:{total:0.125}}}});
 const codexHead = root => ({type:'session_meta',timestamp:T(0),payload:{cwd:root,source:'cli',cli_version:'test'}});
 const ev = (n,type,extra={}) => ({type:'event_msg',timestamp:T(n),payload:{type,...extra}});
 const count = (n,input,output) => ev(n,'token_count',{info:{total_token_usage:{input_tokens:input,output_tokens:output,total_tokens:input+output,cached_input_tokens:10,reasoning_output_tokens:2}}});
+test('solo reject then revision anchors the next executor usage round', () => {
+  const versions = [launch(1,5,'codex'), delivery(2,20),
+    { version:3, timestamp:T(30), role:'human', content_type:'decision', payload:{decision:'reject'} },
+    launch(4,40,'codex'), {...delivery(5,60), content_type:'revision', payload:{ref_version:3}}];
+  const rounds = extract({...task('/tmp/solo', versions), flow:'solo'}, '/tmp/solo');
+  assert.deepEqual(rounds.map(r => [r.round,r.launch_version,r.delivery_version,r.role,r.agent]),
+    [[1,1,2,'executor','codex'],[2,4,5,'executor','codex']]);
+  assert.ok(rounds.every(r => r.problem === undefined));
+});
 async function session(dir,agent,rows,name='session.jsonl',tail='') { const file=path.join(dir,name); await fs.writeFile(file,rows.map(x=>JSON.stringify(x)).join('\n')+'\n'+tail); return readSession(file,agent); }
 
 for (const agent of ['pi','codex']) test(`${agent}: note-terminated round and subsequent code delivery both count, including same-session tails`, async t => {
@@ -542,6 +552,64 @@ async function fixture(t) {
   const hub={list:()=>store.listTasks(),read:id=>store.readTask(id)};
   return {root,store,id,options,hub,s,rows,cwdDir};
 }
+test('renamed frozen roles and multi-review rounds survive cold, incremental and sidecar validation',async t=>{
+  const root=await temp(t),store=new Store(path.join(root,'.context-hub'));await store.whenSwept;
+  const declaration=JSON.parse(await fs.readFile(machineFile('workflow'),'utf8'));
+  declaration.flows=declaration.flows.filter(flow=>flow.id==='direct');
+  const flow=declaration.flows[0],review=flow.nodes.reviewing;
+  review.outcomes.pass='inspection';review.outcomes.blocked_external='inspection';
+  flow.nodes.inspection={...structuredClone(review),role:'inspector',after:['reviewing'],outcomes:{...review.outcomes,pass:'pending_approval',blocked_external:'pending_approval'}};
+  declaration.roles.push({id:'inspector',name:'Inspector',skill:'inspector.md',default_route:'pi'});
+  const names={architect:'planner',executor:'builder',reviewer:'auditor',implementing:'craft',reviewing:'assessment',revising:'repair',pending_approval:'consent',closed:'done'};
+  const rename=value=>typeof value==='string'?names[value]??value:Array.isArray(value)?value.map(rename):value&&typeof value==='object'?Object.fromEntries(Object.entries(value).map(([key,item])=>[names[key]??key,rename(item)])):value;
+  const custom=rename(declaration);
+  custom.flows[0].nodes.done.kind='closed';
+  for(const role of custom.roles){role.skill=`${role.id}.md`;await fs.writeFile(path.join(root,role.skill),`Frozen ${role.id}`);}
+  await fs.writeFile(path.join(root,'workflow.json'),JSON.stringify(custom));
+  const {task_id:id}=await store.createTask({title:'Renamed usage',description:'actual audit scope',creator:'test',role:'human',flow:'direct',workflow:{path:'workflow.json'}});
+  const piRoot=path.join(root,'pi'),cwdDir=path.join(piRoot,fixtureCwdDirectory(root));await fs.mkdir(cwdDir,{recursive:true});
+  const rows=[{...piHead(root),timestamp:new Date(Date.now()-10).toISOString()}];
+  const append=async(role,content_type,payload={})=>store.append(id,{role,agent:'pi',content_type,payload:{summary:'fixture publication',body:'actual publication',...payload}});
+  const round=async(role,content_type,payload={},firstNote=false)=>{
+    const before=await store.readTask(id),base=Math.max(0,...before.versions.map(r=>r.version));
+    await append('human','note',{launch:{role,base_version:base,route:{agent:'pi',args:[]}}});
+    if(firstNote)await append(role,'checkpoint');
+    const done=await append(role,content_type,payload),log=await store.readTask(id);
+    const marker=log.versions.find(r=>r.version===base+1),delivery=log.versions.find(r=>r.version===done.version);
+    rows.push({...user(base),timestamp:marker.timestamp},{...pi(base,'stop'),timestamp:delivery.timestamp});
+    await fs.writeFile(path.join(cwdDir,'session.jsonl'),rows.map(JSON.stringify).join('\n')+'\n');
+    await new Promise(resolve=>setTimeout(resolve,5));
+    return done.version;
+  };
+  const delivered=await round('builder','code_changes');
+  await round('auditor','review',{verdict:'pass',ref_version:delivered});
+  await round('inspector','review',{verdict:'pass',ref_version:delivered});
+  const reads=[],hub={list:()=>store.listTasks(),read:(id,since)=>{reads.push(since);return store.readTask(id,since);}};
+  const options={root,piRoot,codexRoot:path.join(root,'codex')},dir=path.join(root,'.context-hub/tasks',id);
+  const [cold]=await collect(options,{hub});assert.equal(cold.total.rounds,3);assert.equal(cold.total.complete,true);
+  const watch={...options,watch:true},deps={hub,allowed:async()=>true};
+  await collect(watch,deps);const countReads=reads.length;
+  await collect(watch,deps);assert.equal(reads.length,countReads);
+  const rejected=await append('human','decision',{decision:'reject',by:'test'});
+  await round('builder','revision',{ref_version:rejected.version},true);
+  await collect(watch,deps);assert.equal(typeof reads.at(-1),'number');
+  const frozen=await store.readTask(id),value=await loadUsage(dir,{workflowTask:frozen});
+  assert.deepEqual(value.rounds.map(r=>r.role),['builder','auditor','inspector','builder']);
+  assert.equal(value.total.total_tokens,148);assert.equal(value.total.complete,true);
+  assert.equal(value.rounds.at(-1).delivery_version,frozen.versions.at(-2).version);
+  assert.equal(validateUsage(value),value);
+  const wrong=structuredClone(value);wrong.rounds[0].role='executor';
+  assert.throws(()=>validateUsage(wrong,{workflowTask:frozen}),/invalid_usage_round/);
+  const bytes=await fs.readFile(path.join(dir,'usage.json'),'utf8');
+  await collect(options,{hub});assert.equal(await fs.readFile(path.join(dir,'usage.json'),'utf8'),bytes);
+  // A declared reference role has a formal delivery even without a launch.
+  assert.equal(extract({...frozen,versions:[{...delivery(1,20,'planner'),content_type:'design'}]},root)[0].problem,'missing_launch');
+  // Native evidence is required: a new round without a native end stays unresolved.
+  await append('human','note',{launch:{role:'builder',base_version:frozen.versions.at(-1).version,route:{agent:'pi',args:[]}}});
+  await append('builder','revision',{ref_version:rejected.version});
+  const [missing]=await collect(watch,deps);assert.equal(missing.total.complete,false);assert.equal(missing.unresolved.length,1);
+  assert.notEqual(missing.reason,'no_matching_rounds');
+});
 test('first poll sees existing delivery; restart/backfill is byte and mtime stable; Store never consumes usage',async t=>{
   const f=await fixture(t),before=await f.store.readTask(f.id),state=await f.store.listTasks();
   await collect(f.options,{hub:f.hub});
@@ -614,7 +682,7 @@ async function auditPeer(t, root, intercept = () => false, tasks = []) {
     if (phase==='notifications/initialized') { res.writeHead(202).end();return; }
     const result=phase==='initialize'
       ? {protocolVersion:'2024-11-05',capabilities:{tools:{}},serverInfo:{name:'test',version:'1'}}
-      : {content:[{type:'text',text:JSON.stringify(phase==='context.list' ? {tasks} : {task_id:'one',versions:[]})}]};
+      : {content:[{type:'text',text:JSON.stringify(phase==='context.list' ? {tasks} : frozenTask({task_id:'one',versions:[]}))}]};
     res.setHeader('Content-Type','application/json');res.end(JSON.stringify({jsonrpc:'2.0',id:message.id,result}));
   });
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
@@ -1032,7 +1100,7 @@ test('new task collisions invalidate attribution of unchanged tasks and match a 
   await collect(options,deps);
   const {task_id:other}=await f.store.createTask({title:'Collision',description:'test',creator:'test',role:'human',flow:'direct'});
   const history=await f.store.readTask(f.id),newHistory=history.versions.map(r=>({...r,task_id:other}));
-  deps.hub={list:f.hub.list,read:async(id,since)=>id===other?{task_id:other,versions:newHistory.filter(r=>since===undefined||r.version>=since)}:f.store.readTask(id,since)};
+  deps.hub={list:f.hub.list,read:async(id,since)=>id===other?{...history,task_id:other,versions:newHistory.filter(r=>since===undefined||r.version>=since)}:f.store.readTask(id,since)};
   await collect(options,deps);
   const ledgers=()=>Promise.all([f.id,other].map(id=>loadUsage(path.join(f.root,'.context-hub/tasks',id))));
   const snapshots=await ledgers();await collect({...f.options,cache:new Map()},deps);

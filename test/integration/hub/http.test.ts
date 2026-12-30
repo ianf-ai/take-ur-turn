@@ -17,7 +17,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 
-import { startServer, type RunningServer } from "../../../src/hub/server.js";
+import { startServer, type RunningServer } from "../../../src/app/server.js";
 import { Store } from "../../../src/hub/store.js";
 import { writeConfigKey } from "../../../src/core/common/config.js";
 
@@ -61,6 +61,29 @@ afterEach(async () => {
   stderrWrite.mockRestore();
   await running.close().catch(() => undefined);
   rmSync(tmp, { recursive: true, force: true });
+});
+
+describe("GET /identity", () => {
+  it("returns only the same root and protocol as /state without folding tasks", async () => {
+    const state = await (await fetch(`${baseUrl}/state`)).json() as { hub_root: string; workflow_protocol_version: number };
+    const snapshot = vi.spyOn(Store.prototype, "snapshotTaskState").mockRejectedValue(new Error("identity must not read tasks"));
+    try {
+      const res = await fetch(`${baseUrl}/identity`);
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-type")).toBe("application/json");
+      expect(await res.json()).toEqual({ hub_root: state.hub_root, workflow_protocol_version: state.workflow_protocol_version });
+      expect(snapshot).not.toHaveBeenCalled();
+    } finally {
+      snapshot.mockRestore();
+    }
+  });
+
+  it.each(["POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"])("rejects %s with 405 and Allow: GET", async method => {
+    const res = await fetch(`${baseUrl}/identity`, { method });
+    expect(res.status).toBe(405);
+    expect(res.headers.get("allow")).toBe("GET");
+    await res.arrayBuffer();
+  });
 });
 
 describe("GET /state (frozen shape)", () => {
@@ -132,7 +155,7 @@ describe("GET /state (frozen shape)", () => {
 
     expect(body.flow_mode).toBe("manual");
     // Frozen fields plus explicit completeness; notify/auto remain optional.
-    expect(Object.keys(body).sort()).toEqual(["flow_mode", "hub_root", "tasks", "truncated"]);
+    expect(Object.keys(body).sort()).toEqual(["flow_mode", "hub_root", "tasks", "truncated", "workflow_protocol_version"]);
     expect(Array.isArray(body.tasks)).toBe(true);
     expect(body.tasks).toHaveLength(1);
 
@@ -144,6 +167,7 @@ describe("GET /state (frozen shape)", () => {
       "needs_attention",
       "pending_since",
       "round_count",
+      "state_properties",
       "status",
       "task_id",
       "title",
@@ -151,6 +175,8 @@ describe("GET /state (frozen shape)", () => {
       "version",
       "waiting_for",
       "warnings",
+      "workflow_digest",
+      "workflow_edges",
     ]);
     expect(entry.task_id).toBe("routing-task");
     expect(entry.title).toBe("Routing Task");
@@ -618,7 +644,8 @@ describe("POST /repair-meta (meta-rebuild entry)", () => {
     });
     expect(res.status).toBe(200);
     const body = (await res.json()) as { task_id: string; version: number; status?: string };
-    expect(body).toMatchObject({ task_id: "routing-task", version: 1 }); // server-computed from disk max
+    expect(body).toMatchObject({ task_id: "routing-task", version: 1 });
+    await fetch(`${baseUrl}/workflow/freeze-existing`, { method: "POST", body: "{}" }); // server-computed from disk max
 
     state = (await (await fetch(`${baseUrl}/state`)).json()) as { tasks: { task_id: string }[]; degraded?: string[] };
     expect(state.degraded).toBeUndefined();
@@ -690,6 +717,7 @@ describe("POST /repair-meta (meta-rebuild entry)", () => {
       body: JSON.stringify({ task_id: "routing-task", title: "Routing Task", flow: "direct" }),
     });
     expect(ok.status).toBe(200);
+    await fetch(`${baseUrl}/workflow/freeze-existing`, { method: "POST", body: "{}" });
     state = (await (await fetch(`${baseUrl}/state`)).json()) as { degraded?: string[]; tasks: { task_id: string; flow: string }[] };
     expect(state.degraded).toBeUndefined();
     expect(state.tasks.find((t) => t.task_id === "routing-task")?.flow).toBe("direct");
@@ -949,4 +977,71 @@ describe('POST /prune', () => {
     const badJson = await fetch(`${baseUrl}/prune`, { method: 'POST', body: '{' }); expect(badJson.status).toBe(400);
     const get = await fetch(`${baseUrl}/prune`); expect(get.status).toBe(405); expect(get.headers.get('allow')).toBe('POST');
   });
+});
+
+it("guards observation callbacks, falls through to Hub routes and retains the shared error outlet", async () => {
+  const { createRequestHandler } = await import("../../../src/hub/http.js");
+  const readRoutes = vi.fn(async () => false);
+  const handler = createRequestHandler({ store, root, hubRoot: tmp, readRoutes });
+  const server = http.createServer(handler);
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const url = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`;
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const forbidden = await new Promise<number | undefined>((resolve, reject) => {
+      http.get(url + "/board", { headers: { Host: "example.com" } }, res => { res.resume(); resolve(res.statusCode); }).on("error", reject);
+    });
+    expect(forbidden).toBe(403);
+    expect(readRoutes).not.toHaveBeenCalled();
+    expect((await fetch(url + "/state")).status).toBe(200);
+    expect(readRoutes).toHaveBeenCalledTimes(1);
+    expect((await fetch(url + "/unknown")).status).toBe(404);
+    readRoutes.mockRejectedValueOnce(Error("observation failed"));
+    const failed = await fetch(url + "/runs");
+    expect(failed.status).toBe(500);
+    expect(await failed.json()).toEqual({ error: "internal error" });
+  } finally {
+    error.mockRestore();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+
+it('opts into per-request diagnostics without changing the ordinary state document', async () => {
+  const plain = await (await fetch(`${baseUrl}/state`)).json() as Record<string, unknown>;
+  expect(plain).not.toHaveProperty('state_diagnostics');
+  expect(await (await fetch(`${baseUrl}/state?diagnostics=true`)).json()).not.toHaveProperty('state_diagnostics');
+  const diagnostic = await (await fetch(`${baseUrl}/state?diagnostics=1`)).json() as Record<string, unknown>;
+  const { state_diagnostics: metrics, ...state } = diagnostic;
+  expect(state).toEqual(plain);
+  expect(metrics).toMatchObject({ version: 1, tasks_discovered: 1, project_discovered: 1,
+    tasks_returned: 1, tasks_degraded: 0, meta_files_read: 2, task_dir_scans: 2,
+    ref_tasks: 1, inline_tasks: 0, distinct_workflow_digests: 1,
+    record_files_read: 0, record_bytes_read: 0, snapshot_files_read: 0, snapshot_bytes_read: 0 });
+  const values = metrics as Record<string, number>;
+  for (const value of Object.values(values)) { expect(Number.isFinite(value)).toBe(true); expect(value).toBeGreaterThanOrEqual(0); }
+  expect(values.state_build_ms).toBeGreaterThanOrEqual(values.store_build_ms!);
+  expect(await (await fetch(`${baseUrl}/state`)).json()).toEqual(plain);
+});
+
+it('reports discovered, filtered and degraded tasks while wall time moves backwards', async () => {
+  const closed = await store.createTask({ title: 'closed', description: 'scope', creator: 'test', role: 'human' });
+  await store.append(closed.task_id, { role: 'human', content_type: 'decision', payload: { summary: 'close', body: 'fixture', decision: 'close' } });
+  const bad = await store.createTask({ title: 'bad', description: 'scope', creator: 'test', role: 'human' });
+  writeFileSync(path.join(root, 'tasks', bad.task_id, 'meta.json'), '{bad');
+  const original = Store.prototype.snapshotTaskState;
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const spy = vi.spyOn(Store.prototype, 'snapshotTaskState').mockImplementation(async function (this: Store, metrics) {
+    const result = await original.call(this, metrics);
+    vi.setSystemTime(Date.now() - 100_000);
+    return result;
+  });
+  try {
+    const body = await (await fetch(`${baseUrl}/state?diagnostics=1`)).json() as { state_diagnostics: Record<string, number>; degraded: string[] };
+    expect(body.degraded).toEqual([bad.task_id]);
+    expect(body.state_diagnostics).toMatchObject({ tasks_discovered: 3, tasks_returned: 1, tasks_degraded: 1 });
+    expect(body.state_diagnostics.state_build_ms).toBeGreaterThanOrEqual(body.state_diagnostics.store_build_ms!);
+    const all = await (await fetch(`${baseUrl}/state?diagnostics=1&include=closed`)).json() as { state_diagnostics: Record<string, number> };
+    expect(all.state_diagnostics.tasks_returned).toBe(2);
+  } finally { spy.mockRestore(); vi.useRealTimers(); }
 });

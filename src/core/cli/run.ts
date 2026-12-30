@@ -1,8 +1,8 @@
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import { resolveRigRoot, resolveCliHubUrl } from '../../hub/rig-discovery.js';
-import { HubSession, hubReadVia } from '../../hub/hub-client.js';
+import { resolveRigRoot, resolveCliHubUrl } from '../rig/discovery.js';
+import { HubSession, hubReadVia } from '../hub-client.js';
 import { readLaunchCheckout } from '../common/config.js';
 import { requireDeclaration } from '../launcher/checkout-anchor.js';
 import { RunStore } from '../run/store.js';

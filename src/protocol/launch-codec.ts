@@ -75,6 +75,7 @@ export function buildLaunchInvocation(options: BuildLaunchInvocationOptions): La
       });
 
   return {
+    ...(options.workflow ? { workflow: structuredClone(options.workflow) } : {}),
     protocol_version: 2,
     kind: "round",
     task_id: request.task_id,
@@ -290,6 +291,7 @@ export function validateLaunchInvocation(value: unknown): LaunchInvocation {
     }
   }
   return {
+    ...(raw.workflow ? { workflow: structuredClone(raw.workflow) } : {}),
     protocol_version: 2,
     kind: "round",
     task_id: raw.task_id,

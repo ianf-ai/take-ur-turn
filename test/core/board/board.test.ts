@@ -1,18 +1,19 @@
+import { frozenTask } from '../../helpers/frozen-workflow.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import vm from "node:vm";
-import { BOARD_CORE_SCRIPT } from "../../../src/hub/board-client.js";
+import { BOARD_CORE_SCRIPT } from "../../../src/core/board/board-client.js";
 import { nativeArgv } from "../../../src/standalone/launcher-detached/plan.js";
 import { derive } from "../../../src/hub/state-machine.js";
 import type { ContextRecord, Flow } from "../../../src/protocol/types.js";
 import { boardV2App } from "../../helpers/kibitz-browser.js";
-import { BOARD_HTML } from "../../../src/hub/board.js";
+import { BOARD_HTML } from "../../../src/core/board/board.js";
 
 function browser(fetcher = vi.fn()) {
   const ctx = vm.createContext({ setTimeout, clearTimeout, AbortController, Date, fetch: fetcher });
   vm.runInContext(BOARD_CORE_SCRIPT, ctx);
   return ctx;
 }
-const response = (data: unknown) => ({ ok: true, json: async () => data });
+const response = (data: any) => ({ ok: true, json: async () => data?.tasks ? {...data,tasks:data.tasks.map(frozenTask)} : data });
 const snapshot = (kind = "tasks", root = "/hub") => ({ hub_root: root, [kind]: [] });
 beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(new Date("2026-10-17T00:00:00Z")); });
 afterEach(() => { vi.useRealTimers(); });
@@ -27,7 +28,7 @@ describe("board browser core (actual embedded script)", () => {
       { task_id: "old", status: "pending_approval", pending_since: "2025-01-01" },
       { task_id: "attention", status: "designing", needs_attention: true },
     ];
-    expect(ctx.sortTasks(tasks).map((x: { task_id: string }) => x.task_id)).toEqual(["old", "new", "unknown", "attention", "active"]);
+    expect(ctx.sortTasks(tasks.map(frozenTask)).map((x: { task_id: string }) => x.task_id)).toEqual(["old", "new", "unknown", "attention", "active"]);
     expect(tasks[0]!.task_id).toBe("active");
   });
   it("backs off 5/10/20/30/30 seconds and resets on recovery while retaining last snapshot", async () => {
@@ -103,7 +104,7 @@ describe("board browser core (actual embedded script)", () => {
   });
   it("embeds scripts and styles without imports, remote assets, data HTML sinks or write actions", () => {
     expect(BOARD_HTML).toContain(BOARD_CORE_SCRIPT);
-    expect(BOARD_HTML.replaceAll("http://www.w3.org/2000/svg", "")).not.toMatch(/\bimport\b|https?:\/\/|<script[^>]+src=|@import|innerHTML|<form|setInterval/);
+    expect(BOARD_HTML).not.toMatch(/\bimport\b|https?:\/\/|<script[^>]+src=|@import|innerHTML|<form|setInterval/);
     expect(BOARD_HTML).toContain("textContent");
     expect(browser().validSnapshot({ hub_root: "/hub", tasks: [], degraded: ["unreadable-task"] }, "tasks")).toBe(true);
     expect(BOARD_HTML).toContain("/state"); expect(BOARD_HTML).toContain("/runs");
@@ -111,7 +112,7 @@ describe("board browser core (actual embedded script)", () => {
   });
 });
 
-const task = (id: string, status = 'implementing', extra = {}) => ({task_id:id,title:'Title '+id,status,version:2,round_count:3,warnings:[],pending_since:null,updated_at:'2026-10-16T23:59:00Z',current_round_started_at:'2026-10-16T23:59:00Z',waiting_for:'agent:executor',needs_attention:false,...extra});
+const task = (id: string, status = 'implementing', extra = {}) => frozenTask({task_id:id,title:'Title '+id,status,version:2,round_count:3,warnings:[],pending_since:null,updated_at:'2026-10-16T23:59:00Z',current_round_started_at:'2026-10-16T23:59:00Z',waiting_for:'agent:executor',needs_attention:false,...extra});
 const run = (id = 'run-1', extra = {}) => ({run_id:id,task_id:'t',argv_summary:'["codex","-m","model-1"]',started_at:'2026-10-16T23:59:00Z',status:'running',pid:42,pid_alive:true,degraded:false,issues:[],log_available:true,log_truncated:false,log_tail:[],...extra});
 const records = (id='t') => ({task_id:id,versions:[1,2].map(version=>({version,role:'executor',content_type:'note',timestamp:'2026-10-16T23:00:00Z',payload:{summary:'summary '+version,body:'body '+version}}))});
 function chunk(id: string, from: number, text: string, eof=true) {
@@ -219,8 +220,8 @@ it('rejects external, credentialed and non-HTTP navigation targets and renders w
   expect(app.all().some(n=>n.tagName==='img')).toBe(false);app.stop();
 });
 it('groups actual derived approvals for every flow, retains Approved and unknown states, and does no row history reads',async()=>{
-  const approvals = (['full','direct','solo'] as Flow[]).map(flow=>{
-    const types=flow==='direct'?['code_changes','review']:flow==='solo'?['design','code_changes']:['design','code_changes','review'];
+  const approvals = (['full','direct','solo','design'] as Flow[]).map(flow=>{
+    const types=flow==='design'?['design','review']:flow==='direct'?['code_changes','review']:flow==='solo'?['design','code_changes']:['design','code_changes','review'];
     const sequence:ContextRecord[]=types.map((content_type,index)=>({task_id:flow,version:index+1,content_type,role:content_type==='design'?'architect':content_type==='review'?'reviewer':'executor',timestamp:'2026-10-16T23:00:00Z',payload:{summary:content_type,body:content_type,...(content_type==='review'?{verdict:'pass'}:{})}}));
     const state=derive(flow,sequence,flow)!;
     expect(state.status).toBe('pending_approval');expect(state.needs_attention).toBe(false);expect(state.waiting_for).toBe('human');
@@ -231,7 +232,7 @@ it('groups actual derived approvals for every flow, retains Approved and unknown
   const app=boardV2App(fetcher);await vi.advanceTimersByTimeAsync(0);
   expect(app.elements.get('state-rail')!.all().filter(n=>n.dataset.bucket&&n.dataset.bucket!=='unmapped').map(n=>n.dataset.bucket)).toEqual(["designing","implementing","reviewing","needs-human","done"] as const);
   expect(app.elements.get('rows')!.text()).toContain('codex · model-1');expect(app.elements.get('rows')!.text()).toContain('round 3');
-  selectBucket(app,'needs-human');for(const flow of ['full','direct','solo'])expect(app.elements.get('rows')!.text()).toContain('Title '+flow);
+  selectBucket(app,'needs-human');for(const flow of ['full','direct','solo','design'])expect(app.elements.get('rows')!.text()).toContain('Title '+flow);
   expect(app.elements.get('rows')!.text()).toContain('Title p');expect(app.elements.get('rows')!.text()).not.toContain('Title r');expect(app.elements.get('th-who')!.text()).toBe('Tokens');
   selectBucket(app,'reviewing');expect(app.elements.get('rows')!.text()).toContain('Title r');expect(app.elements.get('rows')!.text()).not.toContain('Title p');
   selectBucket(app,'done');expect(app.elements.get('rows')!.text()).toContain('Title a');
@@ -240,20 +241,20 @@ it('groups actual derived approvals for every flow, retains Approved and unknown
   expect(app.elements.get('state-rail')!.all().find(n=>n.dataset.bucket==='unmapped')!.children.at(-1)!.text()).toBe('1');
   expect(fetcher.mock.calls.some(([url])=>url.includes('/versions'))).toBe(false);app.stop();
 });
-it('projects five buckets and joins every needs_attention task into needs-human regardless of base status',async()=>{
+it('projects terminal tasks into done and nonterminal attention into needs-human',async()=>{
   const flagged=(id:string,status:string)=>task(id,status,{needs_attention:true,waiting_for:'human'});
   const tasks=[flagged('p','reviewing'),flagged('i','implementing'),flagged('d','designing'),flagged('pa','pending_approval'),flagged('ap','approved'),flagged('fu','future_state'),
     task('rev','revising'),task('cl','closed')];
   const app=boardV2App(appFetch(tasks));await vi.advanceTimersByTimeAsync(0);
   const rail=app.elements.get('state-rail')!;
   expect(rail.all().filter(n=>n.dataset.bucket&&n.dataset.bucket!=='unmapped').map(n=>n.dataset.bucket)).toEqual(["designing","implementing","reviewing","needs-human","done"] as const);
-  expect(Object.fromEntries(rail.all().filter(n=>n.dataset.bucket).map(n=>[n.dataset.bucket,n.children.at(-1)!.text()]))).toEqual({designing:'0',implementing:'1',reviewing:'0',"needs-human":'6',done:'1'});
-  expect(rail.all().some(n=>n.dataset.bucket==='unmapped')).toBe(false);
+  expect(Object.fromEntries(rail.all().filter(n=>n.dataset.bucket).map(n=>[n.dataset.bucket,n.children.at(-1)!.text()]))).toEqual({designing:'0',implementing:'1',reviewing:'0',"needs-human":'4',done:'2',unmapped:'1'});
+  expect(rail.all().some(n=>n.dataset.bucket==='unmapped')).toBe(true);
   selectBucket(app,'needs-human');const rows=app.elements.get('rows')!.text();
-  for(const id of ['p','i','d','pa','ap','fu'])expect(rows).toContain('Title '+id);
+  for(const id of ['p','i','d','pa'])expect(rows).toContain('Title '+id);
   selectBucket(app,'implementing');expect(app.elements.get('rows')!.text()).toContain('Title rev');
   selectBucket(app,'reviewing');expect(app.elements.get('rows')!.text()).toContain('No tasks');
-  selectBucket(app,'done');expect(app.elements.get('rows')!.text()).toContain('Title cl');expect(app.elements.get('rows')!.text()).not.toContain('Title ap');
+  selectBucket(app,'done');expect(app.elements.get('rows')!.text()).toContain('Title cl');expect(app.elements.get('rows')!.text()).toContain('Title ap');
   app.stop();
 });
 it('keeps machine-status behavior for card details inside projected buckets',async()=>{
@@ -269,18 +270,36 @@ it('keeps machine-status behavior for card details inside projected buckets',asy
   expect(app.elements.get('r-view')!.text()).toContain('working');
   app.stop();
 });
-it('shows bare rail arrows with one inline review junction and no done annotation or outgoing edge',async()=>{
-  const app=boardV2App(appFetch([]));await vi.advanceTimersByTimeAsync(0);
+it.each([{tasks:[]},{tasks:[task('closed','closed')]},{tasks:[task('active')]}])('keeps static transition labels between buckets regardless of open tasks ($tasks)', async({tasks})=>{
+  const app=boardV2App(appFetch(tasks));await vi.advanceTimersByTimeAsync(0);
   const rail=app.elements.get('state-rail')!;
-  expect(rail.children.map(n=>n.dataset.bucket??n.text())).toEqual([
-    'designing','↓','implementing','↓ ↑ fail_code','reviewing','↓ pass','needs-human','↓ approve','done'
-  ]);
-  const junction=rail.children[3]!;
-  expect(junction.text()).toBe('↓ ↑ fail_code');expect(junction.children).toHaveLength(0);
-  expect(BOARD_HTML).toMatch(/\.sarrow\{[^}]*white-space:nowrap/);
-  const done=rail.children.at(-1)!;
-  expect(done.children.map(n=>n.text())).toEqual(['','done','0']);
-  for(const label of ['↓ design','↓ code_changes','↺','revising','close'])expect(rail.text()).not.toContain(label);
+  expect(rail.children.map(n=>n.dataset.bucket??n.text())).toEqual(['designing','↓','implementing','↓ ↑ fail_code','reviewing','↓ pass','needs-human','↓ approve','done']);
+  expect(rail.children.filter(n=>n.className==='sarrow')).toHaveLength(4);
+  expect(rail.all().some(n=>n.tagName==='svg')).toBe(false);
+  selectBucket(app,'done');
+  expect(app.elements.get('state-rail')!.children.filter(n=>n.className==='sarrow').map(n=>n.text())).toEqual(['↓','↓ ↑ fail_code','↓ pass','↓ approve']);
+  app.stop();
+});
+it('uses frozen properties for renamed positions and record highlights despite conflicting legacy fields',async()=>{
+  const working=task('custom'),reviewing=task('review','reviewing'),closed=task('closed','closed'),gate=task('gate','pending_approval');
+  const tasks=[{...working,flow:'full',status:'custom-work',workflow_edges:[
+    {flow:'full',position:'custom-work',to:'custom-review',to_properties:reviewing.state_properties},
+    {flow:'full',position:'custom-work',to:'custom-work',to_properties:working.state_properties},
+    {flow:'other',position:'custom-work',to:'custom-gate',to_properties:gate.state_properties},
+    {flow:'full',position:'old-work',to:'custom-gate',to_properties:gate.state_properties},
+    {flow:'full',position:'custom-work',to:'unknown'},
+  ]}, {...closed,waiting_for:'human',needs_attention:true}, {...gate,waiting_for:'none'}];
+  // Deliberately bypass the legacy fixture normalizer: the server's properties
+  // are authoritative even when position IDs and cached fields disagree.
+  const fetcher=vi.fn(async(url:string)=>({ok:true,json:async()=>url.startsWith('/state')?{hub_root:'/hub',tasks}:url==='/runs'?{hub_root:'/hub',runs:[]}:url==='/hubs'?[]:url.endsWith('/versions')?records(url.split('/')[2]):{schema_version:1,rounds:[]}}));
+  const app=boardV2App(fetcher);await vi.advanceTimersByTimeAsync(0);
+  expect(app.elements.get('rows')!.text()).toContain('Title custom');
+  expect(app.all().some(n=>n.tagName==='svg')).toBe(false);
+  selectBucket(app,'done');selectRow(app,'closed');await vi.advanceTimersByTimeAsync(0);
+  expect(app.elements.get('r-view')!.all().some(n=>n.className==='rec hi')).toBe(false);
+  selectBucket(app,'needs-human');selectRow(app,'gate');await vi.advanceTimersByTimeAsync(0);
+  expect(app.elements.get('rows')!.text()).not.toContain('Title closed');
+  expect(app.elements.get('r-view')!.all().some(n=>n.className==='rec hi')).toBe(true);
   app.stop();
 });
 it('switches the activity and agent column headings with each bucket',async()=>{
@@ -302,7 +321,7 @@ it('renders intervention codes, approval time and completed flows from state wit
     task('both','pending_approval',{needs_attention:true,pending_since:pending,warnings:[{code:'VERSION_GAP',version:4}]}),
     task('approval','pending_approval',{pending_since:pending}),task('missing-time','pending_approval'),
     task('unknown-time','pending_approval',{pending_since:'unknown'}),task('missing-codes','implementing',{needs_attention:true,warnings:undefined}),
-    ...(['full','direct','solo'] as const).map(flow=>task(flow,flow==='direct'?'closed':'approved',{flow})),
+    ...(['full','direct','solo','design'] as const).map(flow=>task(flow,flow==='direct'?'closed':'approved',{flow})),
     task('missing-flow','closed')
   ];
   const fetcher=appFetch(tasks,[],async()=>response({schema_version:1,rounds:[]}));
@@ -316,7 +335,7 @@ it('renders intervention codes, approval time and completed flows from state wit
   expect(thirdCell('missing-codes')).toBe('needs intervention · unknown');
   expect(app.all().some(n=>n.tagName==='img')).toBe(false);
   selectBucket(app,'done');await vi.advanceTimersByTimeAsync(0);
-  for(const flow of ['full','direct','solo'])expect(thirdCell(flow)).toBe(flow);
+  for(const flow of ['full','direct','solo','design'])expect(thirdCell(flow)).toBe(flow);
   expect(thirdCell('missing-flow')).toBe('unknown');
   expect(app.elements.get('rows')!.text()).not.toContain('round 3');
   expect(fetcher.mock.calls.some(([url])=>url.includes('/versions'))).toBe(false);
@@ -357,8 +376,6 @@ it('counts full-flow design tasks in Designing and opens their LIVE terminal on 
   const rail=app.elements.get('state-rail')!;
   expect(rail.all().find(n=>n.dataset.bucket==='designing')!.children.at(-1)!.text()).toBe('1');
   expect(rail.all().some(n=>n.dataset.bucket==='unmapped')).toBe(false);
-  expect(rail.children[1]!.text()).toBe('↓');
-  expect(rail.children[3]!.text()).toBe('↓ ↑ fail_code');
   selectBucket(app,'designing');
   expect(app.elements.get('mid-title')!.text()).toBe('DESIGNING · 1 tasks');
   expect(app.elements.get('th-who')!.text()).toBe('Agent · Model');
@@ -424,7 +441,7 @@ it('shows visible record versions and renders all payload fields as safe text pr
   await vi.advanceTimersByTimeAsync(0);selectBucket(app,'done');selectRow(app,'t');await vi.advanceTimersByTimeAsync(0);
   const pane=app.elements.get('r-view')!,buttons=()=>pane.all().filter(n=>n.dataset.recordVersion);
   expect(buttons().map(n=>n.all().find(c=>c.className==='rv')!.text())).toEqual(['v123456','v14','v1']);
-  expect(buttons()[0]!.className).toContain('hi');buttons()[0]!.dispatch('click');
+  expect(buttons()[0]!.className).not.toContain('hi');buttons()[0]!.dispatch('click');
   const detail=pane.all().find(n=>n.className==='rdetail'&&!n.hidden)!;
   expect(detail.children.map(n=>n.children[0]!.textContent)).toEqual(Object.keys(payload));
   expect(detail.children.map(n=>n.children[1]!.textContent)).toEqual(Object.values(payload).map(value=>typeof value==='string'?value:JSON.stringify(value,null,2)));
@@ -433,8 +450,8 @@ it('shows visible record versions and renders all payload fields as safe text pr
   expect(buttons()[1]!.attrs['aria-expanded']).toBe('true');app.stop();
 });
 it('groups actual derived approvals for every flow, retains Approved and unknown states, and does no row history reads',async()=>{
-  const approvals = (['full','direct','solo'] as Flow[]).map(flow=>{
-    const types=flow==='direct'?['code_changes','review']:flow==='solo'?['design','code_changes']:['design','code_changes','review'];
+  const approvals = (['full','direct','solo','design'] as Flow[]).map(flow=>{
+    const types=flow==='design'?['design','review']:flow==='direct'?['code_changes','review']:flow==='solo'?['design','code_changes']:['design','code_changes','review'];
     const sequence:ContextRecord[]=types.map((content_type,index)=>({task_id:flow,version:index+1,content_type,role:content_type==='design'?'architect':content_type==='review'?'reviewer':'executor',timestamp:'2026-10-16T23:00:00Z',payload:{summary:content_type,body:content_type,...(content_type==='review'?{verdict:'pass'}:{})}}));
     const state=derive(flow,sequence,flow)!;
     expect(state.status).toBe('pending_approval');expect(state.needs_attention).toBe(false);expect(state.waiting_for).toBe('human');
@@ -445,7 +462,7 @@ it('groups actual derived approvals for every flow, retains Approved and unknown
   const app=boardV2App(fetcher);await vi.advanceTimersByTimeAsync(0);
   expect(app.elements.get('state-rail')!.all().filter(n=>n.dataset.bucket&&n.dataset.bucket!=='unmapped').map(n=>n.dataset.bucket)).toEqual(["designing","implementing","reviewing","needs-human","done"] as const);
   expect(app.elements.get('rows')!.text()).toContain('codex · model-1');expect(app.elements.get('rows')!.text()).toContain('round 3');
-  selectBucket(app,'needs-human');for(const flow of ['full','direct','solo'])expect(app.elements.get('rows')!.text()).toContain('Title '+flow);
+  selectBucket(app,'needs-human');for(const flow of ['full','direct','solo','design'])expect(app.elements.get('rows')!.text()).toContain('Title '+flow);
   expect(app.elements.get('rows')!.text()).toContain('Title p');expect(app.elements.get('rows')!.text()).not.toContain('Title r');expect(app.elements.get('th-who')!.text()).toBe('Tokens');
   selectBucket(app,'reviewing');expect(app.elements.get('rows')!.text()).toContain('Title r');expect(app.elements.get('rows')!.text()).not.toContain('Title p');
   selectBucket(app,'done');expect(app.elements.get('rows')!.text()).toContain('Title a');
@@ -687,11 +704,12 @@ it.each(['human','none',undefined,'agent:'])('does not use waiting_for=%s to sel
   await vi.advanceTimersByTimeAsync(0);
   expect(app.elements.get('rows')!.children[0]!.children[3]!.text()).toBe('codex · model-1');app.stop();
 });
-it.each(['designing','implementing','reviewing','revising','pending_approval','approved','closed','future_state'])('reads and caches Tokens for needs-human rows with base status %s',async status=>{
+it.each(['designing','implementing','reviewing','revising','pending_approval','approved','closed'])('reads and caches Tokens in the projected attention/terminal bucket for %s',async status=>{
   let resolveUsage!:(value:unknown)=>void;
   const fetcher=appFetch([task('t',status,{needs_attention:true})],[run()],async()=>new Promise(resolve=>{resolveUsage=resolve;}));
   const app=boardV2App(fetcher);await vi.advanceTimersByTimeAsync(0);
-  selectBucket(app,'needs-human');
+  const key=['approved','closed'].includes(status)?'done':'needs-human';
+  selectBucket(app,key);
   const who=()=>app.elements.get('rows')!.children[0]!.children[3]!.text();
   expect(app.elements.get('th-who')!.text()).toBe('Tokens');
   expect(who()).toBe('读取中…');
@@ -700,7 +718,7 @@ it.each(['designing','implementing','reviewing','revising','pending_approval','a
   resolveUsage(response({schema_version:1,rounds:[{total_tokens:321},{}]}));
   await vi.advanceTimersByTimeAsync(0);
   expect(who()).toBe('321 tok · partial · 1 未计轮 · invalid_measurement');
-  selectBucket(app,'done');selectBucket(app,'needs-human');await vi.advanceTimersByTimeAsync(0);
+  selectBucket(app,key==='done'?'needs-human':'done');selectBucket(app,key);await vi.advanceTimersByTimeAsync(0);
   expect(who()).toBe('321 tok · partial · 1 未计轮 · invalid_measurement');
   expect(fetcher.mock.calls.filter(([url])=>url==='/tasks/t/usage')).toHaveLength(1);
   app.stop();
@@ -734,9 +752,47 @@ it.each([['--model','model-1'],['-m','model-1'],['--model=model-1'],['-mmodel-1'
   expect(app.elements.get('rows')!.text()).toContain('codex · model-1');
   expect(app.elements.get('r-view')!.all().find(n=>n.className==='ttitle')!.text()).toBe('codex · model-1');app.stop();
 });
-it.each(['["codex","--model"]','["codex","--model=","exec"]','["codex","--model","model-1','["codex","--model=model-1','["codex","-mmodel-1'])('keeps missing or truncated model unknown: %s',async argv_summary=>{
+it.each(['["codex","--model"]','["codex","--model=","exec"]','["codex","--model","model-1','["codex","--model=model-1','["codex","-mmodel-1'])('falls back to the agent for a missing or truncated model: %s',async argv_summary=>{
   const app=boardV2App(appFetch([task('t')],[run('run-1',{argv_summary})],async()=>response(chunk('run-1',0,''))),'#task/t');await vi.advanceTimersByTimeAsync(0);
-  expect(app.elements.get('rows')!.text()).toContain('codex · model unknown');expect(app.elements.get('r-view')!.all().find(n=>n.className==='ttitle')!.text()).toBe('codex · model unknown');app.stop();
+  expect(app.elements.get('rows')!.children[0]!.children[3]!.text()).toBe('codex');expect(app.elements.get('r-view')!.all().find(n=>n.className==='ttitle')!.text()).toBe('codex');app.stop();
+});
+it.each([
+  ['codex',['-m','gpt-6.2-sol','-c','model_reasoning_effort=max'],'codex · gpt-6.2-sol'],
+  ['pi',['--model','glm-5','--thinking','high'],'pi · glm-5'],
+  ['pi',['-p','--system-prompt','--model=wrong','--model','glm-5'],'pi · glm-5'],
+  ['opencode',['--auto','--thinking','-m','provider/model'],'opencode · provider/model'],
+  ['codex',['--model=first','-mlast'],'codex · last'],
+  ['pi',['--model','first','--model','last'],'pi · last'],
+] as const)('renders the short form from actual %s launch argv, including capped prompts',async(agent,args,expected)=>{
+  for(const session of [undefined,agent==='opencode'?'ses_ABC123':'12345678-1234-1234-1234-123456789abc']) {
+    const argv=nativeArgv({agent,args:[...args]},'view:{kind:"turn"} '+ '长\\prompt '.repeat(100),session);
+    const full=Array.from(JSON.stringify(argv));
+    const argv_summary=full.length>240?full.slice(0,239).join('')+'…':full.join('');
+    const app=boardV2App(appFetch([task('t')],[run('run-1',{argv_summary})]));await vi.advanceTimersByTimeAsync(0);
+    expect(app.elements.get('rows')!.children[0]!.children[3]!.text()).toBe(expected);app.stop();
+  }
+});
+it('keeps fully closed agent/model tokens at every server truncation boundary',()=>{
+  const app=boardV2App(appFetch([]));
+  const prefix=JSON.stringify(['codex','-m','gpt-6.2-sol']).slice(0,-1);
+  const full=JSON.stringify(['codex','-m','gpt-6.2-sol','-c','model_reasoning_effort="max"','exec','--json','view:{kind:"turn"} \\ 长 prompt']);
+  for(let cut=prefix.length;cut<full.length;cut++) {
+    expect(app.context.commandSummary(full.slice(0,cut)+'…').text).toBe('codex · gpt-6.2-sol');
+  }
+  app.stop();
+});
+it.each([undefined,'','[]','not an argv','[not-json]','["codex",123]'])('never renders an unparseable argv summary: %s',async argv_summary=>{
+  const app=boardV2App(appFetch([task('t')],[run('run-1',{argv_summary})]));await vi.advanceTimersByTimeAsync(0);
+  expect(app.elements.get('rows')!.children[0]!.children[3]!.text()).toBe('—');app.stop();
+});
+it.each([
+  [['/usr/local/bin/codex','-m','model-1','exec','--model=prompt'],'codex · model-1'],
+  [['C:\\agents\\codex.exe','--model=model-1','exec','prompt'],'codex · model-1'],
+  [['pi','--system-prompt','--model=wrong','--','--model=prompt'],'pi'],
+  [['worker','--','--model=prompt'],'worker'],
+] as const)('does not treat prompt or option values as model flags: %j',async(argv,expected)=>{
+  const app=boardV2App(appFetch([task('t')],[run('run-1',{argv_summary:JSON.stringify(argv)})]));await vi.advanceTimersByTimeAsync(0);
+  expect(app.elements.get('rows')!.children[0]!.children[3]!.text()).toBe(expected);app.stop();
 });
 it('sums per-round tokens, marks unresolved coverage partial and reports missing usage honestly',async()=>{
   const tasks=[task('a','approved'),task('b','approved'),task('c','approved')];
@@ -745,10 +801,10 @@ it('sums per-round tokens, marks unresolved coverage partial and reports missing
   const text=app.elements.get('rows')!.text();expect(text).toContain('350 tok · partial');expect(text).not.toContain('999,999');expect(text).toContain('unknown · no usage');expect(text).not.toMatch(/(?:^|\n)0 tok(?:$|\n)/);
   expect(app.elements.get('th-who')!.text()).toBe('Tokens');expect(fetcher.mock.calls.filter(([u])=>u.includes('/usage'))).toHaveLength(3);app.stop();
 });
-it('renders all LATE records newest first, highlights human wait, and expands one payload at a time',async()=>{
+it('renders all LATE records newest first without stale human highlighting, and expands one payload at a time',async()=>{
   const app=boardV2App(appFetch([task('t','approved',{waiting_for:'human'})],[],async()=>response(records())),'#task/t');await vi.advanceTimersByTimeAsync(0);
   const pane=app.elements.get('r-view')!;const buttons=()=>pane.all().filter(n=>n.dataset.recordVersion);
-  expect(buttons().map(n=>n.dataset.recordVersion)).toEqual(['2','1']);expect(buttons()[0]!.className).toContain('hi');
+  expect(buttons().map(n=>n.dataset.recordVersion)).toEqual(['2','1']);expect(buttons()[0]!.className).not.toContain('hi');
   buttons()[0]!.dispatch('click');expect(pane.all().filter(n=>n.className==='rdetail'&&!n.hidden)).toHaveLength(1);expect(pane.all().find(n=>n.className==='rdetail'&&!n.hidden)!.text()).toContain('body 2');
   buttons()[1]!.dispatch('click');expect(pane.all().filter(n=>n.className==='rdetail'&&!n.hidden)).toHaveLength(1);expect(pane.all().find(n=>n.className==='rdetail'&&!n.hidden)!.text()).toContain('body 1');app.stop();
 });

@@ -28,8 +28,8 @@
  */
 
 import { readPowerModeForSwitch } from "../../core/common/config.js";
-import { canonicalRoot, resolveRigRoot, probeHub, probeNotifier, notifierMatches } from "../../hub/rig-discovery.js";
-import { RunReadStore, type RunEntry } from "../../hub/run-store.js";
+import { canonicalRoot, resolveRigRoot, probeHub, probeNotifier, notifierMatches } from "../../core/rig/discovery.js";
+import { RunReadStore, type RunEntry } from "../../core/run/read-store.js";
 import { assertPowerOwnership, powerStatePath, processAlive, groupAlive, processStartToken, readPowerState, writePowerState, readPowerMembers, prunePowerMembers, type ServiceFacts, type PowerState, type PowerMember } from "./standalone-up.js";
 import path from "node:path";
 import { sleepMs } from "../../core/cli/shared.js";
@@ -196,7 +196,7 @@ function incomplete(outcome: StopOutcome): boolean {
 /** Endpoint-level proof that a recorded service is still serving THIS rig. */
 async function endpointsStillServing(root: string, state: PowerState): Promise<string[]> {
   const serving: string[] = [];
-  if ((await probeHub(state.hub.url))?.root === root) serving.push(`hub (${state.hub.url}/state)`);
+  if ((await probeHub(state.hub.url))?.root === root) serving.push(`hub (${state.hub.url}/identity)`);
   if (notifierMatches(await probeNotifier(`http://127.0.0.1:${state.notifier.event_port}/agent-event`), root, state.hub.url)) {
     serving.push(`notifier (event port ${state.notifier.event_port})`);
   }

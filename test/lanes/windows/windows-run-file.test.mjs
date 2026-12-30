@@ -9,10 +9,10 @@ import { spawn, spawnSync, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
-import { openRunFile } from '../../../dist/hub/run-file.js';
-import { createWindowsRunFileSession, readWindowsRunMeta, readWindowsRunMetas, statWindowsRunFile } from '../../../dist/hub/windows-run-file.js';
-import { WINDOWS_RUN_META_BATCH_SCRIPT } from '../../../dist/hub/windows-run-file-source.js';
-import { RunReadStore } from '../../../dist/hub/run-store.js';
+import { openRunFile } from '../../../dist/core/run/run-file.js';
+import { createWindowsRunFileSession, readWindowsRunMeta, readWindowsRunMetas, statWindowsRunFile } from '../../../dist/core/run/windows-run-file.js';
+import { WINDOWS_RUN_META_BATCH_SCRIPT } from '../../../dist/core/run/windows-run-file-source.js';
+import { RunReadStore } from '../../../dist/core/run/read-store.js';
 import { RunStore } from '../../../dist/core/run/store.js';
 import { listRuns, attachRun } from '../../../dist/core/run/control.js';
 import { complete } from '../../../dist/core/run/store.js';
@@ -336,7 +336,7 @@ test('Windows ps/attach retain unknown group state, raw CRLF/UTF-8/tail and back
 }));
 
 test('Windows board and log HTTP endpoints consume the safe reader', options, () => fixture(async ({ hub, log, dir }) => {
-  const { startServer } = await import('../../../dist/hub/server.js');
+  const { startServer } = await import('../../../dist/app/server.js');
   const running = await startServer({ root: hub, port: 0 });
   try {
     const board = await fetch(running.url + '/board');
@@ -390,8 +390,8 @@ try { [Console]::WriteLine('held'); $null=[Console]::ReadLine() } finally { $h.D
 }));
 
 test('Windows four-run snapshots load through the real board poller within its unchanged deadline', options, () => fixture(async ({ root, hub, meta, dir }) => {
-  const { startServer } = await import('../../../dist/hub/server.js');
-  const { BOARD_CORE_SCRIPT } = await import('../../../dist/hub/board-client.js');
+  const { startServer } = await import('../../../dist/app/server.js');
+  const { BOARD_CORE_SCRIPT } = await import('../../../dist/core/board/board-client.js');
   await writeFile(path.join(dir, 'log'), 'ordinary short log\r\n');
   for (let i = 1; i < 4; i++) {
     const runId = `20261023T00000000${i}Z-abcd1234`;

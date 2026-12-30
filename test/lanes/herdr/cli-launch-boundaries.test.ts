@@ -1,6 +1,8 @@
+import { frozenTask, frozenState } from '../../helpers/frozen-workflow.js';
+vi.mock('../../../src/core/launcher/frozen-workflow.js', async original => (await import('../../helpers/frozen-workflow.js')).workflowUnitMocks(await original()));
 // Endpoint ownership/discovery is exercised with real HTTP in rig-discovery.test.ts.
-vi.mock("../../../src/hub/rig-discovery.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../../src/hub/rig-discovery.js")>()),
+vi.mock("../../../src/core/rig/discovery.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../src/core/rig/discovery.js")>()),
   resolveCliHubUrl: async (url: string) => url,
   resolveLegacyLaunchHubUrl: async (url: string) => url,
 }));
@@ -32,8 +34,8 @@ vi.mock("../../../src/herdr/launcher/entry.js", async (importOriginal) => ({
   runLaunchEntry: processMocks.runLaunchEntry,
 }));
 
-vi.mock("../../../src/hub/hub-client.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../../src/hub/hub-client.js")>()),
+vi.mock("../../../src/core/hub-client.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../src/core/hub-client.js")>()),
   hubDecide: hubMocks.hubDecide,
   hubPublish: hubMocks.hubPublish,
   hubRead: hubMocks.hubRead,
@@ -113,7 +115,8 @@ describe("CLI launcher process boundaries", () => {
   });
 
   it("decide close reports a timed-out cleanup with the notifier wording", async () => {
-    hubMocks.hubDecide.mockResolvedValue({ task_id: "cleanup-timeout", status: "closed" });
+    hubMocks.hubDecide.mockResolvedValue({ task_id: "cleanup-timeout", status: "closed", version:1 });
+    hubMocks.hubRead.mockResolvedValueOnce(frozenTask({task_id:"cleanup-timeout",status:"implementing",versions:[]})).mockResolvedValue(frozenTask({task_id:"cleanup-timeout",status:"closed",versions:[{version:1,task_id:"cleanup-timeout",role:"human",content_type:"decision",timestamp:"t",payload:{summary:"close",body:"close",decision:"close",by:"host"}}]}));
     processMocks.runInternalLaunch.mockResolvedValue({
       code: null,
       signal: "SIGKILL",
@@ -133,7 +136,7 @@ describe("CLI launcher process boundaries", () => {
     expect(hubMocks.hubDecide.mock.invocationCallOrder[0]).toBeLessThan(processMocks.runInternalLaunch.mock.invocationCallOrder[0]!);
   });
 
-  it("manual start-next passes the frozen event-port environment to its launcher child", async () => {
+  it.each(['start-next', 'launch'])("manual %s passes the frozen event-port environment to its launcher child", async command => {
     const eventUrl = "http://127.0.0.1:3105/agent-event";
     process.env.TUT_EVENT_PORT_URL = eventUrl;
     process.env.TUT_DRY_RUN = "1";
@@ -143,7 +146,7 @@ describe("CLI launcher process boundaries", () => {
     vi.stubGlobal("fetch", vi.fn(async () => ({
       ok: true,
       status: 200,
-      json: async () => ({
+      json: async () => (frozenState({
         flow_mode: "manual",
         tasks: [{
           task_id: "moved-event-port",
@@ -152,13 +155,13 @@ describe("CLI launcher process boundaries", () => {
           needs_attention: false,
           version: 0,
         }],
-      }),
+      })),
     })));
-    hubMocks.hubRead.mockResolvedValue({ task_id: "moved-event-port", versions: [] });
+    hubMocks.hubRead.mockResolvedValue(frozenTask({ task_id: "moved-event-port", status:"implementing", versions: [] }));
     hubMocks.hubPublish.mockResolvedValue({ task_id: "moved-event-port", version: 1 });
     processMocks.runInternalLaunchInvocation.mockResolvedValue({ code: 0, signal: null, stdout: "", stderr: "" });
 
-    await expect(main(["start-next", "moved-event-port", "--url", "http://hub.test"])).resolves.toBe(0);
+    await expect(main([command, "moved-event-port", "--url", "http://hub.test"])).resolves.toBe(0);
 
     expect(processMocks.runInternalLaunchInvocation).toHaveBeenCalledWith(
       expect.objectContaining({ task_id: "moved-event-port", role: "executor" }),

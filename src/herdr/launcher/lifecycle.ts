@@ -1,3 +1,4 @@
+import { continuityRoles } from '../../hub/role-catalog.js';
 /**
  * Round-pane lifecycle policy.
  *
@@ -9,7 +10,7 @@
  * execution context.
  */
 
-import { rigLabel, unscopedLabel } from "../../hub/rig-identity.js";
+import { rigLabel, unscopedLabel } from "../../core/rig/identity.js";
 import type { LaunchInvocation } from "../../protocol/types.js";
 import type { HerdrPane } from "./legacy-herdr-client.js";
 
@@ -56,7 +57,7 @@ export interface RoundLifecycleResult {
 export interface RoundLifecycleOptions extends LifecycleWriters {
   invocation: Pick<LaunchInvocation, "task_id" | "role" | "fresh" | "naming"> & { context?: { hubRoot: string } };
   client: LifecycleClient;
-  /** Defaults to the product's executor/reviewer continuity set. */
+  /** Defaults to the product's declared continuity set. */
   continuityRoles?: ReadonlySet<string> | string;
   /** Dry-run still performs discovery, but never closes a pane. */
   dryRun?: boolean;
@@ -73,7 +74,7 @@ export interface CleanupOptions extends LifecycleWriters {
   dryRun?: boolean;
 }
 
-export const DEFAULT_CONTINUITY_ROLES = "executor reviewer";
+export const DEFAULT_CONTINUITY_ROLES = continuityRoles('tui').join(' ');
 
 function write(writer: ((text: string) => void) | undefined, fallback: (text: string) => void, text: string): void {
   (writer ?? fallback)(text);

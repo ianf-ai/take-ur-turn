@@ -1,3 +1,4 @@
+import { ROLE_DATA, WORKER_ROLES, getRole } from '../../hub/role-catalog.js';
 /** Rig intent resolution. config.roles is a complete authoritative roster;
  * workspace's legacy chain remains readable only while config.roles is absent. */
 
@@ -13,20 +14,18 @@ import { AgentCommandError, formatAgentRoute, parseAgentRoute, validateAgentRout
 import type { AgentCommand, AgentRoute, Cast } from "../../protocol/types.js";
 
 /** Built-in default lineup (L3). Role → agent; values frozen. */
-export const DEFAULT_ROLES: Record<string, string> = {
-  architect: "codex",
-  executor: "pi",
-  reviewer: "codex",
-};
+export const DEFAULT_ROLES: Record<string, string> = Object.fromEntries(WORKER_ROLES.map(id => [id, getRole(id)!.default_route!]));
 
 /** Final fallback for a role DEFAULT_ROLES does not know. Visible face: `tut create` warns (non-blocking) when the creator role is outside the conventional set — this fallback is what the warning explains. */
-export const UNKNOWN_ROLE_AGENT = "codex";
+export const UNKNOWN_ROLE_AGENT = ROLE_DATA.unknown_role_route;
 
 
 /** Default tab-label template (naming.tab_label absent everywhere). */
 export const DEFAULT_TAB_LABEL = "TUT {role}";
 
 export interface ResolveOptions {
+  /** Frozen task roles own membership and the lowest route priority. */
+  workflowSnapshot?: import("../../protocol/workflow.js").WorkflowSnapshot;
   /** Owning rig for config intent; independent of legacy workspace fallback. */
   rigRoot?: string;
   /** L1 project root (default: process cwd — same assumption as tut up's guardrail). */
@@ -229,6 +228,8 @@ export async function resolveAgentRouteWithSource(
   cast?: Cast,
   opts: ResolveOptions = {},
 ): Promise<ResolvedAgentRoute> {
+  const frozenRole = opts.workflowSnapshot?.roles.find(r => r.id === role);
+  if (opts.workflowSnapshot && !frozenRole) throw new Error(`unknown task workflow role: ${role}`);
   const snapshot = opts.workspaceSnapshot ?? await readWorkspaceConfigSnapshot(opts);
   const selected=(route:AgentRoute,source:ResolvedAgentRoute["source"]):ResolvedAgentRoute => {
     const binding=resolveRouteBinding(route,snapshot.bindings);
@@ -243,10 +244,10 @@ export async function resolveAgentRouteWithSource(
   }
   const project = Object.hasOwn(snapshot.roles[0], role) ? snapshot.roles[0][role] : undefined;
   if (project !== undefined) return selected(project, snapshot.authoritative ? "config-project" : "workspace-project");
-  if (snapshot.authoritative) throw new Error(`config.roles has no role '${role}'; assign it explicitly or supply a task cast`);
+  if (snapshot.authoritative && !frozenRole) throw new Error(`config.roles has no role '${role}'; assign it explicitly or supply a task cast`);
   const user = snapshot.roles[1][role];
   if (user !== undefined) return selected(user, "workspace-user");
-  return selected(DEFAULT_ROLES[role] ?? UNKNOWN_ROLE_AGENT, "builtin-default");
+  return selected(frozenRole?.default_route ?? DEFAULT_ROLES[role] ?? UNKNOWN_ROLE_AGENT, "builtin-default");
 }
 
 /** Resolve an already-snapshotted route without touching the filesystem. */
@@ -254,8 +255,9 @@ export async function resolveAgentRouteFromSnapshot(
   role: string,
   cast: Cast | undefined,
   snapshot: WorkspaceConfigSnapshot,
+  workflowSnapshot?: import("../../protocol/workflow.js").WorkflowSnapshot,
 ): Promise<ResolvedAgentRoute> {
-  return await resolveAgentRouteWithSource(role, cast, { workspaceSnapshot: snapshot });
+  return await resolveAgentRouteWithSource(role, cast, { workspaceSnapshot: snapshot, ...(workflowSnapshot ? { workflowSnapshot } : {}) });
 }
 
 /**

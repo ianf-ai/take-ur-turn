@@ -1,5 +1,5 @@
-import { fileURLToPath } from "node:url";
-import { rigLabel } from "../../hub/rig-identity.js";
+import { prepareWorkflowLaunch, workflowPrompt, verifyWorkflowLaunch } from '../../core/launcher/frozen-workflow.js';
+import { rigLabel } from "../../core/rig/identity.js";
 import { launchBlocked, latestRecordVersion, markLaunched, readLaunchLog } from "../../core/launcher/launch.js";
 import { bindLaunchBaseVersion } from "../../protocol/launch-policy.js";
 import { buildLaunchInvocation } from "../../protocol/launch-codec.js";
@@ -11,7 +11,7 @@ import { defaultUserConfigDir, readWorkspaceConfigSnapshot, resolveAgentRouteWit
 import { failWith } from "../../core/cli/shared.js";
 import type { Cast, CheckoutRoute, Flow, LaunchRequest } from "../../protocol/types.js";
 
-export async function runStartNextTui(parsed: { url: string; force: boolean }, entry: { version?: number; cast?: Cast; checkout?: CheckoutRoute; flow?: Flow }, request: LaunchRequest): Promise<number> {
+export async function runStartNextTui(parsed: { url: string; force: boolean }, entry: import("../../core/cli/host-ports.js").StartNextTask, request: LaunchRequest): Promise<number> {
   const { task_id: taskId, role } = request;
   let records;
   try {
@@ -26,7 +26,7 @@ export async function runStartNextTui(parsed: { url: string; force: boolean }, e
     process.stderr.write(`tut: cannot launch ${role} for ${taskId}: ${(e as Error).message}\n`);
     return 1;
   }
-  const blocked = launchBlocked(records, role, undefined, entry.flow);
+  const blocked = launchBlocked(records, role, undefined, entry.flow, entry.workflow_snapshot);
   if (blocked.blocked && !parsed.force) {
     process.stderr.write(
       `tut: ALREADY_LAUNCHED: ${role} launched at v${blocked.noteVersion ?? "?"}, no new publish since; inspect this round and outstanding control calls before considering --force\n`,
@@ -65,7 +65,7 @@ export async function runStartNextTui(parsed: { url: string; force: boolean }, e
     const resolved = await resolveAgentRouteWithSource(
       role,
       entry.cast,
-      { workspaceSnapshot },
+      { workspaceSnapshot, ...(entry.workflow_snapshot ? { workflowSnapshot: entry.workflow_snapshot } : {}) },
     );
     const route = typeof resolved.route === "string"
       ? { agent: resolved.route, args: [] }
@@ -95,16 +95,17 @@ export async function runStartNextTui(parsed: { url: string; force: boolean }, e
     if (tabLabel.length === 0 || /[\u0000\r\n]/u.test(tabLabel)) {
       throw new Error("naming.tab_label renders to an invalid label");
     }
-    const skillPath = fileURLToPath(new URL(`../../../skills/${role}.md`, import.meta.url));
+    const workflow = await prepareWorkflowLaunch(entry, role, executionContext.hubRoot);
     invocation = buildLaunchInvocation({
       request,
+      workflow,
       base_version: baseVersion,
       hub_url: parsed.url,
       route,
       route_source: resolved.source,
       context: executionContext,
       naming: { tab_label: tabLabel, pane_label: rigLabel(`${taskId}.${role}`, executionContext.hubRoot) },
-      prompt: `轮到你了（role: ${role}）：请用 Context Hub 读取任务 ${taskId} 的完整上下文（context.read），按你的 role skill（${skillPath}）开始本轮工作，完成后发布相应记录（context.publish）。`,
+      prompt: workflowPrompt(taskId, role, workflow),
       ...(plan.platform === "posix"
         ? { posix_direct: plan.posix_direct }
         : { resolved_target: plan.resolved_target, effective_agent: plan.effective_agent }),
@@ -127,6 +128,7 @@ export async function runStartNextTui(parsed: { url: string; force: boolean }, e
   // the launcher is called. A VERSION_CONFLICT therefore cannot cause a
   // second pane prompt.
   try {
+    await verifyWorkflowLaunch(parsed.url, taskId, role, invocation.workflow, baseVersion);
     await markLaunched(parsed.url, taskId, role, baseVersion, "start-next", invocation.marker_projection);
   } catch (e) {
     return failWith(e, parsed.url);

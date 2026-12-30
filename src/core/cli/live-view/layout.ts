@@ -88,7 +88,7 @@ export function parseLayout(value: unknown): LayoutSpec | { error: string } {
       const task_id = (selector as Record<string, unknown>).task_id;
       const role = (selector as Record<string, unknown>).role;
       if (typeof task_id !== 'string' || task_id.length === 0 || /[\u0000\u000a\u000d]/u.test(task_id)) return { error: `seat ${id}: selector.task_id must be a non-empty task id` };
-      if (typeof role !== 'string' || !['architect', 'executor', 'reviewer'].includes(role)) return { error: `seat ${id}: selector.role must be architect|executor|reviewer` };
+      if (typeof role !== 'string' || !/^[a-z][a-z0-9_-]*$/.test(role)) return { error: `seat ${id}: selector.role must be a workflow role identifier` };
       parsed = { task_id, role };
     } else if (keys === 'run_id') {
       const run_id = (selector as Record<string, unknown>).run_id;

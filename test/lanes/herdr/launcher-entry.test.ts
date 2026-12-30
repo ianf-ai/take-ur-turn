@@ -1,4 +1,6 @@
-import { rigLabel } from "../../../src/hub/rig-identity.js";
+import { frozenTask, frozenState } from '../../helpers/frozen-workflow.js';
+vi.mock('../../../src/core/launcher/frozen-workflow.js', async original => (await import('../../helpers/frozen-workflow.js')).workflowUnitMocks(await original()));
+import { rigLabel } from "../../../src/core/rig/identity.js";
 import { EventEmitter } from "node:events";
 import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -342,7 +344,7 @@ describe("compat birth plan", () => {
 
 describe("Notifier canonical launch hand-off", () => {
   it("passes the frozen invocation and marker projection instead of a legacy route", async () => {
-    let current = {
+    let current = frozenState({
       flow_mode: "auto",
       auto: { launch_roles: ["executor"] },
       tasks: [{
@@ -353,7 +355,7 @@ describe("Notifier canonical launch hand-off", () => {
         needs_attention: false,
         waiting_for: "agent:architect",
       }],
-    };
+    });
     vi.stubEnv("PATH", [path.resolve(import.meta.dirname, "../../bin"), process.env.PATH ?? ""].join(path.delimiter));
     let captured: LaunchInvocation | undefined;
     let capturedMarker: unknown;
@@ -362,7 +364,7 @@ describe("Notifier canonical launch hand-off", () => {
       {
         readLaunchMode: async () => "tui" as const,
         readLaunchCatchup: async () => "off" as const,
-        fetchState: async () => current,
+        fetchState: async () => frozenState(current),
         readLog: async (): Promise<ContextRecord[]> => [],
         resolveTargetWithSource: async () => ({ route: { agent: "codex", args: ["--model", "gpt-5.6"] }, source: "task-cast" }),
         markLaunched: async (_taskId, _role, _baseVersion, _via, projection) => {
@@ -390,10 +392,10 @@ describe("Notifier canonical launch hand-off", () => {
     );
 
     await notifier.requestCompare();
-    current = {
+    current = frozenState({
       ...current,
       tasks: [{ ...current.tasks[0]!, status: "implementing", waiting_for: "agent:executor", updated_at: "2026-08-26T00:01:00.000Z" }],
-    };
+    });
     await notifier.requestCompare();
 
     expect(captured).toBeDefined();

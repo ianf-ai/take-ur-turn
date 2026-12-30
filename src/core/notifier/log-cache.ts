@@ -1,4 +1,4 @@
-import { HubSession, hubReadVia } from '../../hub/hub-client.js';
+import { HubSession, hubReadVia } from '../hub-client.js';
 import { readLaunchLog } from '../launcher/launch.js';
 import type { ContextRecord } from '../../protocol/types.js';
 import type { SharedNotifierDeps, StateTask, StateResponse } from './shared-contracts.js';

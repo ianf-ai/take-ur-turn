@@ -1,10 +1,19 @@
+import { UNRECORDED_FLOW } from '../builtin-machine.js';
+import type { RequestMetrics } from "../request-metrics.js";
+import type { WorkflowSnapshot } from '../../protocol/workflow.js';
+import type { CompiledCatalog } from '../../protocol/record-catalog.js';
+import { snapshotCatalog } from '../workflow-snapshot.js';
+import { snapshotWaiting } from '../state-machine.js';
 /** Internal cursor owner; metadata never substitutes for replayed records. */
 
 import { PROJECT_TASK_ID, type ContextRecord, type Flow } from "../../protocol/types.js";
 import { foldWithLint, type LintCursor } from "../record-lint.js";
-import { WAITING_FOR_BASE, derive, initialCursor } from "../state-machine.js";
+import { waitingFor } from "../fold-rules.js";
+import { derive, initialCursor } from "../state-machine.js";
 import { type TaskMeta, recordFileVersion, maxRecordVersionOf } from "./artifacts.js";
 import type { RecordIO } from "./record-io.js";
+import { COMPILED_CATALOG } from '../catalog-protocol.js';
+import { initialRelations, projectRecordRelations, type RelationsCursor } from '../record-relations.js';
 
 /**
  * Per-task in-process read cache: the
@@ -43,6 +52,8 @@ interface TaskFoldCache {
   specKey?: string;
   /** Project scope only: max record version the probe validated (extension floor). */
   probeMaxVersion: number;
+  relations?: RelationsCursor;
+  relationError?: string;
 }
 
 /** Names that participate in folding (token inputs + read candidates). */
@@ -58,11 +69,22 @@ export function foldTokenOf(names: readonly string[]): string {
 /** @internal One cache per Store, shared by reads, appends and recovery. */
 export class FoldCache {
   private foldCache = new Map<string, TaskFoldCache>();
+  private cursorRelations = new WeakMap<LintCursor, Pick<TaskFoldCache, 'relations' | 'relationError'>>();
 
   constructor(private readonly io: RecordIO) {}
 
-  set(taskId: string, entry: TaskFoldCache): void {
+  set(taskId: string, entry: TaskFoldCache, landed?: { names: readonly string[]; record: ContextRecord; flow: Flow; snapshot?: WorkflowSnapshot }): void {
+    if (landed) {
+      const old = this.foldCache.get(taskId);
+      if (old?.token === foldTokenOf(landed.names) && old.relations) Object.assign(entry, this.project(old.relations, [landed.record], landed.snapshot ? snapshotCatalog(landed.snapshot) : COMPILED_CATALOG));
+    }
     this.foldCache.set(taskId, entry);
+    if (entry.cursor) this.cursorRelations.set(entry.cursor, { ...(entry.relations ? { relations: entry.relations } : {}), ...(entry.relationError ? { relationError: entry.relationError } : {}) });
+  }
+
+  private project(cursor: RelationsCursor, records: readonly ContextRecord[], compiled: CompiledCatalog = COMPILED_CATALOG): Pick<TaskFoldCache, 'relations' | 'relationError'> {
+    try { return { relations: projectRecordRelations(compiled, cursor, records) }; }
+    catch (error) { return { relationError: `回应关系投影失败：${(error as Error).message}` }; }
   }
 
   delete(taskId: string): void {
@@ -93,12 +115,14 @@ export class FoldCache {
     description: string | undefined,
     names: readonly string[],
     alreadyRead: ReadonlyMap<string, ContextRecord> = new Map(),
+    snapshot?: WorkflowSnapshot,
+    metrics?: RequestMetrics,
   ): Promise<LintCursor> {
     const token = foldTokenOf(names);
-    const specKey = JSON.stringify([flow, description ?? ""]);
+    const specKey = JSON.stringify([taskId, snapshot?.digest, flow, description ?? ""]);
     const entry = this.foldCache.get(taskId);
     const cached = entry?.specKey === specKey ? entry : undefined;
-    if (cached !== undefined && cached.token === token && cached.cursor !== null) {
+    if (cached !== undefined && cached.token === token && cached.cursor !== null && (cached.relations || cached.relationError)) {
       return cached.cursor; // hit — the directory's fold-relevant names are unchanged
     }
 
@@ -115,7 +139,7 @@ export class FoldCache {
       const removed = cachedNames.some((name) => !currentSet.has(name));
       const additions = [...currentSet].filter((name) => !cachedNames.includes(name));
       const extensible =
-        !removed &&
+        !!cached.relations && !removed &&
         additions.every((name) => {
           const version = recordFileVersion(name);
           return version !== null && version > foldedThrough;
@@ -125,12 +149,12 @@ export class FoldCache {
         const loaded = new Map(
           unread.length === 0
             ? []
-            : (await this.io.readNamedRecordsPaired(taskId, unread)).map(({ name, record }) => [name, record]),
+            : (await this.io.readNamedRecordsPaired(taskId, unread, metrics)).map(({ name, record }) => [name, record]),
         );
         const fresh = additions.map((name) => readByName.get(name) ?? loaded.get(name)!);
-        const folded = foldWithLint(cached.cursor, fresh, flow, description);
+        const folded = foldWithLint(cached.cursor, fresh, flow, description, snapshot);
         const next: LintCursor = folded;
-        this.foldCache.set(taskId, { token, specKey, cursor: next, probeMaxVersion: next.prevVersion });
+        this.set(taskId, { token, specKey, cursor: next, probeMaxVersion: next.prevVersion, ...this.project(cached.relations!, fresh, snapshot ? snapshotCatalog(snapshot) : COMPILED_CATALOG) });
         return next;
       }
     }
@@ -141,12 +165,12 @@ export class FoldCache {
     const loaded = new Map(
       unread.length === 0
         ? []
-        : (await this.io.readNamedRecordsPaired(taskId, unread)).map(({ name, record }) => [name, record]),
+        : (await this.io.readNamedRecordsPaired(taskId, unread, metrics)).map(({ name, record }) => [name, record]),
     );
     const records = recordNames.map((name) => readByName.get(name) ?? loaded.get(name)!);
-    const folded = foldWithLint(initialCursor(flow), records, flow, description);
+    const folded = foldWithLint(initialCursor(flow, snapshot), records, flow, description, snapshot);
     const cursor: LintCursor = folded;
-    this.foldCache.set(taskId, { token, specKey, cursor, probeMaxVersion: cursor.prevVersion });
+    this.set(taskId, { token, specKey, cursor, probeMaxVersion: cursor.prevVersion, ...this.project(initialRelations(snapshot ? snapshotCatalog(snapshot) : COMPILED_CATALOG, flow), records, snapshot ? snapshotCatalog(snapshot) : COMPILED_CATALOG) });
     return cursor;
   }
 
@@ -156,7 +180,7 @@ export class FoldCache {
    * probeMaxVersion → only the additions validated; else cold validation of
    * every record name. Throws VALIDATION_ERROR on unrecovered corruption.
    */
-  async probeRecords(taskId: string, names: readonly string[]): Promise<void> {
+  async probeRecords(taskId: string, names: readonly string[], metrics?: RequestMetrics): Promise<void> {
     const token = foldTokenOf(names);
     const cached = this.foldCache.get(taskId);
     if (cached !== undefined && cached.token === token && cached.cursor === null) {
@@ -177,7 +201,7 @@ export class FoldCache {
           return version !== null && version > cached.probeMaxVersion;
         });
       if (extensible) {
-        if (additions.length > 0) await this.io.readNamedRecords(taskId, additions); // validation only
+        if (additions.length > 0) await this.io.readNamedRecords(taskId, additions, metrics); // validation only
         this.foldCache.set(taskId, {
           token,
           cursor: null,
@@ -188,7 +212,7 @@ export class FoldCache {
     }
 
     const namesToRead = recordNames();
-    if (namesToRead.length > 0) await this.io.readNamedRecords(taskId, namesToRead); // validation only
+    if (namesToRead.length > 0) await this.io.readNamedRecords(taskId, namesToRead, metrics); // validation only
     this.foldCache.set(taskId, { token, cursor: null, probeMaxVersion: maxRecordVersionOf(namesToRead) });
   }
 
@@ -199,13 +223,18 @@ export class FoldCache {
     description: string | undefined,
     names: readonly string[],
     alreadyRead: ReadonlyMap<string, ContextRecord> = new Map(),
-  ): Promise<(NonNullable<ReturnType<typeof derive>> & Pick<LintCursor, "pending_since" | "round_count" | "current_round_started_at">) | null> {
+    snapshot?: WorkflowSnapshot,
+    metrics?: RequestMetrics,
+  ): Promise<(NonNullable<ReturnType<typeof derive>> & Pick<LintCursor, "pending_since" | "round_count" | "current_round_started_at"> & { projection: Pick<TaskFoldCache, 'relations' | 'relationError'> }) | null> {
     if (taskId === PROJECT_TASK_ID) return null;
-    const cursor = await this.foldCursorFor(taskId, flow ?? "full", description, names, alreadyRead);
+    const cursor = await this.foldCursorFor(taskId, flow ?? UNRECORDED_FLOW, description, names, alreadyRead, snapshot, metrics);
     const needsAttention = cursor.warnings.length > 0;
     return {
+      // Key by the returned fold, not the latest task entry: another read or
+      // append may have advanced that entry while this caller was awaiting.
+      projection: structuredClone(this.cursorRelations.get(cursor) ?? {}),
       status: cursor.status,
-      waiting_for: needsAttention ? "human" : WAITING_FOR_BASE[cursor.status],
+      waiting_for: snapshotWaiting(cursor.status, needsAttention, flow ?? UNRECORDED_FLOW, snapshot),
       needs_attention: needsAttention,
       warnings: cursor.warnings,
       pending_since: cursor.pending_since ?? null,

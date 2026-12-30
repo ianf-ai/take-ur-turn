@@ -1,15 +1,15 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { appendFile, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import * as files from "node:fs/promises";
-import type { RunFile, RunFileOpener } from "../../../src/hub/run-file.js";
+import type { RunFile, RunFileOpener } from "../../../src/core/run/run-file.js";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { startServer, type RunningServer } from "../../../src/hub/server.js";
+import { startServer, type RunningServer } from "../../../src/app/server.js";
 import { Store, type ReadTaskResult } from "../../../src/hub/store.js";
-import { RunReadStore, type RunLogRange } from "../../../src/hub/run-store.js";
+import { RunReadStore, type RunLogRange } from "../../../src/core/run/read-store.js";
 
 // Faults are injected around real file handles, including the kernel-safe open.
 vi.mock("node:fs/promises", async original => ({ ...await original<typeof import("node:fs/promises")>() }));
@@ -20,8 +20,8 @@ const nativeBoundary = vi.hoisted(() => ({
   opened: undefined as ((file: string, handle: RunFile) => void) | undefined,
   afterOpen: undefined as (() => Promise<void>) | undefined,
 }));
-vi.mock('../../../src/hub/run-file.js', async original => {
-  const actual = await original<typeof import('../../../src/hub/run-file.js')>();
+vi.mock('../../../src/core/run/run-file.js', async original => {
+  const actual = await original<typeof import('../../../src/core/run/run-file.js')>();
   const wrap = (open: RunFileOpener) => async (file: string) => {
     try { const handle = await open(file); nativeBoundary.opened?.(file, handle); return handle; }
     finally { await nativeBoundary.afterOpen?.(); }
@@ -498,4 +498,14 @@ it("never leaks a target when the run directory is linked outside only during st
     expect(response.status).toBe(500); expect(response.text).toBe('{"error":"internal error"}');
     expect(handles.every(handle => handle.closed)).toBe(true);
   } finally { nativeBoundary.afterOpen = undefined; await restore(); }
+});
+
+
+it("exposes read publication_options through the existing versions endpoint without changing state", async () => {
+  const { FOLD_MACHINE, publicationOptions } = await import('../../../src/hub/publication-protocol.js');
+  const read = JSON.parse((await statusBoth('/tasks/records/versions', 200)).text) as ReadTaskResult;
+  expect(read.publication_options).toEqual(publicationOptions(FOLD_MACHINE, { flow: 'direct', status: 'implementing' }));
+  expect(read).toEqual(await mcpRead('records'));
+  const state = JSON.parse((await request('/state')).text);
+  expect(state.tasks[0]).not.toHaveProperty('publication_options');
 });

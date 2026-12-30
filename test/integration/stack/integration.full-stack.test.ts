@@ -42,9 +42,9 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { startServer, type RunningServer } from "../../../src/hub/server.js";
+import { startServer, type RunningServer } from "../../../src/app/server.js";
 import { Notifier } from "../../../src/core/notifier/notifier.js";
-import { hubCreate, hubDecide, hubPublish, hubRead } from "../../../src/hub/hub-client.js";
+import { hubCreate, hubDecide, hubPublish, hubRead } from "../../../src/core/hub-client.js";
 import { main } from "../../../src/cli.js";
 
 // --- shared harness -----------------------------------------------------------------
@@ -361,7 +361,7 @@ describe("integration: full stack (serve + notifier + CLI drivers)", () => {
 
       // approve: waiting_for stays "human" (pending_approval → approved) — NO notification.
       const approved = await hubDecide(stack.baseUrl, { task_id: id, decision: "approve", by: "alice" });
-      expect(approved.status).toBe("approved");
+      expect(approved.status).toBe("closed");
       // close: waiting_for → "none" (human pressed the key) — NO notification.
       const closed = await hubDecide(stack.baseUrl, { task_id: id, decision: "close", by: "alice", reason: "merged" });
       expect(closed.status).toBe("closed");
@@ -722,7 +722,7 @@ describe("--url real chain (context commands against an ephemeral-port hub)", ()
     await publish(baseUrl, taskId, "executor", "code_changes", { summary: "rework delivery", body: "verified again" });
     expect(await stateEntry(baseUrl, taskId)).toMatchObject({ status: "pending_approval", needs_attention: false, round_count: 2, pending_since: expect.any(String) });
     await hubDecide(baseUrl, { task_id: taskId, decision: "approve", by: "tester" });
-    expect((await hubRead(baseUrl, taskId)).status).toBe("approved");
+    expect((await hubRead(baseUrl, taskId)).status).toBe("closed");
   });
 
   it("create → read → list round-trip via --url", async () => {
@@ -799,7 +799,7 @@ describe("cast routing end-to-end", () => {
       try {
         expect(await main(["start-next", castId, "--url", baseUrl]), io.err()).toBe(0);
         expect(io.out()).toContain("(agent 'codex', label"); // cast routed the round to codex
-        expect(io.out()).toContain(agentFixture("pane run <root> cd -- '<cwd>' && 'codex' '--model' 'gpt-5.6' '--sandbox' 'workspace-write' '--search'", "<hub-root>", baseUrl));
+        expect(io.out()).toContain(agentFixture("pane run <root> cd -- '<cwd>' && 'codex' '--model' 'gpt-5.6' '--sandbox' 'workspace-write' '--search'", process.env.TUT_HUB_ROOT!, baseUrl));
 
         // Regression (zero migration): a no-cast task routes through the
         // default chain (executor → pi via DEFAULT_ROLES).

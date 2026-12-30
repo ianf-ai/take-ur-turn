@@ -1,5 +1,5 @@
 /**
- * Frozen seam contract. Any change here goes back to the Architect.
+ * Frozen seam contract. Any change here requires an explicit design decision.
  */
 
 /** task_id of the project scope — derivation skips it. */
@@ -22,10 +22,11 @@ export type Status =
   | "revising"
   | "pending_approval"
   | "approved"
-  | "closed";
+  | "closed"
+  | (string & {});
 
 /** Four-tier review vocabulary. Only meaningful on review records. */
-export type Verdict = "pass" | "blocked_external" | "fail_code" | "fail_design";
+export type Verdict = (typeof import("./record-vocabulary.js").REVIEW_OUTCOMES)[number]["value"];
 
 /** Per-item exit-condition verdict vocabulary — deliberately NOT the overall
  *  Verdict tier: a separate level that never aggregates into payload.verdict. */
@@ -48,7 +49,7 @@ export interface ExitConditionVerdict {
  * Set at create time, immutable in meta.json afterwards; absent = "full"
  * (existing tasks and existing call sites need zero migration).
  */
-export type Flow = "full" | "direct" | "solo";
+export type Flow = string;
 
 import type { AgentRoute } from "./launch-types.js";
 export type {
@@ -75,7 +76,7 @@ export type {
  * after create, same as flow. Bare strings remain the on-disk compatibility
  * shape; parameterized commands use {agent,args}.
  */
-export type Cast = Partial<Record<"architect" | "executor" | "reviewer", AgentRoute>>;
+export type Cast = Record<string, AgentRoute>;
 
 export type WaitingFor = "human" | "none" | `agent:${string}`;
 
@@ -90,7 +91,7 @@ export interface Payload {
   /** Note with ack === true clears warnings accumulated so far (preceding records only). */
   ack?: boolean;
   /** Decision only: the value of a human decision. */
-  decision?: "approve" | "reject" | "close";
+  decision?: (typeof import("./record-vocabulary.js").DECISION_OUTCOMES)[number]["value"];
   /** Optional per-item exit-condition verdicts consumed by the record lint:
    *  canonical value is an ExitConditionVerdict array; any other legal JSON
    *  value is stored verbatim and diagnosed read-side. Explicitly unknown so
@@ -173,6 +174,7 @@ export type DeriveFn = (
   task_id: string,
   records: readonly ContextRecord[],
   flow?: Flow,
+  snapshot?: import("./workflow.js").WorkflowSnapshot,
 ) => DerivedState | null;
 
 /** Error codes — mcp.ts maps these to MCP errors; message text is not part of the contract. */
@@ -180,5 +182,30 @@ export const ErrorCode = {
   TASK_NOT_FOUND: "TASK_NOT_FOUND",
   VERSION_CONFLICT: "VERSION_CONFLICT",
   VALIDATION_ERROR: "VALIDATION_ERROR",
+  READ_VIEW_NOT_FOUND: "READ_VIEW_NOT_FOUND",
+  READ_VIEW_AMBIGUOUS: "READ_VIEW_AMBIGUOUS",
+  READ_VIEW_UNAVAILABLE: "READ_VIEW_UNAVAILABLE",
 } as const;
 export type ErrorCode = (typeof ErrorCode)[keyof typeof ErrorCode];
+
+/** Read-side collaboration projection, never a publish permission check. */
+export type PublicationRole = string;
+export type StringCondition = { in: string[] } | { not_in: string[] };
+export interface PublicationCondition {
+  content_type?: StringCondition;
+  ack?: "true" | "not-true";
+  verdict?: StringCondition;
+  decision?: StringCondition;
+}
+export interface PublicationEffect {
+  next_status: Status;
+  warning: WarningCode | null;
+  retain_warnings: "all" | "none" | "review-gate" | "other";
+  review_gate: boolean;
+}
+export interface PublicationOption {
+  rule_id: string;
+  when_any: PublicationCondition[];
+  effect: PublicationEffect;
+}
+export type PublicationOptions = Record<PublicationRole, PublicationOption[]>;

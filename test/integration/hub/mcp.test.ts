@@ -230,10 +230,10 @@ describe("context.create flow", () => {
     expect(read.json?.versions).toMatchObject([{ content_type: "design", payload: { body: "optional guidance" } }]);
   });
 
-  it("rejects an out-of-enum flow as an input-validation tool error", async () => {
+  it("rejects a flow absent from the selected declaration", async () => {
     const out = await call("context.create", { title: "x", description: "y", creator: "z", role: "r", flow: "turbo" });
     expect(out.isError).toBe(true);
-    expect(out.text).toContain("-32602");
+    expect(out.text).toContain("VALIDATION_ERROR");
     expect(out.text).toContain("flow");
   });
 });
@@ -541,7 +541,7 @@ describe("context.decide", () => {
     });
     expect(out.isError).toBe(false);
     expect(out.json?.task_id).toBe(taskId);
-    expect(out.json?.status).toBe("approved");
+    expect(out.json?.status).toBe("closed");
 
     const stored = await store.readTask(taskId);
     const decision = stored.versions[stored.versions.length - 1]!;
@@ -725,5 +725,78 @@ describe("payload.exit_conditions public contract", () => {
     });
     expect(fixed.json).toMatchObject({ needs_attention: false });
     expect(fixed.json!.warnings ?? []).toEqual([]);
+  });
+});
+
+describe("design flow through MCP and the built CLI", () => {
+  it("creates and displays plan tasks, retains inapplicable deliveries, and rejects unknown flows", async () => {
+    const { startServer } = await import("../../../src/app/server.js");
+    const { spawn } = await import("node:child_process");
+    const server = await startServer({ root: path.join(tmp, ".context-hub"), port: 0 });
+    const cli = path.resolve("dist/cli.js");
+    const run = (args: string[]) => new Promise<{ code: number | null; out: string; err: string }>((resolve, reject) => {
+      const child = spawn(process.execPath, [cli, ...args, "--url", server.url], {
+        cwd: tmp, env: { ...process.env, TUT_HUB_ROOT: tmp, TUT_HUB_URL: server.url },
+      });
+      let out = "", err = "";
+      child.stdout.on("data", data => { out += data; }); child.stderr.on("data", data => { err += data; });
+      child.once("error", reject); child.once("close", code => resolve({ code, out, err }));
+    });
+    try {
+      const created = await call("context.create", { title: "MCP plan", description: "plan only", creator: "test", role: "human", flow: "design" });
+      expect(created.isError).toBe(false);
+      expect(created.json).toMatchObject({ status: "designing", version: 0 });
+      const task_id = created.json!.task_id as string;
+      for (const content_type of ["code_changes", "revision"]) {
+        const published = await call("context.publish", { task_id, role: "executor", content_type, payload: { summary: content_type, body: "inapplicable delivery retained" } });
+        expect(published.isError).toBe(false);
+        expect(published.json).toMatchObject({ status: "designing", needs_attention: true });
+      }
+      const read = await call("context.read", { task_id });
+      expect(read.json).toMatchObject({ flow: "design", status: "designing" });
+      expect((read.json!.versions as Array<{ content_type: string }>).map(r => r.content_type)).toEqual(["code_changes", "revision"]);
+      const cold = await new Store(path.join(tmp, ".context-hub")).readTask(task_id);
+      expect(cold).toMatchObject({ flow: "design", status: "designing", versions: read.json!.versions });
+      const plainRead = await run(["read", task_id]);
+      expect(plainRead.code, plainRead.err).toBe(0);
+      expect(plainRead.out).toContain("flow:    design"); expect(plainRead.out).toContain("status:  designing");
+      const status = await run(["status", "--json"]);
+      expect(status.code, status.err).toBe(0);
+      expect(JSON.parse(status.out).tasks).toContainEqual(expect.objectContaining({ task_id, flow: "design", status: "designing" }));
+      const textStatus = await run(["status"]);
+      expect(textStatus.code, textStatus.err).toBe(0); expect(textStatus.out).toContain("designing");
+      const cliCreated = await run(["create", "--title", "CLI plan", "--description", "plan only", "--creator", "test", "--role", "human", "--flow", "design"]);
+      expect(cliCreated.code, cliCreated.err).toBe(0);
+      expect((await call("context.read", { task_id: "cli-plan" })).json).toMatchObject({ flow: "design", status: "designing" });
+      const listed = await (await fetch(server.url + "/state")).json() as { tasks: unknown[] };
+      expect(listed.tasks).toContainEqual(expect.objectContaining({ task_id: "cli-plan", flow: "design", status: "designing", waiting_for: "agent:architect" }));
+      const invalid = await call("context.create", { title: "bad flow", description: "bad", creator: "test", role: "human", flow: "turbo" });
+      expect(invalid.isError).toBe(true);
+      const cliInvalid = await run(["create", "--title", "bad", "--description", "bad", "--creator", "test", "--role", "human", "--flow", "turbo"]);
+      expect(cliInvalid.code).toBe(1); expect(cliInvalid.err).toContain("--flow must be full|direct|solo|design");
+    } finally { await server.close(); }
+  }, 30_000);
+});
+
+describe('context.read publication_options', () => {
+  it.each(['full', 'direct', 'solo', 'design'] as const)('returns the same full-log projection for %s via real MCP', async flow => {
+    const { FOLD_MACHINE, publicationOptions } = await import('../../../src/hub/publication-protocol.js');
+    const { task_id } = await store.createTask({ title: `options-${flow}`, description: 'd', creator: 't', role: 'human', flow });
+    for (const since of [undefined, 999]) {
+      const read = await call('context.read', { task_id, ...(since ? { since_version: since } : {}) });
+      expect(read.isError).toBe(false);
+      expect(read.json?.publication_options).toEqual(publicationOptions(FOLD_MACHINE, { flow, status: read.json!.status as import('../../../src/protocol/types.js').Status }));
+    }
+    await store.append(task_id, { role: 'human', content_type: 'decision', payload: { summary: 's', body: 'b', decision: 'close' } });
+    const read = await call('context.read', { task_id, since_version: 999 });
+    expect(read.json?.publication_options).toEqual(publicationOptions(FOLD_MACHINE, { flow, status: 'closed' }));
+    // Projection is not a publish guard; out-of-table/non-author writes still land.
+    expect((await call('context.publish', { task_id, role: 'custom', content_type: 'future', payload: { summary: 's', body: 'b' } })).isError).toBe(false);
+  });
+  it('documents the read field and omits it for project', async () => {
+    await store.append('project', { role: 'human', content_type: 'note', payload: { summary: 's', body: 'b' } });
+    expect((await call('context.read', { task_id: 'project' })).json).not.toHaveProperty('publication_options');
+    const tools = await client.listTools();
+    expect(tools.tools.find(t => t.name === 'context.read')?.description).toContain('publication_options');
   });
 });

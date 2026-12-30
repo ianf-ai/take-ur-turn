@@ -3,6 +3,14 @@ import { WINDOWS_PROTOCOL, validateWindowsMeta } from './windows-protocol.js';
 import type { RunMeta } from './meta.js';
 import { CONTROL_PROTOCOL, STOP_SCOPE } from './protocol.js';
 const date = (s: unknown): boolean => typeof s === 'string' && Number.isFinite(Date.parse(s));
+/** Completion only trusts a positive re-probe tied to this sealed POSIX result. */
+export function hasStopReevaluation(m: RunMeta): boolean {
+  const r = m.stop_request; const e = r?.reevaluation;
+  return m.control_protocol === CONTROL_PROTOCOL && date(m.ended_at) && date(m.root_exited_at) &&
+    r?.phase === 'incomplete' && r.result?.success === false && r.result.scope === STOP_SCOPE &&
+    !!e && date(e.reevaluated_at) && typeof e.reevaluated_by === 'string' && !!e.reevaluated_by &&
+    e.group_alive === false && e.result_ref?.request_id === r.id && e.result_ref.completed_at === r.result.completed_at;
+}
 /** Unknown protocol versions remain readable, but cannot acquire control. */
 export function validateControlMeta(m: RunMeta): void {
   if(m.input_delivery!==undefined&&!validInputDelivery(m.input_delivery))throw Error('invalid input delivery');
@@ -26,6 +34,7 @@ export function validateControlMeta(m: RunMeta): void {
         (result.success && (!result.root_exited || result.group_alive !== false || !m.ended_at || r.phase !== 'completed')) ||
         (!result.success && r.phase !== 'incomplete')) throw new Error('invalid persisted stop result');
   } else if (r.phase === 'completed' || r.phase === 'incomplete') throw new Error('stop terminal phase without persisted result');
+  if (r.reevaluation !== undefined && !hasStopReevaluation(m)) throw new Error('invalid stop reevaluation');
 }
 export function assertRunIdentity(m: RunMeta, initial: RunMeta): void {
   if (m.control_protocol === WINDOWS_PROTOCOL && JSON.stringify(m.windows?.identity) !== JSON.stringify(initial.windows?.identity)) throw new Error('Windows run identity changed');

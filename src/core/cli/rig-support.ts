@@ -1,7 +1,7 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { probeHub, probeNotifier, notifierMatches } from "../../hub/rig-discovery.js";
-import { hubRead, HubError, type HubReadResult } from "../../hub/hub-client.js";
+import { probeHub, probeNotifier, notifierMatches } from "../rig/discovery.js";
+import { hubRead, HubError, type HubReadResult } from "../hub-client.js";
 import { DEFAULT_EVENT_PORT, DEFAULT_HUB_URL, cliFetchInit, sleepMs } from "./shared.js";
 
 /** Event-port probe target — the Notifier answers 405 on non-POST. Derived from the single-source default. */
@@ -15,7 +15,7 @@ export function eventPortUrl(port: number): string {
 }
 
 /**
- * How long tut up waits for a freshly provisioned hub to answer /state.
+ * How long tut up waits for a freshly provisioned hub to answer /identity.
  * TUT_UP_HUB_WAIT_MS (read per call) shortens the wait — test/ops knob.
  */
 export function hubWaitMs(): number {

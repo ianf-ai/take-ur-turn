@@ -269,8 +269,8 @@ describe("config set (validated, key-preserving writes)", () => {
   });
 
   it("invalid role rejected with the legal role list (roles, not agents)", async () => {
-    expect(await main(["config", "set", "auto.launch_roles", "executor,codex", "--root", root])).toBe(1);
-    expect(io.err()).toContain('invalid role in auto.launch_roles: "codex"');
+    expect(await main(["config", "set", "auto.launch_roles", "executor,bad/role", "--root", root])).toBe(1);
+    expect(io.err()).toContain('invalid role in auto.launch_roles: "bad/role"');
     expect(io.err()).toContain("architect|executor|reviewer");
     // The error teaches the way out: format + example (agents are the
     // classic wrong value here).

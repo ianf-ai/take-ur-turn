@@ -1,3 +1,4 @@
+import { withFrozenPlanTask, frozenTask } from '../../helpers/frozen-workflow.js';
 import { nativeFixtureTimeoutMs } from '../../environment.js';
 import { planForPlatform } from '../../../src/core/launcher/target-resolver.js';
 import { reapFixtureRuns } from '../../helpers/fixture-reaper.js';
@@ -8,15 +9,18 @@ import os from 'node:os';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { Writable } from 'node:stream';
+import { execFileSync } from 'node:child_process';
+import type { HostReport } from '../../../src/core/notifier/shared-contracts.js';
+import * as checkoutPreflight from '../../../src/core/preflight/index.js';
 import { readLaunchMode, writeConfigKey, parseConfigValue, readFlowMode } from '../../../src/core/common/config.js';
 import { buildHeadlessPlan, headlessGeneration, nativeArgv, previousSession } from '../../../src/standalone/launcher-detached/plan.js';
 import { AttemptNotifications, HeadlessRuntime, complete } from '../../../src/standalone/launcher-detached/runtime.js';
 import { RunStore, delay, probe, type RunMeta } from '../../../src/core/run/store.js';
 import { startRun, stopRun, attachRun } from '../../../src/core/run/control.js';
-import { startServer, type RunningServer } from '../../../src/hub/server.js';
-import { hubCreate, hubRead, hubPublish } from '../../../src/hub/hub-client.js';
+import { startServer, type RunningServer } from '../../../src/app/server.js';
+import { hubCreate, hubRead, hubPublish } from '../../../src/core/hub-client.js';
 import { Notifier, type StateTask, type NotifierDeps } from '../../../src/core/notifier/notifier.js';
-import { headlessLaunchSelected } from '../../../src/standalone/launcher-detached/start-next.js';
+import { runStartNextHeadless, headlessLaunchSelected } from '../../../src/standalone/launcher-detached/start-next.js';
 import type { WindowsOwnership } from '../../../src/core/run/windows-launch.js';
 import { verifyWindowsPiSession } from '../../../src/agents/public/native-compat.js';
 import * as checkoutProvider from '../../../src/core/launcher/checkout-provider.js';
@@ -88,16 +92,16 @@ describe('headless generation and argv',()=>{
     writeFileSync(path.join(routing,'.context-hub/workspace.json'),JSON.stringify({roles:{executor:{agent,args:['-m','test']}}}));
     const baseEnv={...process.env,TUT_PROJECT_ROOT:routing,TUT_HUB_ROOT:'wrong'};const snapshot=JSON.stringify(baseEnv);
     const task={task_id:'t',title:'t',version:1,checkout:{kind:'worktree' as const,path:checkout}};
-    const [a,b]=await Promise.all([buildHeadlessPlan({task,role:'executor',records:[record(1,'design','architect')],hubRoot:hub,hubUrl:'http://127.0.0.1:1',eventUrl:'http://127.0.0.1:2',env:baseEnv}),buildHeadlessPlan({task:{...task,task_id:'other'},role:'executor',records:[record(1,'design','architect')],hubRoot:hub,hubUrl:'http://127.0.0.1:3',eventUrl:'http://127.0.0.1:4',env:baseEnv})]);
+    const [a,b]=await Promise.all([buildHeadlessPlan(await withFrozenPlanTask({task,role:'executor',records:[record(1,'design','architect')],hubRoot:hub,hubUrl:'http://127.0.0.1:1',eventUrl:'http://127.0.0.1:2',env:baseEnv})),buildHeadlessPlan(await withFrozenPlanTask({task:{...task,task_id:'other'},role:'executor',records:[record(1,'design','architect')],hubRoot:hub,hubUrl:'http://127.0.0.1:3',eventUrl:'http://127.0.0.1:4',env:baseEnv}))]);
     expect(a).toMatchObject({hubRoot:hub,routingRoot:routing,checkoutRoot:checkout,route_source:'workspace-project'});expect(a.env.TUT_HUB_ROOT).toBe(hub);expect(a.env.TUT_HUB_URL).not.toBe(b.env.TUT_HUB_URL);expect(JSON.stringify(baseEnv)).toBe(snapshot);
-    expect(a.prompt.replaceAll('\\','/')).toContain('/skills/executor.md');expect(a.argv.at(-1)).toBe(a.prompt);
+    expect(a.prompt).toContain(a.workflow!.skill_path);expect(a.argv.at(-1)).toBe(a.prompt);
   });
   it('resumes only an exact ended task/role/route/checkout session',()=>{
     const route={agent:'codex',args:[]};const m={run_id:'old',task_id:'t',cwd:'/checkout',started_at:'2026-01-01',ended_at:'2026-01-02',agent_session_id:'exact-session',headless:{role:'executor',route}} as unknown as RunMeta;
-    expect(previousSession([m],{task_id:'t',title:'t'},'executor',route,'/checkout')).toMatchObject({id:'exact-session',run:'old'});
-    for(const role of ['architect','reviewer'])expect(previousSession([m],{task_id:'t',title:'t'},role,route,'/checkout').id).toBeUndefined();
-    expect(previousSession([m],{task_id:'other',title:'t'},'executor',route,'/checkout').id).toBeUndefined();expect(previousSession([m],{task_id:'t',title:'t'},'executor',route,'/changed').id).toBeUndefined();
-    expect(previousSession([m],{task_id:'t',title:'t'},'executor',{...route,args:['-m','new']},'/checkout').id).toBeUndefined();
+    expect(previousSession([m],frozenTask({task_id:'t',title:'t',status:'implementing'}),'executor',route,'/checkout')).toMatchObject({id:'exact-session',run:'old'});
+    for(const role of ['architect','reviewer'])expect(previousSession([m],frozenTask({task_id:'t',title:'t',status:'implementing'}),role,route,'/checkout').id).toBeUndefined();
+    expect(previousSession([m],frozenTask({task_id:'other',title:'t',status:'implementing'}),'executor',route,'/checkout').id).toBeUndefined();expect(previousSession([m],frozenTask({task_id:'t',title:'t',status:'implementing'}),'executor',route,'/changed').id).toBeUndefined();
+    expect(previousSession([m],frozenTask({task_id:'t',title:'t',status:'implementing'}),'executor',{...route,args:['-m','new']},'/checkout').id).toBeUndefined();
   });
   it('reserves failure keys before async sends and evicts FIFO at 1024',async()=>{
     const notices=new AttemptNotifications();let calls=0;let release!:()=>void;const pending=new Promise<void>(r=>release=r);
@@ -121,7 +125,7 @@ async function realHarness(code:string, launchMode:unknown='headless', extra:Par
     if(!fs0.existsSync(file0))fs0.writeFileSync(file0,JSON.stringify({type:'session',id:id0,cwd:process.cwd()})+'\\n');
   `;
   const agent=WINDOWS&&nativePi ? writePiPackageFixture(path.join(r,'bin'),piHeader+code+';setTimeout(()=>process.exit(124),180000).unref();') : fixture(r,code,opts.agent);const releaseFile=path.join(r,'fixture-release');vi.stubEnv('TUT_FIXTURE_RELEASE',releaseFile);
-  config(r,{flow_mode:'auto',auto:{launch_roles:['executor','reviewer']},...(launchMode==='missing'?{}:{launch_mode:launchMode})});
+  config(r,{flow_mode:'auto',auto:{launch_roles:['architect','executor','reviewer']},...(launchMode==='missing'?{}:{launch_mode:launchMode})});
   vi.stubEnv('PI_CODING_AGENT_DIR',path.join(r,'pi-home'));vi.stubEnv('PI_CODING_AGENT_SESSION_DIR',path.join(r,'sessions'));
   vi.stubEnv('TUT_HUB_ROOT',r);vi.stubEnv('TUT_PROJECT_ROOT',r);
   const server=await startServer({root:path.join(r,'.context-hub'),port:0});servers.push(server);
@@ -134,7 +138,7 @@ async function realHarness(code:string, launchMode:unknown='headless', extra:Par
     } : {}),...extra});notifiers.push(notifier);
   await notifier.requestCompare();
   const agentRoute = opts.args ? {agent,args:opts.args} : agent;
-  const task=await hubCreate(server.url,{title:'headless fixture',description:opts.description??'isolated protocol fixture',flow:opts.flow??'direct',creator:'test',role:'human',cast:{executor:agentRoute,reviewer:agentRoute}});
+  const task=await hubCreate(server.url,{title:'headless fixture',description:opts.description??'isolated protocol fixture',flow:opts.flow??'direct',creator:'test',role:'human',cast:{architect:agentRoute,executor:agentRoute,reviewer:agentRoute}});
   const tick=()=>notifier.requestCompare();
   const metas=()=>runtime.runs().filter(m=>m.task_id===task.task_id).map(snapshot=>{
     let m=snapshot;
@@ -155,6 +159,103 @@ async function realHarness(code:string, launchMode:unknown='headless', extra:Par
 }
 
 describe('headless real Hub, marker, supervisor and process protocol',()=>{
+  it.each(['human instruction', 'new round'] as const)('keeps checkout refusal through progress and ack until %s', async rearm => {
+    const h = await realHarness(HELD_AGENT, 'headless', {}, true);
+    writeFileSync(path.join(h.r, 'package.json'), JSON.stringify({ name: 'refusal-fixture', dependencies: { unused: '1.0.0' } }));
+    const inspection = vi.spyOn(checkoutPreflight, 'preflightCheckout');
+    const checks = () => inspection.mock.calls.filter(([checkout]) => checkout === h.r).length;
+    const refusals = () => h.messages.filter(m => m.title.includes('auto launch failed'));
+    const quiet = async () => { for (let i = 0; i < 4; i++) await h.tick(); };
+    const progress = async () => {
+      for (const [role, ack] of [['reviewer', false], ['executor', false], ['human', true], ['reviewer', true]] as const) {
+        await h.note(role, { summary: 'progress or acknowledgement', body: 'Progress only; no retry or launch requested.', ...(ack ? { ack: true } : {}) });
+        await quiet();
+        expect(checks()).toBe(1);
+        expect(refusals()).toHaveLength(1);
+        expect(h.metas()).toEqual([]);
+      }
+      const read = await hubRead(h.server.url, h.task.task_id);
+      expect(read.status).toBe('implementing');
+      expect(read.versions.every(r => r.payload.launch === undefined)).toBe(true);
+    };
+    try {
+      await h.tick(); expect(checks()).toBe(1); expect(refusals()).toHaveLength(1);
+      await progress(); // still missing: neither another check nor another alert
+      mkdirSync(path.join(h.r, 'node_modules')); // explicit manual fixture repair
+      await quiet(); expect(checks()).toBe(1);
+      await progress(); // now healthy: still no marker or run without instruction
+      if (rearm === 'human instruction') {
+        await h.note('human', { summary: 'retry after repair', body: 'Checkout repaired; explicitly launch executor again.' });
+      } else {
+        // Two genuine flips between polls return to the same waiting role;
+        // progress-only version changes must remain distinguishable from this.
+        await hubPublish(h.server.url, { task_id: h.task.task_id, role: 'executor', content_type: 'code_changes', payload: { summary: 'fixture delivery', body: 'Fixture implementation is ready for review.' } });
+        await hubPublish(h.server.url, { task_id: h.task.task_id, role: 'reviewer', content_type: 'review', payload: { summary: 'fixture revision requested', body: 'Fixture review requests an implementation revision.', verdict: 'fail_code' } });
+        expect((await hubRead(h.server.url, h.task.task_id)).status).toBe('revising');
+      }
+      await quiet(); await until(() => h.metas().length === 1); h.collect();
+      expect(checks()).toBe(2); expect(refusals()).toHaveLength(1);
+      const read = await hubRead(h.server.url, h.task.task_id);
+      expect(read.versions.filter(r => r.payload.launch !== undefined)).toHaveLength(1);
+      if (process.env.TUT_PREFLIGHT_EVIDENCE === '1') console.log(JSON.stringify({ rearm, checks: checks(), refusalNotifications: refusals().length, run_id: h.metas()[0]!.run_id, status: read.status, launchMarkers: 1 }));
+      h.release(); await until(() => !!h.metas()[0]!.ended_at);
+    } finally { inspection.mockRestore(); }
+  }, 30_000);
+
+  it.each([false, true])('surfaces checkout preflight refusal to Host and channels, then launches after manual repair (relay fails=%s)', async relayFails => {
+    const reports: HostReport[] = [];
+    const h = await realHarness(HELD_AGENT, 'headless', { relayHostStatus: async report => {
+      reports.push(report);
+      if (relayFails) throw new Error('host unavailable');
+    } }, true);
+    mkdirSync(path.join(h.r, 'dep'));
+    writeFileSync(path.join(h.r, 'dep/package.json'), JSON.stringify({ name: 'dep', version: '1.0.0' }));
+    const build = `node -e "const f=require('fs');f.mkdirSync('dist/core/run',{recursive:true});f.writeFileSync('dist/cli.js','');f.writeFileSync('dist/core/run/supervisor.js','')"`;
+    writeFileSync(path.join(h.r, 'package.json'), JSON.stringify({ name: 'take-ur-turn', version: '1.0.0', dependencies: { dep: 'file:./dep' }, scripts: { build } }));
+    writeFileSync(path.join(h.r, 'package-lock.json'), JSON.stringify({ name: 'take-ur-turn', version: '1.0.0', lockfileVersion: 3, requires: true, packages: {
+      '': { name: 'take-ur-turn', version: '1.0.0', dependencies: { dep: 'file:./dep' } },
+      dep: { name: 'dep', version: '1.0.0' }, 'node_modules/dep': { resolved: 'dep', link: true },
+    } }));
+    const before = await hubRead(h.server.url, h.task.task_id);
+    await h.tick();
+    await until(() => reports.length === 1);
+    const refused = reports[0]!;
+    expect(refused).toMatchObject({ task_id: h.task.task_id, status: 'implementing', waiting_for: 'agent:executor', event: 'launch_refused', role: 'executor' });
+    if (!('reason' in refused)) throw Error('missing refusal report');
+    expect(refused.reason).toContain(`checkout preflight failed for ${h.r}:`);
+    expect(refused.reason).toContain('[node-modules] missing:');
+    expect(refused.reason).toContain('[tut-dist] missing:');
+    expect(refused.reason).toContain(`fix: cd '${h.r}' && npm ci`);
+    expect(refused.reason).toContain(`fix: cd '${h.r}' && npm run build`);
+    expect(h.messages.filter(m => m.title.includes('auto launch failed'))).toHaveLength(1);
+    expect(h.messages.find(m => m.title.includes('auto launch failed'))!.body).toContain(refused.reason);
+    for (let i = 0; i < 4; i++) await h.tick();
+    expect(reports).toHaveLength(1); // no automatic retry or marker
+    expect(h.metas()).toEqual([]);
+    expect(await hubRead(h.server.url, h.task.task_id)).toEqual(before);
+    expect(h.logs.filter(l => l.includes('host launch refusal relay failed'))).toHaveLength(relayFails ? 1 : 0);
+    if (process.env.TUT_PREFLIGHT_EVIDENCE === '1') console.log(JSON.stringify({ report: refused, notification: h.messages.find(m => m.title.includes('auto launch failed')), unchanged: true }));
+
+    // Run the unchanged guidance explicitly, offline against a local dependency.
+    const npmCli = process.env.npm_execpath ?? path.join(path.dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js');
+    const childEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^npm_config_/iu.test(key)));
+    const env = { ...childEnv, PATH: [path.dirname(process.execPath), childEnv.PATH].join(path.delimiter), npm_config_cache: path.join(h.r, 'npm-cache'), npm_config_offline: 'true', npm_config_audit: 'false', npm_config_fund: 'false', npm_config_userconfig: path.join(h.r, 'empty-npmrc'), npm_config_globalconfig: path.join(h.r, 'empty-global-npmrc') };
+    execFileSync(process.execPath, [npmCli, 'ci'], { cwd: h.r, env });
+    execFileSync(process.execPath, [npmCli, 'run', 'build'], { cwd: h.r, env });
+    // Repair alone never re-arms a launch; an explicit human instruction does.
+    await h.tick(); expect(h.metas()).toEqual([]);
+    await h.note('human', { summary: 'retry after repair', body: 'Dependencies and build repaired; launch executor again.' });
+    await h.tick(); await until(() => h.metas().length === 1); h.collect();
+    expect(h.metas()[0]!.cwd).toBe(h.r);
+    expect(reports).toHaveLength(1); // past notification is historical, no active warning
+    const after = await hubRead(h.server.url, h.task.task_id);
+    expect(after.status).toBe('implementing');
+    expect(after.versions.filter(r => r.payload.launch !== undefined)).toHaveLength(1);
+    const view = await (await fetch(new URL('/state', h.server.url))).json() as { tasks: StateTask[] };
+    expect(view.tasks.find(t => t.task_id === h.task.task_id)).toMatchObject({ waiting_for: 'agent:executor', needs_attention: false });
+    h.release(); await until(() => !!h.metas()[0]!.ended_at);
+  }, 30_000);
+
   it.skipIf(WINDOWS)('captures OpenCode fresh JSONL, resumes its exact session and publishes both rounds through Hub',async()=>{
     const h=await realHarness(String.raw`
       const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
@@ -169,7 +270,7 @@ describe('headless real Hub, marker, supervisor and process protocol',()=>{
       setTimeout(async()=>{
         process.stdout.write(frame.slice(20));
         console.log(JSON.stringify({type:'text',timestamp:Date.now(),sessionID:id,part:{text:memory}}));
-        const {hubPublish}=await import(${JSON.stringify(path.resolve('dist/hub/hub-client.js'))});
+        const {hubPublish}=await import(${JSON.stringify(path.resolve('dist/core/hub-client.js'))});
         await hubPublish(process.env.TUT_HUB_URL,{task_id:process.env.TUT_FIXTURE_TASK,role:'executor',content_type:'code_changes',payload:{summary:'fixture delivery',body:'fixture protocol evidence'}});
       },30);
     `,'detached',{},false,{flow:'solo',agent:'opencode',args:['--model','fixture/model','--auto']});
@@ -233,8 +334,8 @@ describe('headless real Hub, marker, supervisor and process protocol',()=>{
   },WINDOWS?nativeFixtureTimeoutMs:5000);
   it('notifier close leaves a detached run alive; cold baseline observes without replay',async()=>{
     const h=await realHarness(HELD_AGENT);await h.tick();await until(()=>h.metas().length===1);h.collect();await h.notifier.close();expect(probe(h.metas()[0]!.pid)).toBe(true);
-    const coldMessages:unknown[]=[];const restored=new HeadlessRuntime(h.r,{start:builtControl.startRun,send:async msg=>{coldMessages.push(msg);},log:()=>{},read:async()=>[]});restored.restore();expect(restored.busy(h.task.task_id)).toBe(true);h.release();await until(()=>!!h.metas()[0]!.ended_at);await restored.observe();expect(restored.busy(h.task.task_id)).toBe(false);
-    const cold=new HeadlessRuntime(h.r,{send:async msg=>{coldMessages.push(msg);},log:()=>{},read:async()=>[]});cold.restore();await cold.observe();expect(cold.busy(h.task.task_id)).toBe(false);
+    const coldMessages:unknown[]=[];const restored=new HeadlessRuntime(h.r,{start:builtControl.startRun,send:async msg=>{coldMessages.push(msg);},log:()=>{},read:async()=>[],verifyWorkflow:async()=>{}});restored.restore();expect(restored.busy(h.task.task_id)).toBe(true);h.release();await until(()=>!!h.metas()[0]!.ended_at);await restored.observe();expect(restored.busy(h.task.task_id)).toBe(false);
+    const cold=new HeadlessRuntime(h.r,{send:async msg=>{coldMessages.push(msg);},log:()=>{},read:async()=>[],verifyWorkflow:async()=>{}});cold.restore();await cold.observe();expect(cold.busy(h.task.task_id)).toBe(false);
   },WINDOWS?nativeFixtureTimeoutMs:5000);
   it('reports actual spawn failure (broken interpreter) with attempt identity, once',async()=>{
     const h=await realHarness('');writeFileSync(h.agent,'#!/nonexistent/tut-e2-interpreter\n');chmodSync(h.agent,0o700);
@@ -365,8 +466,8 @@ describe('headless decision seams',()=>{
   it('cold restart blocks an unresolved startup intent and does not retry a known spawn failure',async()=>{
     const r=root(),store=new RunStore(r);const intent={task_id:'t',cwd:r,headless:{schema:1 as const,role:'executor',attempt_id:'12345678-1234-1234-1234-123456789abc',base_version:0,trigger_version:0,route:{agent:'codex',args:[]},route_source:'task-cast',session_reason:'fresh'}};
     const pending=store.create();await store.writeStartIntent(pending,{...intent,startup:'pending'});
-    const messages:unknown[]=[],logs:string[]=[];const runtime=new HeadlessRuntime(r,{send:async m=>{messages.push(m);},log:l=>logs.push(l),read:async()=>[]});runtime.restore();expect(runtime.busy('t')).toBe(true);await runtime.observe();await runtime.observe();expect(messages).toEqual([]);expect(logs.filter(l=>l.includes('reason=run-unconfirmed'))).toHaveLength(1);
-    const r2=root(),s2=new RunStore(r2),failed=s2.create();await s2.writeStartIntent(failed,{...intent,cwd:r2,startup:'failed'});const cold=new HeadlessRuntime(r2,{send:async()=>{},log:()=>{},read:async()=>[]});cold.restore();expect(cold.busy('t')).toBe(false);
+    const messages:unknown[]=[],logs:string[]=[];const runtime=new HeadlessRuntime(r,{send:async m=>{messages.push(m);},log:l=>logs.push(l),read:async()=>[],verifyWorkflow:async()=>{}});runtime.restore();expect(runtime.busy('t')).toBe(true);await runtime.observe();await runtime.observe();expect(messages).toEqual([]);expect(logs.filter(l=>l.includes('reason=run-unconfirmed'))).toHaveLength(1);
+    const r2=root(),s2=new RunStore(r2),failed=s2.create();await s2.writeStartIntent(failed,{...intent,cwd:r2,startup:'failed'});const cold=new HeadlessRuntime(r2,{send:async()=>{},log:()=>{},read:async()=>[],verifyWorkflow:async()=>{}});cold.restore();expect(cold.busy('t')).toBe(false);
   },WINDOWS?nativeFixtureTimeoutMs:5000);
   it.each([{flow_mode:'manual',auto:{launch_roles:['executor']}},{flow_mode:'auto',auto:{launch_roles:[]}}])('keeps manual/whitelist gates before marker for %j',async cfg=>{
     const h=await realHarness('');config(h.r,cfg);await h.tick();expect(h.metas()).toHaveLength(0);expect((await hubRead(h.server.url,h.task.task_id)).versions).toHaveLength(0);expect(h.forbidden).not.toHaveBeenCalled();
@@ -375,157 +476,72 @@ describe('headless decision seams',()=>{
 
 
 describe('catch-up edge recovery on the detached lane',()=>{
-  it('scopes startup and resume reservations while retaining unknown-archive recovery protection',async()=>{
-    const h=await realHarness(HELD_AGENT,'detached');
-    await h.tick();await until(()=>h.metas().length===1);h.collect();
-    await until(()=>log(h.runtime.store,h.metas()[0]!.run_id).includes('ready'));
-    await h.note('executor');h.release();await until(()=>h.metas().every(m=>!!m.ended_at));
-    const records=(await hubRead(h.server.url,h.task.task_id)).versions;
-    const meta=h.metas()[0]!,store=h.runtime.store;
-    const fresh=()=>launchBlocked(records,'executor',undefined,'direct',h.runtime.recoverableLaunches(h.task.task_id,records)).blocked===false;
-    const ownership=()=>({...meta.headless!,attempt_id:randomUUID(),base_version:0,trigger_version:0});
-    const foreign=store.create();
-    await store.writeStartIntent(foreign,{task_id:'unrelated-task',headless:ownership(),cwd:h.r,startup:'pending'});
-    expect(fresh()).toBe(true);
-    const related=store.create();
-    const relatedIntent={task_id:h.task.task_id,headless:ownership(),cwd:h.r,startup:'pending' as const};
-    await store.writeStartIntent(related,relatedIntent);
-    expect(fresh()).toBe(false);
-    await store.writeStartIntent(related,{...relatedIntent,startup:'failed'});
-    expect(fresh()).toBe(true);
-    const resume=store.create();
-    const resumeIntent={schema:1 as const,from_run_id:meta.run_id,agent:'codex',session_id:'fixture-session',cwd:h.r,startup:'pending' as const};
-    await store.writeResumeIntent(resume,resumeIntent);
-    expect(fresh()).toBe(false);
-    await store.writeResumeIntent(resume,{...resumeIntent,startup:'failed'});
-    expect(fresh()).toBe(true);
-    const foreignSource=await builtControl.startRun(store,[process.execPath,'-e','process.exit(0)'],h.r,'unrelated-task');
-    runs.push({store,id:foreignSource});await until(()=>complete(store.read(foreignSource)));
-    const foreignResume=store.create();
-    await store.writeResumeIntent(foreignResume,{...resumeIntent,from_run_id:foreignSource});
-    expect(fresh()).toBe(true);
-    const unknownSource=store.create(),unknownResume=store.create();
-    await store.writeStartIntent(unknownSource,{...relatedIntent,startup:'failed'});
-    await store.writeResumeIntent(unknownResume,{...resumeIntent,from_run_id:unknownSource});
-    expect(fresh()).toBe(false);
-    await store.writeResumeIntent(unknownResume,{...resumeIntent,from_run_id:unknownSource,startup:'failed'});
-    expect(fresh()).toBe(true);
-    const unknown=store.create();
-    expect(fresh()).toBe(false);
-    expect(store.list()).toContain(unknown);
-    expect(store.readStartIntent(related).startup).toBe('failed');
-    expect(store.readResumeIntent(resume).startup).toBe('failed');
-  },WINDOWS?nativeFixtureTimeoutMs:15000);
-
-  it.each(['full','direct'] as const)('%s reviewer recovers once alongside a confirmed failed startup archive',async flow=>{
-    const h=await realHarness(HELD_AGENT,'detached',{},false,{flow});
-    if(flow==='full') await hubPublish(h.server.url,{task_id:h.task.task_id,role:'architect',content_type:'design',payload:{summary:'fixture design',body:'fixture design'}});
-    await hubPublish(h.server.url,{task_id:h.task.task_id,role:'executor',content_type:'code_changes',payload:{summary:'fixture delivery',body:'fixture delivery'}});
-    await h.tick();await until(()=>h.metas().length===1);h.collect();
-    await until(()=>log(h.runtime.store,h.metas()[0]!.run_id).includes('ready'));
-    await h.note('reviewer');h.release();await until(()=>h.metas().every(m=>!!m.ended_at));
-    const records=(await hubRead(h.server.url,h.task.task_id)).versions;
-    const before=launchBlocked(records,'reviewer',undefined,flow,h.runtime.recoverableLaunches(h.task.task_id,records));
-    expect(before.blocked).toBe(false);
-    const owned=h.metas()[0]!.headless!;
-    let failedId:string|undefined;
-    try {
-      await builtControl.startRun(h.runtime.store,[path.join(h.r,'missing-executable')],h.r,'unrelated-failed-task',{
-        headless:{...owned,attempt_id:randomUUID(),base_version:0,trigger_version:0},
-      });
-      throw new Error('missing executable unexpectedly started');
-    } catch(error) {
-      expect(error).toMatchObject({uncertain:false});
-      failedId=(error as {runId:string}).runId;
-    }
-    const failed=h.runtime.store.readStartIntent(failedId!);
-    expect(failed).toMatchObject({task_id:'unrelated-failed-task',startup:'failed'});
-    expect(launchBlocked(records,'reviewer',undefined,flow,h.runtime.recoverableLaunches(h.task.task_id,records))).toEqual(before);
-    for(let i=0;i<4&&h.metas().length<2;i++) await h.tick();
-    await until(()=>h.metas().length===2);h.collect();await until(()=>h.metas().every(m=>!!m.ended_at));
-    expect(h.metas()[1]!.headless!.role).toBe('reviewer');
-    await h.tick();await h.tick();await h.tick();
-    expect(h.metas()).toHaveLength(2);
-    const final=(await hubRead(h.server.url,h.task.task_id)).versions;
-    expect(final.filter(r=>r.payload.launch)).toHaveLength(2);
-    expect(h.runtime.store.readStartIntent(failedId!)).toEqual(failed);
-    expect(h.runtime.store.list()).toContain(failedId);
+  it('reads and deduplicates a historical recovery marker without producing another run',async()=>{
+    const h=await realHarness('process.exit(0)','detached');
+    await h.note('human',{launch:{role:'executor',base_version:0,via:'auto',launch_mode:'headless',attempt_id:randomUUID()}});
+    await h.note('executor');
+    await h.note('human',{launch:{role:'executor',base_version:2,via:'auto',launch_mode:'headless',attempt_id:randomUUID(),recovery_of_version:1}});
+    await h.note('executor');
+    for(let i=0;i<6;i++) await h.tick();
+    const read=await hubRead(h.server.url,h.task.task_id);
+    expect(read.status).toBe('implementing');
+    expect(read.versions[2]!.payload.launch).toMatchObject({recovery_of_version:1});
+    expect(headlessGeneration(read.versions,'executor',0,'direct')).toMatchObject({blocked:true,marker:3});
+    expect(h.metas()).toEqual([]);
+    expect(read.versions).toHaveLength(4);
     expect(h.forbidden).not.toHaveBeenCalled();
-  },WINDOWS?nativeFixtureTimeoutMs:15000);
+  },WINDOWS?nativeFixtureTimeoutMs:5000);
 
-  it('withholds notes-only recovery on uncertain, failed, stopped, delivered or mismatched evidence',async()=>{
-    const h=await realHarness(HELD_AGENT,'detached');
-    await h.tick();await until(()=>h.metas().length===1);h.collect();
-    await until(()=>log(h.runtime.store,h.metas()[0]!.run_id).includes('ready'));
-    await h.note('executor');h.release();await until(()=>h.metas().every(m=>!!m.ended_at));
-    const records=(await hubRead(h.server.url,h.task.task_id)).versions;
-    const meta=h.metas()[0]!;
-    const inventory=vi.spyOn(h.runtime.store,'readManyMetas');
-    const evidence=(m:RunMeta)=>inventory.mockReturnValue([{kind:'meta',id:m.run_id,meta:m}]);
-    try {
-      evidence(meta);
-      expect([...h.runtime.recoverableLaunches(h.task.task_id,records)]).toEqual([1]);
-      for(const changed of [
-        {...meta,ended_at:undefined}, {...meta,exit_code:1}, {...meta,exit_signal:'SIGTERM'},
-        {...meta,stop_request:{}}, {...meta,input_delivery:{status:'pending'}},
-        {...meta,task_id:'another-task'}, {...meta,headless:{...meta.headless,role:'reviewer'}},
-        {...meta,headless:{...meta.headless,base_version:99}},
-        {...meta,headless:{...meta.headless,attempt_id:'other-attempt'}},
-      ] as RunMeta[]) {
-        evidence(changed);
-        expect([...h.runtime.recoverableLaunches(h.task.task_id,records)]).toEqual([]);
-      }
-      inventory.mockReturnValue([{kind:'error',id:meta.run_id,error:new Error('unreadable metadata'),origin:'file'}]);
-      expect([...h.runtime.recoverableLaunches(h.task.task_id,records)]).toEqual([]);
-      inventory.mockReturnValue([{kind:'meta',id:meta.run_id,meta},{kind:'meta',id:'duplicate',meta:{...meta,run_id:'duplicate'}}]);
-      expect([...h.runtime.recoverableLaunches(h.task.task_id,records)]).toEqual([]);
-      evidence(meta);
-      const delivery={...record(records.length+1,'code_changes','executor'),task_id:h.task.task_id};
-      expect([...h.runtime.recoverableLaunches(h.task.task_id,[...records,delivery])]).toEqual([]);
-      for(const patch of [{ack:true},{launch:{}},{summary:'other role'}]) {
-        const changed=records.map(r=>r.role==='executor'?{...r,...(patch.summary?{role:'reviewer'}:{}),payload:{...r.payload,...patch}}:r);
-        expect([...h.runtime.recoverableLaunches(h.task.task_id,changed)]).toEqual([]);
-      }
-      const late=records.map(r=>r.role==='executor'?{...r,timestamp:new Date(Date.parse(meta.ended_at!)+1000).toISOString()}:r);
-      expect([...h.runtime.recoverableLaunches(h.task.task_id,late)]).toEqual([]);
-    } finally { inventory.mockRestore(); }
-  },WINDOWS?nativeFixtureTimeoutMs:15000);
-
-  it.each(['executor','reviewer'])('recovers an exited %s marker after notes-only progress without a new instruction',async role=>{
-    const h=await realHarness(HELD_AGENT,'detached');
+  it.each(['executor','reviewer','architect'] as const)('leaves a notes-only %s stopped through polls, catch-up, startup and restart',async role=>{
+    const flow=role==='architect'?'full':'direct';
+    const h=await realHarness(HELD_AGENT,'detached',{},false,{flow});
     if(role==='reviewer') await hubPublish(h.server.url,{task_id:h.task.task_id,role:'executor',content_type:'code_changes',payload:{summary:'fixture delivery',body:'fixture delivery'}});
     await h.tick();await until(()=>h.metas().length===1);h.collect();
     await until(()=>log(h.runtime.store,h.metas()[0]!.run_id).includes('ready'));
-    await h.note(role);
-    await h.tick();await h.tick();
-    expect(h.metas()).toHaveLength(1); // A progress note cannot duplicate a live run.
-    const secondRelease=path.join(h.r,'recovery-release');
-    vi.stubEnv('TUT_FIXTURE_RELEASE',secondRelease);
-    h.release();await until(()=>h.metas().every(m=>!!m.ended_at));
-    const before=(await hubRead(h.server.url,h.task.task_id)).versions;
-    const originalMarker=before.find(r=>r.payload.launch)!;
-    expect(launchBlocked(before,role,undefined,'direct',h.runtime.recoverableLaunches(h.task.task_id,before)))
-      .toEqual({blocked:false,recoveryVersion:originalMarker.version});
-    for(let i=0;i<4&&h.metas().length<2;i++) await h.tick();
-    await until(()=>h.metas().length===2);h.collect();
-    await until(()=>log(h.runtime.store,h.metas()[1]!.run_id).includes('ready'));
-    await h.note(role); // Even another notes-only yield cannot retry the recovery itself.
-    writeFileSync(secondRelease,'');
-    await until(()=>h.metas().every(m=>!!m.ended_at));
-    expect(h.metas()[1]!.headless!.role).toBe(role);
-    const records=(await hubRead(h.server.url,h.task.task_id)).versions;
-    expect(records.filter(r=>(r.payload.launch as {role?:string}|undefined)?.role===role)).toHaveLength(2);
-    expect(records.filter(r=>r.payload.launch).at(-1)!.payload.launch).toMatchObject({recovery_of_version:originalMarker.version});
-    const cold=new HeadlessRuntime(h.r,{read:async()=>records,log:()=>{},send:async()=>{}});
-    expect(launchBlocked(records,role,undefined,'direct',cold.recoverableLaunches(h.task.task_id,records)).blocked).toBe(true);
-    // A second successful exit without delivery must not cause a restart loop.
-    await h.note(role);await h.tick();await h.tick();await h.tick();await h.tick();
-    expect(h.metas()).toHaveLength(2);
-    await h.note();await h.tick(); // A new human instruction re-arms the turn normally.
-    await until(()=>h.metas().length===3);h.collect();
-    await until(()=>h.metas().every(m=>!!m.ended_at));
-    const rearmed=(await hubRead(h.server.url,h.task.task_id)).versions.filter(r=>r.payload.launch).at(-1)!;
-    expect((rearmed.payload.launch as {recovery_of_version?:number}).recovery_of_version).toBeUndefined();
+    await h.note(role);await h.tick();await h.tick();
+    expect(h.metas()).toHaveLength(1);
+    h.release();await until(()=>h.metas().every(m=>complete(m)));
+    for(let i=0;i<6;i++) await h.tick();
+    const original=h.metas()[0]!;
+    const before=await hubRead(h.server.url,h.task.task_id);
+    const marker=before.versions.find(r=>r.payload.launch)!;
+    expect(launchBlocked(before.versions,role,undefined,flow)).toEqual({blocked:true,noteVersion:marker.version});
+    expect(h.metas()).toHaveLength(1);
+    const notices=()=>h.messages.filter(m=>m.title.includes('yielded without delivery'));
+    expect(notices()).toHaveLength(1);
+    expect(notices()[0]!.body).toContain(`run_id=${original.run_id}`);
+    expect(notices()[0]!.body).toContain(`role=${role}`);
+    expect(notices()[0]!.body).toContain(`task_id=${h.task.task_id}`);
+    expect(notices()[0]!.body).toContain('task context');
+    const stderr=vi.spyOn(process.stderr,'write').mockImplementation(()=>true);
+    try {
+      expect(await runStartNextHeadless({hubUrl:h.server.url,rigRoot:h.r,task:{...h.task,flow,version:before.versions.length},role,force:false})).toBe(1);
+      expect(stderr.mock.calls.some(([line])=>String(line).includes('ALREADY_LAUNCHED'))).toBe(true);
+    } finally { stderr.mockRestore(); }
+    await h.notifier.close();
+    config(h.r,{flow_mode:'auto',launch_mode:'detached',launch:{catchup:'on'},auto:{launch_roles:['architect','executor','reviewer']}});
+    const cold=new HeadlessRuntime(h.r,{start:builtControl.startRun,stop:builtControl.stopRun,
+      read:async id=>(await hubRead(h.server.url,id)).versions,log:l=>h.logs.push(l),send:async m=>{h.messages.push(m);}});
+    const notifier=new Notifier({url:h.server.url,eventPort:1,interval:1,stallTimeoutMin:0},{headlessRuntime:cold,
+      channelsFor:()=>[{name:'recording',send:async m=>{h.messages.push(m);}}],log:l=>h.logs.push(l),
+      listAnchorPanes:h.forbidden,listPanes:h.forbidden,launch:h.forbidden,cleanupPanes:h.forbidden,
+      remediator:{remediate:h.forbidden},relayHostStatus:async()=>{}});
+    notifiers.push(notifier);
+    for(let i=0;i<6;i++) await notifier.requestCompare();
+    expect(h.logs.some(l=>l.includes('catchup-decision:')&&l.includes('already launched'))).toBe(true);
+    expect(cold.runs()).toHaveLength(1);
+    expect(notices()).toHaveLength(1);
+    expect((await hubRead(h.server.url,h.task.task_id)).versions).toEqual(before.versions);
+    // A newly observed human instruction still explicitly wakes this round once.
+    await h.note();
+    for(let i=0;i<4;i++) await notifier.requestCompare();
+    await until(()=>cold.runs().length===2);
+    await until(()=>cold.runs().every(m=>complete(m)));
+    for(let i=0;i<4;i++) await notifier.requestCompare();
+    expect(cold.runs()).toHaveLength(2);
+    const markers=(await hubRead(h.server.url,h.task.task_id)).versions.filter(r=>r.payload.launch);
+    expect(markers).toHaveLength(2);
+    expect(markers.every(r=>(r.payload.launch as {recovery_of_version?:number}).recovery_of_version===undefined)).toBe(true);
     expect(h.forbidden).not.toHaveBeenCalled();
   },WINDOWS?nativeFixtureTimeoutMs:15000);
 
@@ -600,7 +616,7 @@ describe('catch-up edge recovery on the detached lane',()=>{
     const markers=(await hubRead(h.server.url,h.task.task_id)).versions.filter(r=>r.payload.launch);
     expect(markers).toHaveLength(3);
     expect(h.metas()[2]!.headless).toMatchObject({role:'executor'});
-    expect(h.logs.some(l=>l.includes('action=launch (catch-up)'))).toBe(true);
+    expect(h.logs.some(l=>l.includes('action=launch'))).toBe(true);
     await until(()=>h.metas().every(m=>!!m.ended_at));
     expect(h.forbidden).not.toHaveBeenCalled();
   },WINDOWS?nativeFixtureTimeoutMs:20000);
@@ -692,7 +708,7 @@ describe('catch-up edge recovery on the detached lane',()=>{
     await h.tick(); // quiet poll 2 → the catch-up fires for the NEW round
     await until(()=>h.metas().length===2,WINDOWS?90_000:15_000);h.collect();
     expect(h.metas()[1]!.headless).toMatchObject({role:'executor'});
-    expect(h.logs.some(l=>l.includes('action=launch (catch-up)'))).toBe(true);
+    expect(h.logs.some(l=>l.includes('action=launch'))).toBe(true);
     expect(h.logs.some(l=>l.includes('catch-up withheld'))).toBe(false);
     expect((await hubRead(h.server.url,h.task.task_id)).versions.filter(r=>r.payload.launch)).toHaveLength(2);
     await h.tick();await h.tick(); // exactly once — no repeat
@@ -788,7 +804,7 @@ describe('catch-up edge recovery on the detached lane',()=>{
     const markers=(await hubRead(h.server.url,h.task.task_id)).versions.filter(r=>r.payload.launch);
     expect(markers).toHaveLength(3);
     expect(h.metas()[2]!.headless).toMatchObject({role:'executor'});
-    expect(h.logs.some(l=>l.includes('action=launch (catch-up)'))).toBe(true);
+    expect(h.logs.some(l=>l.includes('action=launch'))).toBe(true);
     await until(()=>h.metas().every(m=>!!m.ended_at));
     expect(h.forbidden).not.toHaveBeenCalled();
   },WINDOWS?nativeFixtureTimeoutMs:30000);
@@ -832,7 +848,7 @@ describe('basic shared invocation',()=>{
     });
     try {
       const input={task:{task_id:'binding-freeze',title:'binding freeze',version:0},role:'executor',records:[],hubRoot:r,hubUrl:'http://127.0.0.1:1',eventUrl:'http://127.0.0.1:2',launchCheckout:'rig' as const,...(explicit?{explicitRoute:{agent:'binding:worker-x',args:[]}}:{})};
-      const current=await buildHeadlessPlan(input),next=await buildHeadlessPlan(input);
+      const current=await buildHeadlessPlan(await withFrozenPlanTask(input)),next=await buildHeadlessPlan(await withFrozenPlanTask(input));
       expect(current.argv).toEqual([before,'before value',...(kind==='argv'?[current.prompt]:[])]);
       expect(current.invocation!.input).toEqual(kind==='stdin'?{kind:'stdin',encoding:'utf8',text:current.prompt}:{kind:'none'});
       expect(next.argv).toEqual([after,'after value',...(nextKind==='argv'?[next.prompt]:[])]);
@@ -852,11 +868,11 @@ describe('basic shared invocation',()=>{
     const task={task_id:'basic',title:'basic',version:0,cast:{executor:{agent:'binding:worker-x',args:['--flag','value']}}};
     const inherited={...process.env,PWD:'/foreign',TUT_HUB_ROOT:'/foreign'};
     const input={task,role:'executor',records:[],hubRoot:r,hubUrl:'http://127.0.0.1:1',eventUrl:'http://127.0.0.1:2',env:inherited,launchCheckout:'rig' as const};
-    const plan=await buildHeadlessPlan(input),store=new RunStore(r);
+    const plan=await buildHeadlessPlan(await withFrozenPlanTask(input)),store=new RunStore(r);
     expect(plan.profile!.capabilities).toEqual({invoke:true,resume:false,observe:false,usage:false});
     expect(decodeContract(encodeContract(plan.profile!)).key).toEqual(plan.profile!.key);
     expect(inherited.PWD).toBe('/foreign');expect(inherited.TUT_HUB_ROOT).toBe('/foreign');
-    const runtime=new HeadlessRuntime(r,{start:builtControl.startRun,stop:builtControl.stopRun,send:async()=>{},log:()=>{},read:async()=>[]});
+    const runtime=new HeadlessRuntime(r,{start:builtControl.startRun,stop:builtControl.stopRun,send:async()=>{},log:()=>{},read:async()=>[],verifyWorkflow:async()=>{}});
     const launched=await runtime.launchAndSettle(plan);expect(launched.kind).toBe('launched');if(launched.kind!=='launched')return;
     runs.push({store,id:launched.run_id});await until(()=>complete(store.read(launched.run_id)));
     const meta=store.read(launched.run_id),output=JSON.parse(log(store,launched.run_id).trim());
@@ -864,7 +880,7 @@ describe('basic shared invocation',()=>{
     expect(output.argv).toEqual(['two words','&|🙂','',...task.cast.executor.args,...(kind==='argv'?[plan.prompt]:[])]);
     if(kind==='stdin')expect(meta.input_delivery).toEqual({status:'complete',bytes:Buffer.byteLength(plan.prompt)});
     expect(meta.agent_session_id).toBeUndefined();
-    const next=await buildHeadlessPlan({...input,runs:[meta]});
+    const next=await buildHeadlessPlan(await withFrozenPlanTask({...input,runs:[meta]}));
     expect(next.ownership.resume_from_run_id).toBeUndefined();expect(next.ownership.designated_session_id).toBeUndefined();
     expect(next.ownership.session_reason).toContain('not configured');
     const before=store.list();await expect(planResume(store,meta.run_id,{instruction:'continue'})).rejects.toThrow('RESUME_UNAVAILABLE');expect(store.list()).toEqual(before);
@@ -876,7 +892,7 @@ describe('basic shared invocation',()=>{
     {input:{kind:'stdin',encoding:'utf8'}},
   ])('rejects invalid declarations before any runtime side effect',async patch=>{
     const r=root();config(r,{flow_mode:'manual',agent_bindings:{'worker-x':{...binding('/bin/unknown'),...patch}}});
-    await expect(buildHeadlessPlan({task:{task_id:'basic',title:'basic',version:0,cast:{executor:'binding:worker-x'}},role:'executor',records:[],hubRoot:r,hubUrl:'http://127.0.0.1:1',eventUrl:'http://127.0.0.1:2',launchCheckout:'rig'})).rejects.toThrow();
+    await expect(buildHeadlessPlan(await withFrozenPlanTask({task:{task_id:'basic',title:'basic',version:0,cast:{executor:'binding:worker-x'}},role:'executor',records:[],hubRoot:r,hubUrl:'http://127.0.0.1:1',eventUrl:'http://127.0.0.1:2',launchCheckout:'rig'}))).rejects.toThrow();
     expect(new RunStore(r).list()).toEqual([]);
   });
   it('rejects dropped args and oversized UTF-8 stdin before launch',async()=>{
@@ -900,7 +916,7 @@ describe('basic shared invocation',()=>{
   it.skipIf(WINDOWS)('keeps stdin runs under the existing cooperative group stop protocol',async()=>{
     const r=root(),agent=fixture(r,"process.stdin.resume();setInterval(()=>{},1000)",'worker-stop');
     config(r,{flow_mode:'manual',agent_bindings:{'worker-x':binding(agent,'stdin')}});
-    const plan=await buildHeadlessPlan({task:{task_id:'basic-stop',title:'basic',version:0,cast:{executor:'binding:worker-x'}},role:'executor',records:[],hubRoot:r,hubUrl:'http://127.0.0.1:1',eventUrl:'http://127.0.0.1:2',launchCheckout:'rig'});
+    const plan=await buildHeadlessPlan(await withFrozenPlanTask({task:{task_id:'basic-stop',title:'basic',version:0,cast:{executor:'binding:worker-x'}},role:'executor',records:[],hubRoot:r,hubUrl:'http://127.0.0.1:1',eventUrl:'http://127.0.0.1:2',launchCheckout:'rig'}));
     const store=new RunStore(r),id=await builtControl.startRun(store,plan.argv,r,plan.task_id,{profile:encodeContract(plan.profile!),input:plan.invocation!.input,headless:plan.ownership,env:plan.env});runs.push({store,id});
     const result=await stopRun(store,id);expect(result.success).toBe(true);expect(complete(store.read(id))).toBe(true);expect(probe(-store.read(id).pgid)).toBe(false);
   });
@@ -911,9 +927,9 @@ describe('basic shell-source admission',()=>{
     const r=root();config(r,{flow_mode:'manual',agent_bindings:{'worker-x':{schema_version:1,id:'worker-x',command:{executable,argv:['-c',{slot:'prompt'}]},input:{kind:'argv'}}}});
     const server=await startServer({root:path.join(r,'.context-hub'),port:0});servers.push(server);
     const created=await hubCreate(server.url,{title:'shell rejection',description:'isolated fixture',creator:'test',role:'human',flow:'direct',cast:{executor:'binding:worker-x'}});
-    const runtime=new HeadlessRuntime(r,{start:builtControl.startRun,send:async()=>{},log:()=>{},read:async()=>[]});
+    const runtime=new HeadlessRuntime(r,{start:builtControl.startRun,send:async()=>{},log:()=>{},read:async()=>[],verifyWorkflow:async()=>{}});
     await expect((async()=>{
-      const plan=await buildHeadlessPlan({task:{task_id:created.task_id,title:'shell rejection',version:0,cast:{executor:'binding:worker-x'}},role:'executor',records:[],hubRoot:r,hubUrl:server.url,eventUrl:'http://127.0.0.1:2',launchCheckout:'rig'});
+      const plan=await buildHeadlessPlan(await withFrozenPlanTask({task:{task_id:created.task_id,title:'shell rejection',version:0,cast:{executor:'binding:worker-x'}},role:'executor',records:[],hubRoot:r,hubUrl:server.url,eventUrl:'http://127.0.0.1:2',launchCheckout:'rig'}));
       await runtime.mark(plan);await runtime.launchAndSettle(plan);
     })()).rejects.toThrow('BINDING_SHELL_UNSUPPORTED');
     expect((await hubRead(server.url,created.task_id)).versions).toEqual([]);
@@ -926,23 +942,23 @@ it.skipIf(WINDOWS)('revalidates automatic POSIX continuity under admission using
   const r=root(),agent=fixture(r,'','pi'),base=path.join(r,'sessions');config(r,{flow_mode:'manual'});
   const task={task_id:'pi-chain',title:'chain',version:0,cast:{executor:{agent,args:[]}}};
   const input={task,role:'executor',records:[],hubRoot:r,hubUrl:'http://127.0.0.1:1',eventUrl:'http://127.0.0.1:2',env:{...process.env,PI_CODING_AGENT_SESSION_DIR:base},launchCheckout:'rig' as const};
-  const fresh=await buildHeadlessPlan(input),store=new RunStore(r),source=store.create(),sid=fresh.ownership.designated_session_id!;
+  const fresh=await buildHeadlessPlan(await withFrozenPlanTask(input)),store=new RunStore(r),source=store.create(),sid=fresh.ownership.designated_session_id!;
   await store.initialize(source,{run_id:source,task_id:task.task_id,pid:2147483000,pgid:2147483000,supervisor_pid:2147482999,argv:fresh.argv,cwd:r,
     started_at:'2026-01-01T00:00:00.000Z',ended_at:'2026-01-01T00:01:00.000Z',status:'exited',exit_code:0,headless:fresh.ownership});
   const directory=piSessionDirFor(r,base);mkdirSync(directory,{recursive:true});const file=path.join(directory,'one.jsonl');
   writeFileSync(file,JSON.stringify({type:'session',id:sid,cwd:r})+'\n');
-  const plan=await buildHeadlessPlan({...input,runs:[store.read(source)]});
+  const plan=await buildHeadlessPlan(await withFrozenPlanTask({...input,runs:[store.read(source)]}));
   expect(plan.sessionRef?.session_id).toBe(sid);
   const before=readFileSync(path.join(store.directory(source),'meta.json'));
   const agents=path.join(r,'.context-hub','agents');mkdirSync(agents,{recursive:true});writeFileSync(path.join(agents,'pi.json'),'{broken');
   vi.stubEnv('PI_CODING_AGENT_SESSION_DIR',path.join(r,'changed'));
   const start=vi.fn(async()=> 'fixture-run');
-  const runtime=new HeadlessRuntime(r,{start,send:async()=>{},log:()=>{},read:async()=>[]});
+  const runtime=new HeadlessRuntime(r,{start,send:async()=>{},log:()=>{},read:async()=>[],verifyWorkflow:async()=>{}});
   expect(await runtime.launchAndSettle(plan)).toEqual({kind:'launched',run_id:'fixture-run'});expect(start).toHaveBeenCalledTimes(1);
   writeFileSync(file,JSON.stringify({type:'session',id:sid,cwd:'/other'})+'\n');
   expect(await runtime.launchAndSettle(plan)).toMatchObject({kind:'skipped',reason:expect.stringContaining('native session changed')});
   expect(start).toHaveBeenCalledTimes(1);expect(store.list()).toEqual([source]);expect(readFileSync(path.join(store.directory(source),'meta.json'))).toEqual(before);
-  await expect(buildHeadlessPlan({...input,runs:[store.read(source)]})).rejects.toThrow();
+  await expect(buildHeadlessPlan(await withFrozenPlanTask({...input,runs:[store.read(source)]}))).rejects.toThrow();
   writeFileSync(file,JSON.stringify({type:'session',id:sid,cwd:r})+'\n');
   await store.updateMeta(source,m=>({...m,task_id:'other-task'}));
   expect(await runtime.launchAndSettle(plan)).toMatchObject({kind:'skipped',reason:expect.stringContaining('source task/role/route/checkout changed')});
@@ -955,16 +971,16 @@ it.skipIf(WINDOWS)('reserves automatic observed sessions in pending intent and m
   const r=root(),agent=fixture(r,'setInterval(()=>{},1000);','codex');config(r,{flow_mode:'manual'});
   const task={task_id:'observed-chain',title:'chain',version:0,cast:{executor:{agent,args:[]}}};
   const input={task,role:'executor',records:[],hubRoot:r,hubUrl:'http://127.0.0.1:1',eventUrl:'http://127.0.0.1:2',launchCheckout:'rig' as const};
-  const fresh=await buildHeadlessPlan(input),store=new RunStore(r),source=store.create(),sid='thread-reserved';
+  const fresh=await buildHeadlessPlan(await withFrozenPlanTask(input)),store=new RunStore(r),source=store.create(),sid='thread-reserved';
   const meta:RunMeta={run_id:source,task_id:task.task_id,pid:2147483000,pgid:2147483000,supervisor_pid:2147482999,argv:fresh.argv,cwd:r,
     started_at:'2026-01-01T00:00:00.000Z',ended_at:'2026-01-01T00:01:00.000Z',status:'exited',exit_code:0,headless:fresh.ownership,agent_session_id:sid};
   await store.initialize(source,meta);
-  const plan=await buildHeadlessPlan({...input,runs:[store.read(source)]});
+  const plan=await buildHeadlessPlan(await withFrozenPlanTask({...input,runs:[store.read(source)]}));
   expect(plan.ownership.session_identity).toEqual({agent:'codex',session_id:sid});
   const pending=store.create();await store.writeStartIntent(pending,{task_id:task.task_id,cwd:r,headless:plan.ownership,startup:'pending'});
   expect(sessionOccupants(store,{agent:'another-alias',session_id:sid})).toMatchObject([{run_id:pending,via:'intent'}]);
   await store.writeStartIntent(pending,{task_id:task.task_id,cwd:r,headless:plan.ownership,startup:'failed'});
-  const runtime=new HeadlessRuntime(r,{start:builtControl.startRun,send:async()=>{},log:()=>{},read:async()=>[]});
+  const runtime=new HeadlessRuntime(r,{start:builtControl.startRun,send:async()=>{},log:()=>{},read:async()=>[],verifyWorkflow:async()=>{}});
   const launched=await runtime.launchAndSettle(plan);expect(launched.kind).toBe('launched');if(launched.kind!=='launched')throw Error('not launched');
   runs.push({store,id:launched.run_id});
   const live=store.read(launched.run_id);
@@ -980,7 +996,7 @@ describe.skipIf(WINDOWS)('automatic continuity source contract admission',()=>{
     const r=root(),agent=fixture(r,'','codex');config(r,{flow_mode:'manual'});
     const task={task_id:'source-contract',title:'source contract',version:0,cast:{executor:{agent,args:[]}}};
     const input={task,role:'executor',records:[],hubRoot:r,hubUrl:'http://127.0.0.1:1',eventUrl:'http://127.0.0.1:2',launchCheckout:'rig' as const};
-    const fresh=await buildHeadlessPlan(input),store=new RunStore(r),source=store.create();
+    const fresh=await buildHeadlessPlan(await withFrozenPlanTask(input)),store=new RunStore(r),source=store.create();
     const native=JSON.parse(fresh.ownership.contract!).profile;
     const token=(profile:unknown)=>{
       const selected=api.resolveContract({agent},{values:[profile],diagnostics:[],overridden:['codex']},'posix');
@@ -993,7 +1009,7 @@ describe.skipIf(WINDOWS)('automatic continuity source contract admission',()=>{
       started_at:'2026-01-01T00:00:00.000Z',ended_at:'2026-01-01T00:01:00.000Z',status:'exited',exit_code:0,headless:fresh.ownership,agent_session_id:'thread-source-contract'};
     await store.initialize(source,original);
     const start=vi.fn(async()=> 'fixture-run');
-    const runtime=new HeadlessRuntime(r,{start,send:async()=>{},log:()=>{},read:async()=>[]});
+    const runtime=new HeadlessRuntime(r,{start,send:async()=>{},log:()=>{},read:async()=>[],verifyWorkflow:async()=>{}});
     const mark=vi.spyOn(runtime,'mark').mockResolvedValue(undefined);
     return {api,r,agent,input,fresh,store,source,native,token,captureToken,original,start,runtime,mark};
   }
@@ -1008,7 +1024,7 @@ describe.skipIf(WINDOWS)('automatic continuity source contract admission',()=>{
       contract=h.api.encodeContract(selected.handle);
     }
     await h.store.updateMeta(h.source,m=>({...m,headless:{...m.headless!,contract}}));
-    const plan=await buildHeadlessPlan({...h.input,runs:[h.store.read(h.source)]});
+    const plan=await buildHeadlessPlan(await withFrozenPlanTask({...h.input,runs:[h.store.read(h.source)]}));
     expect(plan.ownership.session_reason).toBe('fresh: native resume not configured');
     expect(plan.sessionRef).toBeUndefined();expect(plan.sourceRun).toBeUndefined();
     expect(plan.ownership.resume_from_run_id).toBeUndefined();expect(plan.ownership.session_identity).toBeUndefined();
@@ -1030,7 +1046,7 @@ describe.skipIf(WINDOWS)('automatic continuity source contract admission',()=>{
       writeFileSync(path.join(directory,'codex.json'),JSON.stringify(JSON.parse(h.captureToken).profile));
     }
     const launch=async()=>{
-      const plan=await buildHeadlessPlan({...h.input,runs:[h.store.read(h.source)]});
+      const plan=await buildHeadlessPlan(await withFrozenPlanTask({...h.input,runs:[h.store.read(h.source)]}));
       await h.runtime.mark(plan);return h.runtime.launchAndSettle(plan);
     };
     await expect(launch()).rejects.toThrow(kind.startsWith('authority-changed')?'SESSION_IDENTITY_CONFLICT':'CONTRACT_INVALID');
@@ -1039,7 +1055,7 @@ describe.skipIf(WINDOWS)('automatic continuity source contract admission',()=>{
   it.each(['corrupt','capture-only','valid-revision','top-level','legacy-added'] as const)('refuses %s source snapshot drift after planning under admission',async kind=>{
     const h=await setup();
     if(kind==='legacy-added')await h.store.updateMeta(h.source,m=>{const {contract:_,...headless}=m.headless!;return {...m,headless};});
-    const plan=await buildHeadlessPlan({...h.input,runs:[h.store.read(h.source)]});
+    const plan=await buildHeadlessPlan(await withFrozenPlanTask({...h.input,runs:[h.store.read(h.source)]}));
     expect(plan.sessionRef?.session_id).toBe(h.original.agent_session_id);
     const changed=structuredClone(h.native);changed.revision+='-changed';
     await h.store.updateMeta(h.source,m=>({...m,...(kind==='top-level'?{contract:h.fresh.ownership.contract!}:{headless:{...m.headless!,contract:

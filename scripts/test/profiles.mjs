@@ -2,7 +2,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 
 export const layers = ['core', 'lanes', 'integration', 'power', 'measure'];
 export const manifest = JSON.parse(readFileSync(new URL('../../test/suites.json', import.meta.url), 'utf8'));
-export const nativeBudgetFiles = new Set(manifest.suites.filter(suite => suite.budgetClass === 'native-process').map(suite => suite.path));
+export const nativeBudgetFiles = new Set([...manifest.suites, ...(manifest.additionalSuites ?? [])].filter(suite => suite.budgetClass === 'native-process').map(suite => suite.path));
 export const nodeExtras = [
   'scripts/usage-audit/test/audit.test.mjs',
   'scripts/usage-audit/test/windows.test.mjs',

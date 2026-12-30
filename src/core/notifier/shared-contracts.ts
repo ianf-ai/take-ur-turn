@@ -27,6 +27,9 @@ export interface NotifyOptions {
  *  is optional so an older hub without it —
  *  or a test fixture — still type-checks; the merge log below simply no-ops. */
 export interface StateTask {
+  workflow_snapshot?: import("../../protocol/workflow.js").WorkflowSnapshot;
+  workflow_digest?: string;
+  state_properties?: import("../../protocol/workflow.js").StateProperties;
   task_id: string;
   title: string;
   status: string;
@@ -58,6 +61,7 @@ export interface StateAuto {
 }
 
 export interface StateResponse {
+  workflow_protocol_version?: unknown;
   flow_mode: string;
   tasks: StateTask[];
   /** Hub completeness evidence; absent/true cannot authorize completion consumption. */
@@ -67,6 +71,8 @@ export interface StateResponse {
    *  healthy); present only when non-empty on a corruption-aware hub. Older hubs/fixtures
    * without the key behave as "no degraded ids". */
   degraded?: string[];
+  /** Startup failures covered by a migration summary rather than individual alerts. */
+  migration_degraded?: string[];
   /** Permanent manifest IDs; current disappearance evidence is carried separately. */
   pruned?: string[];
   /** Latest audit event per task; IDs distinguish a new prune after restoration. */
@@ -82,6 +88,18 @@ export interface HostStatusReport {
   status: "pending_approval" | "needs_attention";
   waiting_for: string;
 }
+
+/** Operational refusal; status/waiting_for remain the task's actual values. */
+export interface HostLaunchRefusalReport {
+  task_id: string;
+  status: string;
+  waiting_for: string;
+  event: 'launch_refused';
+  role: string;
+  reason: string;
+}
+
+export type HostReport = HostStatusReport | HostLaunchRefusalReport;
 
 export interface SharedNotifierDeps {
   readLaunchMode?(configRoot: string): Promise<LaunchMode>;
@@ -123,6 +141,7 @@ export interface InteractiveLanePort {
   acceptConfiguration(facts: NotifierConfigurationFacts): void;
   reconcileObservers(tasks: ReadonlyMap<string, StateTask>): Promise<void>;
   reportStatusEdge(task: StateTask, status: HostStatusReport['status'], notify: unknown): void;
+  reportLaunchRefusal?(task: StateTask, role: string, reason: string, notify: unknown): void;
   cleanupTaskResources(taskId: string): void;
   awaitTaskArchive(taskId: string): Promise<void>;
   launch(task: StateTask, role: string, baseVersion: number, wake?: NoteWake): Promise<void>;
@@ -150,8 +169,6 @@ export interface NotifierLaneContext {
 }
 
 export interface DetachedLanePort {
-  /** Verified completed, notes-only markers; absent keeps log-only dedup. */
-  completedLaunches?(task: StateTask, records: readonly ContextRecord[]): ReadonlySet<number>;
   observe(state: StateResponse): Promise<void>;
   reconcilePresence(tasks: ReadonlyMap<string, StateTask>): void;
   reconcileHeadlessDeliveries(state: StateResponse, now: number): Promise<void>;

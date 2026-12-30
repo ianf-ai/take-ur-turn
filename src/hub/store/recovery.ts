@@ -1,3 +1,6 @@
+import { UNRECORDED_FLOW } from '../builtin-machine.js';
+import { canonical } from '../workflow-snapshot.js';
+import type { WorkflowSnapshot } from '../../protocol/workflow.js';
 /** Internal recovery actions. The facade supplies admission to its single per-task queue. */
 
 import path from "node:path";
@@ -46,6 +49,7 @@ export async function repairMeta(
   foldCache: FoldCache,
   taskId: string,
   input: RepairMetaInput,
+  resolveSnapshot: (meta: TaskMeta) => Promise<WorkflowSnapshot>,
   enqueue: (operation: () => Promise<RepairMetaResult>) => Promise<RepairMetaResult>,
 ): Promise<RepairMetaResult> {
   requireNonEmptyString(taskId, "task_id");
@@ -59,8 +63,8 @@ export async function repairMeta(
   const description = input?.description !== undefined ? requireNonEmptyString(input.description, "description") : undefined;
   const creator = input?.creator !== undefined ? requireNonEmptyString(input.creator, "creator") : undefined;
   const createdAt = input?.created_at !== undefined ? requireNonEmptyString(input.created_at, "created_at") : undefined;
-  const flow = requireValidFlow(input?.flow);
-  const cast = requireValidCast(input?.cast);
+  const flow = input?.flow;
+  const cast = input?.cast;
   const checkout = requireValidCheckout(input?.checkout);
 
   const isProject = taskId === PROJECT_TASK_ID;
@@ -85,14 +89,22 @@ export async function repairMeta(
     }
     // Structural damage must not open a write door into a surviving frozen scope.
     let originalDescription: unknown;
+    let originalSnapshot: WorkflowSnapshot | undefined;
+    let originalFields: Record<string, unknown> = {};
     try {
       const raw: unknown = JSON.parse(await io.readText(io.metaPath(taskId)));
+      if (raw !== null && typeof raw === "object" && ("workflow_snapshot" in raw || "workflow_snapshot_ref" in raw)) {
+        originalSnapshot = await resolveSnapshot(raw as TaskMeta);
+        originalFields = raw as Record<string, unknown>;
+      }
       if (raw !== null && typeof raw === "object" && "description" in raw) {
         originalDescription = raw.description;
       }
     } catch (error) {
       if (!(error instanceof SyntaxError) && !isErrnoException(error, "ENOENT")) throw error;
     }
+    if (!originalSnapshot) requireValidFlow(flow);
+    requireValidCast(cast, originalSnapshot?.roles.map(role => role.id));
     const frozen = typeof originalDescription === "string" &&
       TASK_SPEC_HEADINGS.every(
         (heading) => originalDescription.split(/\r?\n/u).some((line) => line.trimEnd() === `## ${heading}`),
@@ -101,9 +113,18 @@ export async function repairMeta(
       throw new StoreError(ErrorCode.VALIDATION_ERROR,
         "description has a frozen four-section scope — create a new task for scope changes (范围变更请新建任务)");
     }
+    if (readable && originalSnapshot && (readable.flow ?? UNRECORDED_FLOW) !== originalSnapshot.flow) broken = true;
     if (!broken && readable !== null) {
       throw new StoreError(ErrorCode.VALIDATION_ERROR, `meta.json of ${taskId} is readable — nothing to repair`);
     }
+    if (originalSnapshot && ((flow !== undefined && flow !== originalSnapshot.flow) || (cast !== undefined && canonical(cast) !== canonical(originalFields.cast)))) {
+      throw new StoreError(ErrorCode.VALIDATION_ERROR, 'cannot change a frozen workflow or cast via metadata repair');
+    }
+    if (originalSnapshot && checkout !== undefined && canonical(checkout) !== canonical(originalFields.checkout)) {
+      throw new StoreError(ErrorCode.VALIDATION_ERROR, 'cannot change a frozen checkout via metadata repair');
+    }
+    const repairedCast = originalSnapshot ? requireValidCast(originalFields.cast, originalSnapshot.roles.map(r => r.id)) : cast;
+    const repairedCheckout = originalSnapshot ? requireValidCheckout(originalFields.checkout) : checkout;
     const repairedDescription = frozen ? originalDescription as string : description;
 
     const now = new Date().toISOString();
@@ -113,20 +134,24 @@ export async function repairMeta(
     // the old flow is void (cache discipline: token cannot see meta).
     foldCache.delete(taskId);
     const meta: TaskMeta = {
+      ...(originalSnapshot ? {
+        ...(originalFields.workflow_snapshot !== undefined ? { workflow_snapshot: originalSnapshot } : {}),
+        ...(originalFields.workflow_snapshot_ref !== undefined ? { workflow_snapshot_ref: originalFields.workflow_snapshot_ref as NonNullable<TaskMeta['workflow_snapshot_ref']> } : {}),
+      } : {}),
       task_id: taskId,
       title: isProject ? PROJECT_TASK_ID : (title ?? taskId),
       ...(repairedDescription !== undefined ? { description: repairedDescription } : {}),
       ...(creator !== undefined ? { creator } : {}),
-      ...(isProject ? {} : { flow: flow ?? "full" }),
-      ...(cast !== undefined ? { cast } : {}),
-      ...(checkout !== undefined ? { checkout } : {}),
+      ...(isProject ? {} : { flow: originalSnapshot?.flow ?? flow ?? UNRECORDED_FLOW }),
+      ...(repairedCast !== undefined ? { cast: repairedCast } : {}),
+      ...(repairedCheckout !== undefined ? { checkout: repairedCheckout } : {}),
       created_at: createdAt ?? now,
       updated_at: now,
       version,
     };
     if (!isProject) {
       try {
-        cacheDerived(meta, foldWithLint(initialCursor(meta.flow ?? "full"), await io.readRecords(taskId), meta.flow ?? "full", meta.description));
+        cacheDerived(meta, foldWithLint(initialCursor(meta.flow ?? UNRECORDED_FLOW, originalSnapshot), await io.readRecords(taskId), meta.flow ?? UNRECORDED_FLOW, meta.description, originalSnapshot));
       } catch (e) {
         // Records damaged too — meta rebuild lands (A fixed), the task stays
         // degraded until record recovery resolves the records.

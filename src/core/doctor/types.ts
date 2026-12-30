@@ -1,3 +1,4 @@
+import type { StateDiagnostics } from "../../protocol/state-diagnostics.js";
 import type { AgentCommand } from "../../protocol/types.js";
 import type { PlatformExecutionPlan } from "../launcher/target-resolver.js";
 
@@ -48,6 +49,9 @@ export interface DoctorCheck {
   details: string[];
   /** Actionable guidance — commands the human can run. */
   fix?: string;
+  /** Hub check: validated optional server measurements and separate client time. */
+  state_diagnostics?: Partial<StateDiagnostics>;
+  client_elapsed_ms?: number;
   /** Check 8 only: per-seat machine-readable channel verdicts. */
   seats?: AgentChannelSeatVerdict[];
   /** Check 8 only: the loopback UDS channel's own machine-readable status. */

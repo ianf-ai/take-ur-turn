@@ -50,9 +50,10 @@ export interface LaunchCatchupSeams {
   gateOf(task: StateTask): string | null;
   /** The auto launch whitelist check (role-keyed, /state auto.launch_roles). */
   whitelisted(auto: StateAuto | undefined, role: string): boolean;
+  /** Selected launch policy; omitted retains the log-only default for existing callers. */
+  dedup?: typeof launchBlocked;
   /** Cached/incremental task log read — the same merged view the edge path dedups on. */
   readLog(taskId: string, task: StateTask): Promise<ContextRecord[]>;
-  completedLaunches?(task: StateTask, records: readonly ContextRecord[]): ReadonlySet<number>;
   /** Stop-cancellation gate for catch-up acting: false = the round's candidate
    *  was cancelled by an observed stop and neither a later human instruction
    *  nor a genuinely new round (flip strictly after the stop) re-armed it.
@@ -90,8 +91,8 @@ export async function runLaunchCatchup(state: StateResponse, seams: LaunchCatchu
         const records = await seams.readLog(task.task_id, task);
         // The current round's start scopes stop-cancellation: a flip strictly
         // after an observed stop is a genuinely new round.
-        roundStartedAt = currentRoundStartedAt(records, task.flow);
-        const blocked = launchBlocked(records, role, undefined, task.flow, seams.completedLaunches?.(task, records));
+        roundStartedAt = currentRoundStartedAt(records, task.flow, task.workflow_snapshot);
+        const blocked = (seams.dedup ?? launchBlocked)(records, role, undefined, task.flow, task.workflow_snapshot);
         dedup = blocked.blocked ? `launched@v${blocked.noteVersion}` : "fresh";
       } catch (e) {
         dedup = `unreadable (${(e as Error).message})`;

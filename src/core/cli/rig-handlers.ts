@@ -1,8 +1,8 @@
 export { notifyHealthy } from "./rig-support.js";
-import { resolveRigRoot, canonicalRoot } from "../../hub/rig-discovery.js";
+import { resolveRigRoot, canonicalRoot } from "../rig/discovery.js";
 import { statSync } from "node:fs";
 import path from "node:path";
-import { startServer } from "../../hub/server.js";
+import type { StartServerOptions, RunningServer } from "../../hub/server.js";
 import { readLaunchMode, readLaunchCatchup, readPowerMode, autoSectionOf, CONFIG_KEYS, configKeysHint, configPath, parseConfigValue, parseReviewStandards, readConfigFile, writeConfigKey, type Config, type PowerMode, type ReadOutcome } from "../common/config.js";
 import { cliFetchInit, isHubUnreachable, hubUnreachableLine, printJson } from "./shared.js";
 import { flushServiceLogs } from '../logging/service-log.js';
@@ -10,7 +10,10 @@ import { setProcessTitle } from "../common/process-title.js";
 import { type ParsedArgs } from "./args.js";
 import type { PowerPort } from "./host-ports.js";
 
-async function runServe(parsed: Extract<ParsedArgs, { command: "serve" }>): Promise<number> {
+async function runServe(
+  parsed: Extract<ParsedArgs, { command: "serve" }>,
+  startServer: (options: StartServerOptions) => Promise<RunningServer>,
+): Promise<number> {
   setProcessTitle("tut-hub");
   const options = parsed.port === undefined ? { root: parsed.root } : { root: parsed.root, port: parsed.port };
   const { server, url, close } = await startServer(options);
@@ -96,7 +99,7 @@ async function runConfig(parsed: Extract<ParsedArgs, { command: "config" }>): Pr
               process.stderr.write(`tut: warning: review_standards ${file} exceeds 20KB (20480 bytes); consider a digest with on-demand detail\n`);
             }
           } catch {
-            // Advisory size check only; the reviewer handles unreadable standards.
+            // Advisory size check only; the review role handles unreadable standards.
           }
         }
         process.stdout.write(`${value.assignment.value}\n`);

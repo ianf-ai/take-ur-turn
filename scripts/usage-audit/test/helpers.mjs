@@ -1,5 +1,8 @@
 import {agentProfiles,parseUsageSession,measureUsageSession} from '../../../dist/agents/public/transition.js';
 import {localFs} from '../lib/io.mjs';
+import {loadWorkflowSnapshot} from '../../../dist/hub/workflow-snapshot.js';
+const workflow_snapshot = await loadWorkflowSnapshot('/tmp/.context-hub', undefined, 'full', true);
+export const frozenTask = task => ({...task, workflow_snapshot, workflow_digest: workflow_snapshot.digest});
 export async function readSession(file,agent,options={}) {
  const profile=typeof agent==='string'?agentProfiles.get(agent,(options.platform??process.platform)==='win32'?'win32':'posix',options.root):agent;
  if(!profile)throw Error('unsupported_agent');

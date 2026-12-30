@@ -56,7 +56,7 @@ import { spawn } from 'node:child_process';
 import { openSync, readFileSync, fstatSync, statSync, closeSync } from 'node:fs';
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
-import { startServer } from '../../../src/hub/server.js';
+import { startServer } from '../../../src/app/server.js';
 import { writeConfigKey } from '../../../src/core/common/config.js';
 import { createServer } from 'node:net';
 

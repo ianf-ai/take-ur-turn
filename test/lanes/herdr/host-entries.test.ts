@@ -58,7 +58,7 @@ describe('production dual host boundaries', () => {
     expect(edges.get('herdr/launcher/remediator.ts')).toContain(leaf);
     const delivery = closure(edges, 'herdr/launcher/delivery.ts');
     expect(delivery.has('herdr/launcher/remediator.ts')).toBe(false);
-    for (const neutral of ['hub/rig-identity.ts', 'core/launcher/checkout-provider.ts']) {
+    for (const neutral of ['core/rig/identity.ts', 'core/launcher/checkout-provider.ts']) {
       expect([...closure(edges, neutral)].some(p => /^(herdr|standalone)\//.test(p))).toBe(false);
     }
   });

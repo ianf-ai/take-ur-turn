@@ -10,8 +10,9 @@
 
 import { type Server, createServer } from "node:http";
 import { ensureConfig } from "../core/common/config.js";
-import { createRequestHandler } from "./http.js";
+import type { RequestHandler } from "./http.js";
 import { Store } from "./store.js";
+import { MigrationAuditError } from './store/migration-audit.js';
 
 export interface StartServerOptions {
   /** Storage root directory (`.context-hub` by default in cli.ts). */
@@ -39,15 +40,25 @@ function urlHost(host: string): string {
   return host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
 }
 
-export async function startServer(options: StartServerOptions): Promise<RunningServer> {
+export async function startServer(
+  options: StartServerOptions,
+  createHandler: (deps: { store: Store; root: string }) => RequestHandler,
+): Promise<RunningServer> {
   const root = options.root;
   const host = options.host ?? "127.0.0.1";
   const port = options.port ?? 3001;
 
   const store = new Store(root);
   await ensureConfig(root); // fail fast on a corrupt config (readFlowMode owns the never-throw side)
+  await store.whenSwept;
+  try { await store.migrateLegacyTasks(); }
+  catch (error) {
+    if (error instanceof MigrationAuditError && await store.hasUnfrozenTasks()) throw error;
+    process.stderr.write(`tut: warning: startup migration incomplete: ${(error as Error).message}; ` +
+      'inspect migration-audit.json and project storage; healthy tasks and repair endpoints remain available\n');
+  }
 
-  const handler = createRequestHandler({ store, root });
+  const handler = createHandler({ store, root });
   const server = createServer(handler);
 
   await new Promise<void>((resolve, reject) => {

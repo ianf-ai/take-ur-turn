@@ -30,9 +30,9 @@ import { existsSync, mkdirSync } from "node:fs";
 import { readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
-import { canonicalRoot, probeHub, probeNotifier, notifierMatches, resolveUpHub, resolveRigRoot } from "../../hub/rig-discovery.js";
+import { canonicalRoot, probeHub, probeNotifier, notifierMatches, resolveUpHub, resolveRigRoot } from "../../core/rig/discovery.js";
 import { acquireRigStartLock } from "../../core/common/rig-lock.js";
-import { rigEnvironment } from "../../hub/rig-identity.js";
+import { rigEnvironment } from "../../core/rig/identity.js";
 import { provisionUsageWatcher, usageWatcherOwned } from "../../core/common/usage-watcher.js";
 export { provisionUsageWatcher } from "../../core/common/usage-watcher.js";
 import { DEFAULT_HUB_PORT, DEFAULT_EVENT_PORT, sleepMs } from "../../core/cli/shared.js";
@@ -532,7 +532,7 @@ export async function runStandaloneUp(root: string, options: StandaloneUpOptions
       return 0;
     }
 
-    // Step 1 — hub: verify-then-spawn, then gate on /state health. Recorded
+    // Step 1 — hub: verify-then-spawn, then gate on /identity health. Recorded
     // facts are preserved only when the live pid provably IS the recorded
     // instance (start-token match) — a recycled pid never re-becomes ours.
     const hubReused = await hubHealthy(hubUrl, root);
@@ -553,7 +553,7 @@ export async function runStandaloneUp(root: string, options: StandaloneUpOptions
       const startedAt = Date.now();
       if (!(await pollUntil(() => hubHealthy(hubUrl, root), waitMs("hub"), 250))) {
         await reap();
-        process.stderr.write(`tut: up: standalone serve (pid ${hubChild.child.pid}) started but ${hubUrl}/state stayed unhealthy for ${waitMs("hub")}ms — check ${path.join(".context-hub", "logs", "diagnostics", "power-hub.log")}\n`);
+        process.stderr.write(`tut: up: standalone serve (pid ${hubChild.child.pid}) started but ${hubUrl}/identity stayed unhealthy for ${waitMs("hub")}ms — check ${path.join(".context-hub", "logs", "diagnostics", "power-hub.log")}\n`);
         return 1;
       }
       hubFacts = { pid: hubChild.child.pid, pgid: hubChild.child.pid, started_at: new Date().toISOString(), start_token: await processStartToken(hubChild.child.pid), power_session: hubSession };

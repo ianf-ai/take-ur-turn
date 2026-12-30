@@ -11,10 +11,17 @@ function client(labels: string[]) {
 }
 // rigHash is sha256 truncated to 8 hex; compute the suffixed default the
 // same way the implementation does so the test pins behavior, not constants.
-import { rigLabel } from "../../../src/hub/rig-identity.js";
+import { rigLabel } from "../../../src/core/rig/identity.js";
 const defaultLabel = rigLabel("tut-host", RIG);
 
 describe("host status relay transport", () => {
+  it('relays a checkout refusal with the actual state and complete repair guidance', async () => {
+    const c = client([defaultLabel]);
+    const refusal = { task_id: 'a-task', status: 'implementing', waiting_for: 'agent:executor', event: 'launch_refused' as const, role: 'executor', reason: "checkout preflight failed for /tmp/checkout:\n    fix: cd '/tmp/checkout' && npm ci" };
+    await relayHostStatus(refusal, undefined, c, RIG);
+    expect(c.sendText).toHaveBeenCalledWith('p0', JSON.stringify(refusal));
+    expect(c.sendText).toHaveBeenCalledTimes(1);
+  });
   it.each([undefined, {}, { host_pane_label: "" }, { host_pane_label: 123 }])("defaults to this rig's tut-host-<rig> label (%j)", async (notify) => {
     const c = client(["tut-hub", defaultLabel, `tut-host-other`, "task.executor"]);
     await relayHostStatus({ ...report, title: "approve now" } as typeof report, notify, c, RIG);

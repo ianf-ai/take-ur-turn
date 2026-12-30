@@ -1,9 +1,14 @@
+vi.mock('../../../src/core/launcher/frozen-workflow.js', async original => {
+  const actual = await original<typeof import('../../../src/core/launcher/frozen-workflow.js')>();
+  return { ...actual, verifyWorkflowLaunch: async () => {}, prepareWorkflowLaunch: async (task: StateTask, role: string) => ({ continuity_roles: ['executor','reviewer'], workflow_protocol_version: 1, digest: task.workflow_digest, position: task.status, role: task.workflow_snapshot!.roles.find(r => r.id === role), skill_path: process.env.TUT_TEST_SKILL_PATH ?? '/fixture/role.md' }) };
+});
+import { frozenTask } from '../../helpers/frozen-workflow.js';
 import { normalizeAgentRoute } from "../../../src/protocol/agent-command.js";
 import { posixDirectPlanFor } from "../../../src/core/launcher/target-resolver.js";
 import { createRemediationAudit, promptTailEvidence } from '../../../src/herdr/launcher/delivery.js';
 import { createEnterRepress } from '../../../src/herdr/launcher/remediator.js';
-import { canonicalRoot, resolveRigRoot } from "../../../src/hub/rig-discovery.js";
-import { rigLabel } from "../../../src/hub/rig-identity.js";
+import { canonicalRoot, resolveRigRoot } from "../../../src/core/rig/discovery.js";
+import { rigLabel } from "../../../src/core/rig/identity.js";
 /**
  * Notifier unit tests: fake-clock-driven compare loop, mocked channels,
  * injected fetch/launch/now. The event HTTP listener is exercised for real on an
@@ -45,12 +50,13 @@ vi.mock("../../../src/core/common/channels.js", () => ({
 
 import { Notifier, runNotify, spawnLaunch, defaultLoadRouting, type NotifierDeps, type StateResponse, type StateTask } from "../../../src/core/notifier/notifier.js";
 import { giveUpGuidance, parseDeliveryV2 } from "../../../src/herdr/launcher/escalation.js";
+import { DEFAULT_NOTIFIER_ELIGIBILITY, type NotifierEligibilityPort } from "../../../src/core/notifier/eligibility.js";
 import { launchBlocked } from "../../../src/core/launcher/launch.js";
 import { derive } from "../../../src/hub/state-machine.js";
 import { Store } from "../../../src/hub/store.js";
-import { HubError } from "../../../src/hub/hub-client.js";
+import { HubError } from "../../../src/core/hub-client.js";
 import { writeConfigKey, writeFlowMode } from "../../../src/core/common/config.js";
-import { startServer } from "../../../src/hub/server.js";
+import { startServer } from "../../../src/app/server.js";
 import type { AgentRoute, ContextRecord } from "../../../src/protocol/types.js";
 import { HANDLERS, parseArgs } from "../../../src/cli.js";
 
@@ -69,21 +75,21 @@ const TEST_ANCHOR = {
 };
 
 function task(overrides: Partial<StateTask> & { task_id: string }): StateTask {
-  return {
+  return frozenTask({
     title: `title of ${overrides.task_id}`,
     status: "designing",
     updated_at: U1,
     needs_attention: false,
     waiting_for: "agent:architect",
     ...overrides,
-  };
+  });
 }
 
 function state(
   tasks: StateTask[],
   opts?: { flow_mode?: string; notify?: unknown; auto?: StateResponse["auto"]; degraded?: string[] },
 ): StateResponse {
-  const res: StateResponse = { flow_mode: opts?.flow_mode ?? "manual", tasks };
+  const res: StateResponse = { workflow_protocol_version: 1, flow_mode: opts?.flow_mode ?? "manual", tasks: tasks.map(frozenTask) };
   if (opts?.degraded !== undefined) res.degraded = opts.degraded;
   if (opts?.notify !== undefined) res.notify = opts.notify;
   if (opts?.auto !== undefined) res.auto = opts.auto;
@@ -91,6 +97,7 @@ function state(
 }
 
 interface HarnessOpts {
+  eligibility?: NotifierEligibilityPort;
   markLaunched?: NotifierDeps["markLaunched"];
   remediator?: import("../../../src/herdr/launcher/remediator.js").Remediator;
   flowMode?: string;
@@ -102,6 +109,7 @@ interface HarnessOpts {
   workingTimeoutSec?: number;
   eventPort?: number;
   realLaunch?: boolean;
+  url?: string;
   launch?: (taskId: string, role: string, agent: string, args?: string[]) => Promise<string>;
   readLog?: (taskId: string) => Promise<ContextRecord[]>;
   /** Incremental readLog injection: when set, the harness wires
@@ -166,7 +174,7 @@ function makeHarness(opts: HarnessOpts = {}) {
   let fetches = 0;
   const notifier = new Notifier(
     {
-      url: "http://127.0.0.1:3001",
+      url: opts.url ?? "http://127.0.0.1:3001",
       interval: opts.interval ?? 5,
       eventPort: opts.eventPort ?? 3999,
       stallTimeoutMin: opts.stallMin ?? 30,
@@ -182,6 +190,7 @@ function makeHarness(opts: HarnessOpts = {}) {
         },
       }),
       readLaunchMode: opts.readLaunchMode ?? (async () => "tui" as const),
+      ...(opts.eligibility === undefined ? {} : { eligibility: opts.eligibility }),
       readLaunchCatchup: opts.readLaunchCatchup ?? (async () => "off" as const),
       fetchState: async (url: string) => {
         if (failing) throw new Error(`connect ECONNREFUSED ${url}`);
@@ -626,13 +635,11 @@ describe("version jump merge log", () => {
     await hz.notifier.requestCompare();
     hz.set(state([task({ task_id: "t1", status: "revising", waiting_for: "agent:executor", updated_at: U2, version: 3 })]));
     await hz.notifier.requestCompare();
-    // executor→reviewer→executor landed within one poll window: end-to-end the
-    // endpoint matches, so no notification fires — the merge line is the only
-    // diagnostic trace of the swallowed round (review fix: not gated on wfChanged).
+    // A different position starts a new round even when the role stays the same.
     expect(hz.logs.filter((l) => l.includes("transitions merged"))).toEqual([
       "tut: notify: [t1] 2 transitions merged between polls (v1→v3)",
     ]);
-    expect(h.sent).toEqual([]);
+    expect(titlesMatching("waiting for agent:executor")).toHaveLength(1);
   });
 
   it("no merge line when the task was absent from the previous snapshot (before ignored)", async () => {
@@ -799,20 +806,75 @@ describe("auto-mode gate", () => {
     expect(hz.logs.some((line) => line.includes("launch working timeout"))).toBe(true);
   });
 
-  it("working before the fuse expires suppresses the timeout alert", async () => {
-    const hz = makeHarness({ flowMode: "auto", autoRoles: ["executor"], workingTimeoutSec: 5 });
+  it.each(["t1.executor", "t1", "pi"])("working from %s before the fuse expires suppresses the timeout alert", async pane => {
+    const hz = makeHarness({ flowMode: "auto", autoRoles: ["executor"], workingTimeoutSec: 5,
+      routing: { labelToAgent: { pi: "pi" }, roleToAgent: { executor: "pi" } } });
     await hz.notifier.requestCompare();
     hz.set(state([task({ task_id: "t1", status: "implementing", waiting_for: "agent:executor", updated_at: U2 })], { flow_mode: "auto", auto: ALL_ROLES }));
     await hz.notifier.requestCompare();
 
     await vi.advanceTimersByTimeAsync(4_000);
-    hz.notifier.receiveEvent({ event: "working", agent: "pi", pane: "t1.executor" });
+    hz.notifier.receiveEvent({ event: "working", agent: "pi", pane });
     await hz.flush();
     await vi.advanceTimersByTimeAsync(2_000);
     await hz.flush();
     expect(titlesMatching("agent working")).toHaveLength(1);
     expect(titlesMatching("launch attempt completed; delivery confirmation is not implied — no working signal")).toHaveLength(0);
   });
+
+  it.each(["t1.host", "t1.boss", "t1.boss.old"].flatMap(pane =>
+    (["working", "delivery_giveup"] as const).map(event => ({ pane, event }))))(
+    "non-worker pane $pane cannot clear the current launch watch with $event", async ({ pane, event }) => {
+      const hz = makeHarness({ flowMode: "auto", autoRoles: ["executor"], workingTimeoutSec: 5, stallMin: 0.001 });
+      await hz.notifier.requestCompare();
+      hz.set(state([task({ task_id: "t1", status: "implementing", waiting_for: "agent:executor", updated_at: U2 })], { flow_mode: "auto", auto: ALL_ROLES }));
+      await hz.notifier.requestCompare();
+
+      hz.at(50);
+      hz.notifier.receiveEvent({ event, agent: "pi", pane });
+      await hz.flush();
+      expect(titlesMatching("agent working")).toHaveLength(0);
+      hz.at(61);
+      await hz.notifier.requestCompare();
+      expect(titlesMatching("possibly stalled")).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(5_000);
+      await hz.flush();
+      expect(titlesMatching("launch attempt completed; delivery confirmation is not implied — no working signal")).toHaveLength(1);
+    },
+  );
+
+  it.each(["t1.host", "t1.boss", "t1.boss.old"].flatMap(pane =>
+    (["working", "delivery_giveup"] as const).map(event => ({ pane, event }))))(
+    "non-worker pane $pane cannot confirm an in-flight launch with $event", async ({ pane, event }) => {
+      let launchStarted!: () => void;
+      let finishLaunch!: (output: string) => void;
+      const started = new Promise<void>(resolve => { launchStarted = resolve; });
+      const finished = new Promise<string>(resolve => { finishLaunch = resolve; });
+      const hz = makeHarness({
+        flowMode: "auto", autoRoles: ["executor"], workingTimeoutSec: 5, stallMin: 0.001,
+        launch: async () => { launchStarted(); return finished; },
+      });
+      await hz.notifier.requestCompare();
+      hz.set(state([task({ task_id: "t1", status: "implementing", waiting_for: "agent:executor", updated_at: U2 })], { flow_mode: "auto", auto: ALL_ROLES }));
+      const compare = hz.notifier.requestCompare();
+      await started;
+
+      hz.at(50);
+      hz.notifier.receiveEvent({ event, agent: "pi", pane });
+      await hz.flush();
+      expect(hz.logs.some(line => line.includes("arrived while"))).toBe(false);
+      finishLaunch("launched");
+      await compare;
+      await hz.flush();
+      expect(titlesMatching("agent working")).toHaveLength(0);
+      hz.at(61);
+      await hz.notifier.requestCompare();
+      expect(titlesMatching("possibly stalled")).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(5_000);
+      await hz.flush();
+      expect(titlesMatching("launch attempt completed; delivery confirmation is not implied — no working signal")).toHaveLength(1);
+    },
+  );
 
   it("keeps the launch watch across an ordinary note and still times out without working", async () => {
     let records: ContextRecord[] = [];
@@ -901,7 +963,7 @@ describe("auto-mode gate", () => {
     expect(titlesMatching("launch attempt completed; delivery confirmation is not implied — no working signal")).toHaveLength(0);
   });
 
-  it("keeps a working signal that arrives while launch.sh is still returning", async () => {
+  it.each(["t1.executor", "t1", "pi"])("keeps a working signal from %s while launch.sh is still returning", async pane => {
     let launchStarted!: () => void;
     let finishLaunch!: (output: string) => void;
     const started = new Promise<void>((resolve) => {
@@ -914,6 +976,7 @@ describe("auto-mode gate", () => {
       flowMode: "auto",
       autoRoles: ["executor"],
       workingTimeoutSec: 5,
+      routing: { labelToAgent: { pi: "pi" }, roleToAgent: { executor: "pi" } },
       launch: async () => {
         launchStarted();
         return launchFinished;
@@ -924,7 +987,7 @@ describe("auto-mode gate", () => {
     const compare = hz.notifier.requestCompare();
     await started;
 
-    hz.notifier.receiveEvent({ event: "working", agent: "pi", pane: "t1.executor" });
+    hz.notifier.receiveEvent({ event: "working", agent: "pi", pane });
     await hz.flush();
     expect(titlesMatching("agent working")).toHaveLength(0); // launch stage has not returned yet
 
@@ -1325,11 +1388,21 @@ describe("auto-mode gate", () => {
     vi.stubEnv("TUT_HERDR_PANES", "[]");
     vi.stubEnv("TUT_PANE_SHELL", "posix");
     const previous = process.env.TUT_DRY_RUN;
+    const fixtureRoot = mkdtempSync(path.join(os.tmpdir(), 'tut-auto-real-'));
+    const server = await startServer({root: path.join(fixtureRoot, '.context-hub'), port: 0});
+    const store = new Store(path.join(fixtureRoot, '.context-hub'));
+    await store.createTask({title: 't1', description: 'scope', creator: 'test', role: 'human', flow: 'direct'});
+    const frozen = await store.readTask('t1');
+    const job = frozen.workflow_snapshot!.roles.find(role => role.id === 'executor')!;
+    const skillPath = path.join(fixtureRoot, 'executor.md'); writeFileSync(skillPath, job.skill_body);
+    vi.stubEnv('TUT_TEST_SKILL_PATH', skillPath);
     process.env.TUT_DRY_RUN = "1";
     try {
-      const hz = makeHarness({ flowMode: "auto", autoRoles: ["executor"], realLaunch: true });
+      const hz = makeHarness({ flowMode: "auto", autoRoles: ["executor"], realLaunch: true, url: server.url });
       await hz.notifier.requestCompare(); // baseline: designing / agent:architect
-      hz.set(state([task({ task_id: "t1", status: "implementing", waiting_for: "agent:executor", updated_at: U2 })], { flow_mode: "auto", auto: ALL_ROLES }));
+      const current = state([task({ task_id: "t1", status: "implementing", waiting_for: "agent:executor", updated_at: U2, flow: 'direct' })], { flow_mode: "auto", auto: ALL_ROLES });
+      Object.assign(current.tasks[0]!, {workflow_snapshot: frozen.workflow_snapshot, workflow_digest: frozen.workflow_digest});
+      hz.set(current);
       await hz.notifier.requestCompare();
       // The launcher child runs OFF the compare queue: wait for
       // the real dry-run child to finish and its notify to land.
@@ -1351,6 +1424,7 @@ describe("auto-mode gate", () => {
         expect(titlesMatching("auto-launched executor")).toHaveLength(1);
       }, { timeout: 5000 });
     } finally {
+      await server.close(); rmSync(fixtureRoot, {recursive:true,force:true});
       if (previous === undefined) delete process.env.TUT_DRY_RUN;
       else process.env.TUT_DRY_RUN = previous;
     }
@@ -3338,6 +3412,8 @@ describe("spawnLaunch stderr tee (delivery diagnostics reach the notify pane)", 
       const rigRoot = path.join(root, "fixture");
       const ambientRoot = path.join(root, "ambient");
       const log = path.join(root, "herdr.log");
+      const server = await startServer({root: path.join(rigRoot, '.context-hub'), port: 0});
+      await new Store(path.join(rigRoot, '.context-hub')).createTask({title: 't-tee', description: 'scope', creator: 'test', role: 'human', flow: 'direct'});
       const seen: string[] = [];
       const spy = vi.spyOn(process.stderr, "write").mockImplementation(((c: unknown) => {
         seen.push(String(c));
@@ -3362,7 +3438,7 @@ describe("spawnLaunch stderr tee (delivery diagnostics reach the notify pane)", 
             { pane_id: "w9:p0", label: "hub", workspace_id: "w9", cwd: rigRoot, agent_status: "idle" },
           ]),
           TUT_SPLIT_BASE: "w9:p0",
-          TUT_HUB_URL: "http://127.0.0.1:1", // hub down: file chain + stderr note
+          TUT_HUB_URL: server.url,
           TUT_USER_CONFIG_DIR: path.join(root, "user"),
           TUT_EVENT_PORT_URL: "http://127.0.0.1:1/agent-event",
           TUT_STATUS_FLIP_TIMEOUT_MS: "100",
@@ -3382,6 +3458,7 @@ describe("spawnLaunch stderr tee (delivery diagnostics reach the notify pane)", 
         const lines = readFileSync(log, "utf8").split("\n").filter((l) => l.length > 0);
         expect(lines.some((line) => line.startsWith("pane run FIX:root1 ") && !line.includes("probe-runner.js"))).toBe(true);
       } finally {
+        await server.close();
         spy.mockRestore();
         rmSync(root, { recursive: true, force: true });
       }
@@ -4411,7 +4488,11 @@ describe("notifier rig isolation", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(plans).toHaveLength(1);
     expect(plans[0]?.posix_direct?.env).toMatchObject({ TUT_HUB_URL: "http://127.0.0.1:4311", TUT_EVENT_PORT_URL: "http://127.0.0.1:4312/agent-event" });
-    expect(plans[0]?.naming.pane_label).toBe(rigLabel("t1.executor", TEST_ANCHOR.cwd));
+    expect(plans[0]?.naming.pane_label).toBe(rigLabel("t1.executor", resolveRigRoot()));
+    const invocation = plans[0]!;
+    expect(invocation.prompt).toBe((await import("../../../src/core/launcher/frozen-workflow.js")).workflowPrompt("t1", "executor", invocation.workflow!));
+    expect(invocation.prompt).toContain('view:{kind:"turn",position:"implementing"}');
+    expect(invocation.workflow!.role.skill_body).toContain('view:{kind:"turn"}');
   });
 });
 
@@ -5366,5 +5447,130 @@ describe('once-only diagnostic capacity', () => {
     await d.repeat('periodic', 'offline', 'periodic');
     expect(await d.claim('once-a', 'once', 'once-a latest')).toBe(false);
     expect(lines).toEqual(['periodic']);
+  });
+});
+
+
+describe("injected notifier eligibility", () => {
+  const candidate = () => task({ task_id: 'eligibility', flow: 'direct', status: 'implementing',
+    waiting_for: 'agent:executor', version: 0, updated_at: U2 });
+
+  it('routes gate, whitelist, dedup, poll and edge decisions through the selected policy before marker and launch', async () => {
+    const order: string[] = [];
+    const eligibility: NotifierEligibilityPort = {
+      ...DEFAULT_NOTIFIER_ELIGIBILITY,
+      gateReason: vi.fn(t => { order.push('gate'); return DEFAULT_NOTIFIER_ELIGIBILITY.gateReason(t); }),
+      whitelisted: vi.fn((auto, role) => { order.push('whitelist'); return DEFAULT_NOTIFIER_ELIGIBILITY.whitelisted(auto, role); }),
+      dedup: vi.fn((...args: Parameters<NotifierEligibilityPort["dedup"]>) => { order.push('dedup'); return DEFAULT_NOTIFIER_ELIGIBILITY.dedup(...args); }),
+      poll: vi.fn(facts => { order.push('poll'); return DEFAULT_NOTIFIER_ELIGIBILITY.poll(facts); }),
+      edge: vi.fn(function (this: NotifierEligibilityPort, facts) { order.push('edge'); return DEFAULT_NOTIFIER_ELIGIBILITY.edge.call(this, facts); }),
+    };
+    const hz = makeHarness({ flowMode: 'auto', autoRoles: ['executor'], eligibility, order });
+    await hz.notifier.requestCompare();
+    hz.set(state([candidate()], { flow_mode: 'auto', auto: ALL_ROLES }));
+    await hz.notifier.requestCompare();
+    expect(hz.launches).toEqual([{ taskId: 'eligibility', role: 'executor', agent: 'pi' }]);
+    expect(order.slice(0, 4)).toEqual(['gate', 'whitelist', 'dedup', 'poll']);
+    expect(order.indexOf('edge')).toBeGreaterThan(order.indexOf('poll'));
+    expect(order.lastIndexOf('dedup')).toBeLessThan(order.indexOf('marker'));
+    expect(order.indexOf('marker')).toBeLessThan(order.indexOf('launch'));
+    for (const method of ['gateReason', 'whitelisted', 'dedup', 'poll', 'edge'] as const) expect(eligibility[method]).toHaveBeenCalled();
+  });
+
+  it.each(['gate', 'whitelist', 'dedup', 'edge'] as const)('honors a replacement %s decision without writing a launch marker', async stage => {
+    const order: string[] = [];
+    const readLog = vi.fn(async (): Promise<ContextRecord[]> => []);
+    const eligibility: NotifierEligibilityPort = {
+      ...DEFAULT_NOTIFIER_ELIGIBILITY,
+      ...(stage === 'gate' ? { gateReason: () => 'injected gate' } : {}),
+      ...(stage === 'whitelist' ? { whitelisted: () => false } : {}),
+      ...(stage === 'dedup' ? { dedup: () => ({ blocked: true, noteVersion: 9 }) } : {}),
+      ...(stage === 'edge' ? { edge: () => ({ kind: 'none' as const }) } : {}),
+    };
+    const hz = makeHarness({ flowMode: 'auto', autoRoles: ['executor'], eligibility, order, readLog });
+    await hz.notifier.requestCompare();
+    hz.set(state([candidate()], { flow_mode: 'auto', auto: ALL_ROLES }));
+    await hz.notifier.requestCompare();
+    expect(hz.launches).toEqual([]);
+    expect(order).not.toContain('marker');
+    if (stage === 'gate' || stage === 'whitelist') expect(readLog).not.toHaveBeenCalled();
+    if (stage === 'dedup') expect(titlesMatching('auto launch skipped (already launched)')).toHaveLength(1);
+  });
+
+  it('honors an injected quiet-poll decision across the catch-up boundary', async () => {
+    const poll = vi.fn(() => ({ action: 'none (injected quiet policy)', quiet: false, catchup: false as const }));
+    const hz = makeHarness({ flowMode: 'auto', autoRoles: ['executor'], eligibility: { ...DEFAULT_NOTIFIER_ELIGIBILITY, poll } });
+    hz.set(state([candidate()], { flow_mode: 'auto', auto: ALL_ROLES }));
+    for (let i = 0; i < 4; i++) await hz.notifier.requestCompare();
+    expect(poll).toHaveBeenCalledTimes(4);
+    expect(hz.launches).toEqual([]);
+    expect(hz.logs.some(line => line.includes('action=none (injected quiet policy)'))).toBe(true);
+  });
+
+  it('evaluates frozen facts repeatedly without consuming or mutating the supplied quiet streak', () => {
+    const active = Object.freeze(candidate());
+    const streak = Object.freeze({ waitingFor: active.waiting_for, version: 0, streak: 1 });
+    const facts = Object.freeze({ task: active, before: active, baseline: false, recovered: false,
+      gate: null, whitelisted: true, dedup: 'fresh', noteWake: false, streak, attempted: undefined });
+    const first = DEFAULT_NOTIFIER_ELIGIBILITY.poll(facts);
+    expect(DEFAULT_NOTIFIER_ELIGIBILITY.poll(facts)).toEqual(first);
+    expect(first.catchup).toBe(true);
+    expect(DEFAULT_NOTIFIER_ELIGIBILITY.poll({ ...facts, catchupAllowed: false }).catchup).toBe(false);
+    expect(streak.streak).toBe(1);
+  });
+});
+
+describe("design flow automatic turns", () => {
+  it.each(["pass", "blocked_external", "fail_code"] as const)("routes plans and rework without any executor launch (%s)", async verdict => {
+    const tmp = mkdtempSync(path.join(os.tmpdir(), "tut-design-auto-"));
+    const store = new Store(path.join(tmp, ".context-hub"));
+    const { task_id } = await store.createTask({ title: "plan auto", description: "plan only", creator: "test", role: "human", flow: "design" });
+    const sync = async () => {
+      const listed = await store.listTasks();
+      hz.set(state(listed.filter(t => t.task_id === task_id) as StateTask[], { flow_mode: "auto", auto: ALL_ROLES }));
+    };
+    const hz = makeHarness({
+      readLog: async () => (await store.readTask(task_id)).versions,
+      markLaunched: async (id, role, base, via, projection) => {
+        const appended = await store.append(id, { role: "human", content_type: "note", expected_version: base,
+          payload: { summary: `launch: ${role} (base v${base})`, body: "automatic launch audit", launch: { role, base_version: base, via, ...projection } } });
+        await sync(); return appended;
+      },
+    });
+    const poll = async () => { await sync(); await hz.notifier.requestCompare(); await hz.flush(); };
+    const publish = async (role: string, content_type: string, payload: Partial<ContextRecord["payload"]> = {}) => {
+      const result = await store.append(task_id, { role, content_type, payload: { summary: content_type, body: "plan auto test", ...payload } });
+      await poll(); return result.version;
+    };
+    try {
+      await hz.notifier.requestCompare(); // empty baseline, then task creation edge
+      await poll();
+      expect(hz.launches.map(l => l.role)).toEqual(["architect"]);
+      await publish("architect", "design");
+      expect(hz.launches.map(l => l.role)).toEqual(["architect", "reviewer"]);
+      const failed = await publish("reviewer", "review", { verdict: "fail_design" });
+      expect(hz.launches.at(-1)!.role).toBe("architect");
+      await publish("architect", "design", { ref_version: failed });
+      await publish("reviewer", "review", { verdict: "pass" });
+      const rejected = await publish("human", "decision", { decision: "reject" });
+      expect(hz.launches.at(-1)!.role).toBe("architect");
+      await publish("architect", "design", { ref_version: rejected });
+      await publish("executor", "note"); // must not reclaim plan review
+      expect((await store.readTask(task_id)).status).toBe("reviewing");
+      await publish("reviewer", "review", { verdict });
+      expect((await store.readTask(task_id)).status).toBe("pending_approval");
+      await publish("executor", "code_changes");
+      await publish("executor", "revision");
+      await publish("human", "note", { ack: true });
+      await poll(); await poll(); // stable-round catch-up must not find an executor
+      // The existing non-ack note wake can re-launch the reviewer without changing status.
+      expect(hz.launches.map(l => l.role)).toEqual(["architect", "reviewer", "architect", "reviewer", "architect", "reviewer", "reviewer"]);
+      const records = (await store.readTask(task_id)).versions;
+      const launches = records.filter(r => r.payload.launch).map(r => (r.payload.launch as { role: string }).role);
+      expect(launches).toEqual(hz.launches.map(l => l.role));
+      expect(records.filter(r => ["code_changes", "revision"].includes(r.content_type))).toHaveLength(2);
+      const listed = (await store.listTasks()).find(t => t.task_id === task_id)!;
+      expect(listed.warnings?.some(w => w.code === "OUT_OF_TABLE")).toBe(verdict === "fail_code");
+    } finally { await hz.notifier.close(); rmSync(tmp, { recursive: true, force: true }); }
   });
 });

@@ -1,6 +1,7 @@
+import { frozenTask } from '../../helpers/frozen-workflow.js';
 // Endpoint ownership/discovery is exercised with real HTTP in rig-discovery.test.ts.
-vi.mock("../../../src/hub/rig-discovery.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../../src/hub/rig-discovery.js")>()),
+vi.mock("../../../src/core/rig/discovery.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../src/core/rig/discovery.js")>()),
   resolveCliHubUrl: async (url: string) => url,
 }));
 
@@ -87,7 +88,7 @@ function stubStateQueue(responses: Array<StateTask[] | Error>) {
   const fetchMock = vi.fn(async () => {
     const next = responses.shift() ?? responses.at(-1);
     if (next instanceof Error) throw next;
-    return { ok: true, status: 200, json: async () => ({ flow_mode: "manual", tasks: next }) };
+    return { ok: true, status: 200, json: async () => ({ workflow_protocol_version: 1, flow_mode: "manual", tasks: next?.map(frozenTask) }) };
   });
   vi.stubGlobal("fetch", fetchMock);
   return fetchMock;

@@ -1,3 +1,8 @@
+import { assertWorkflowProtocol } from '../../protocol/workflow-consumption.js';
+import { assertLaunchStateGate } from '../../protocol/launch-policy.js';
+import { hubRead } from '../hub-client.js';
+import { checkedWorkflow } from '../../protocol/workflow-consumption.js';
+import { derive } from '../../hub/state-machine.js';
 import type { StateResponse } from './shared-contracts.js';
 import type { ContextRecord } from '../../protocol/types.js';
 
@@ -23,11 +28,15 @@ export function createHeadlessRevalidate(input: {
   return async (taskId: string, role: string, attemptId: string) => {
     for (let attempt = 0; attempt < 2; attempt++) {
       const state = await input.fetchState(`${input.stateUrl}?include=closed`);
+      assertWorkflowProtocol(state);
       const entry = state.tasks.find(task => task.task_id === taskId);
       if (entry === undefined) throw new Error(`task ${taskId} no longer visible on the Hub`);
-      if (["pending_approval", "approved", "closed"].includes(entry.status)) throw new Error(`task is ${entry.status}`);
-      if (entry.needs_attention) throw new Error("needs_attention set");
-      if (entry.waiting_for !== `agent:${role}`) throw new Error(`waiting_for is now ${entry.waiting_for}`);
+      if (!entry.workflow_snapshot) {
+        const read = await hubRead(input.stateUrl.replace(/\/state.*$/u, ''), taskId);
+        checkedWorkflow(read, entry.workflow_digest);
+        entry.workflow_snapshot = read.workflow_snapshot!;
+      }
+      assertLaunchStateGate({kind: 'round', task_id: taskId, role, fresh: false, via: 'auto'}, entry);
       let records: ContextRecord[];
       try {
         records = await input.readLog(taskId);
@@ -39,9 +48,8 @@ export function createHeadlessRevalidate(input: {
         if (attempt === 0) continue; // log newer than the fold snapshot — one bounded refresh
         throw new Error(`task log (v${logMax}) kept advancing past /state (v${entry.version}); cannot establish a consistent gate`);
       }
-      if (records.some(record => record.content_type === "decision" && (record.payload as { decision?: unknown }).decision === "close")) {
-        throw new Error("task log carries a close decision");
-      }
+      const replay = derive(taskId, records, entry.flow, entry.workflow_snapshot);
+      if (replay && entry.workflow_snapshot?.states[entry.workflow_snapshot.flow]?.[replay.status]?.absorbing) throw new Error('task log has entered absorbing position');
       let markerAttempt: string | undefined;
       let markerVersion = 0;
       for (const record of records) {

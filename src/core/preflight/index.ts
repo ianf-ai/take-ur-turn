@@ -42,6 +42,14 @@ export interface PreflightReport {
   items: PreflightItem[];
 }
 
+/** Preserve the report-only refusal across managed planning and notification. */
+export class CheckoutPreflightError extends Error {
+  constructor(report: PreflightReport) {
+    super(renderPreflightReport(report, { manualOnly: true }));
+    this.name = 'CheckoutPreflightError';
+  }
+}
+
 interface ManifestShape {
   name?: unknown;
   dependencies?: unknown;

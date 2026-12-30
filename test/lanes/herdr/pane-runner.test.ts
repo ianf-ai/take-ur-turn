@@ -1,3 +1,4 @@
+import { fixtureExecFile } from '../../helpers/launch-hub.js';
 // pane-runner (dist/herdr/launcher/pane-runner.js) — the encoded-form execution
 // target.  These tests pin the argv contract,
 // payload validation, shell/file-association shim refusal, and the fixed
@@ -21,7 +22,7 @@ import {
 } from "../../../src/herdr/launcher/pane-runner.js";
 import { encodePaneRunnerPayload } from "../../../src/herdr/launcher/shell-renderer.js";
 
-const run = promisify(execFile);
+const run = fixtureExecFile;
 const RUNNER = path.resolve(import.meta.dirname, "../../../dist/herdr/launcher/pane-runner.js");
 const TRASH: string[] = [];
 

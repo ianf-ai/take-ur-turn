@@ -1,3 +1,4 @@
+import { bindLegacyFixture } from '../../helpers/legacy-workflow.js';
 import { readFileSync } from "node:fs";
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -120,8 +121,8 @@ function stripTimestamp(r: ContextRecord): Omit<ContextRecord, "timestamp" | "tu
   return rest;
 }
 
-function mustDerive(taskId: string, records: readonly ContextRecord[]): DerivedState {
-  const derived = derive(taskId, records);
+function mustDerive(taskId: string, records: readonly ContextRecord[], snapshot?: import("../../../src/protocol/workflow.js").WorkflowSnapshot): DerivedState {
+  const derived = derive(taskId, records, snapshot?.flow, snapshot);
   if (derived === null) throw new Error(`derive unexpectedly returned null for task ${taskId}`);
   return derived;
 }
@@ -146,6 +147,7 @@ describe("golden vectors through the store (dual consumption)", () => {
         const root = path.join(tmp, ".context-hub");
         const store = new Store(root);
         const created = await store.createTask(vectorCreateInput(vector, "golden vector replay"));
+        await bindLegacyFixture(store, root, created.task_id);
         expect(created.task_id).toBe(vector.task_id);
         if (vector.flow === "direct") {
           expect(created.status).toBe("implementing");
@@ -210,6 +212,7 @@ describe("golden vectors via the external-edit channel (version gap / duplicate)
       const root = path.join(tmp, ".context-hub");
       const store = new Store(root);
       await store.createTask(vectorCreateInput(vector, "structural anomaly replay"));
+      await bindLegacyFixture(store, root, vector.task_id);
 
       for (const record of vector.records) {
         const file = `v${String(record.version).padStart(3, "0")}.${String(record.content_type).replace(/[^a-zA-Z0-9._-]/g, "-")}.json`;
@@ -292,7 +295,7 @@ describe("consistency property", () => {
       const diskRecords = await readDiskRecords(root, task_id);
       expect(diskRecords.map((r) => r.version)).toEqual(Array.from({ length: i + 1 }, (_, k) => k + 1));
 
-      const replay = mustDerive(task_id, diskRecords); // derive(all records sorted by version)
+      const replay = mustDerive(task_id, diskRecords, (await store.readTask(task_id)).workflow_snapshot); // derive(all records sorted by version)
 
       // cache === replay
       const meta = await readMeta(root, task_id);
@@ -314,7 +317,7 @@ describe("consistency property", () => {
     }
 
     // Close retires the warning from v7 while preserving the full record log.
-    const final = mustDerive(task_id, await readDiskRecords(root, task_id));
+    const final = mustDerive(task_id, await readDiskRecords(root, task_id), (await store.readTask(task_id)).workflow_snapshot);
     expect(final).toStrictEqual({
       status: "closed",
       waiting_for: "none",
@@ -359,7 +362,7 @@ describe("concurrent appends (single-writer queue)", () => {
     const read = await store.readTask(task_id);
     expect(read.versions.map((r) => r.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
 
-    const final = mustDerive(task_id, read.versions);
+    const final = mustDerive(task_id, read.versions, read.workflow_snapshot);
     expect(read.status).toBe(final.status);
 
     // Cache === replay holds at the terminal state too.

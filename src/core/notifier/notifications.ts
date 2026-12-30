@@ -55,7 +55,7 @@ export class NotifierNotifications {
     for (const t of tasks) {
       this.lastUpdatedAt.set(t.task_id, t.updated_at);
       this.lastProgressAt.set(t.task_id, now);
-      if (t.status === 'pending_approval') this.pendingApprovalTasks.add(t.task_id);
+      if (t.state_properties?.human_gate === true) { this.pendingApprovalTasks.add(t.task_id); this.gatePositions.set(t.task_id, t.status); }
     }
   }
   recovered(task: StateTask, now: number): void { this.lastUpdatedAt.set(task.task_id, task.updated_at); this.markProgress(task.task_id, now); }
@@ -94,6 +94,10 @@ export class NotifierNotifications {
     for (const taskId of degradedNow) {
       if (this.degradedAlerted.has(taskId)) continue;
       this.degradedAlerted.add(taskId);
+      if (Array.isArray(state.migration_degraded) && state.migration_degraded.includes(taskId)) {
+        this.log(`[${taskId}] storage degraded; see startup migration audit`);
+        continue;
+      }
       await this.sendAll({
         title: `TUT ${taskId}: storage degraded`,
         body:
@@ -163,13 +167,16 @@ export class NotifierNotifications {
   }
 
   /** Track the pending_approval edge independently of waiting_for changes. */
+  private gatePositions = new Map<string, string>();
   updatePendingApprovalEdge(task: StateTask): boolean {
-    if (task.status !== "pending_approval") {
+    if (task.state_properties?.human_gate !== true) {
+      this.gatePositions.delete(task.task_id);
       this.pendingApprovalTasks.delete(task.task_id);
       this.pendingApprovalNotifications.delete(task.task_id);
       return false;
     }
-    const entering = !this.pendingApprovalTasks.has(task.task_id);
+    const entering = !this.pendingApprovalTasks.has(task.task_id) || (this.gatePositions.has(task.task_id) && this.gatePositions.get(task.task_id) !== task.status);
+    this.gatePositions.set(task.task_id, task.status);
     this.pendingApprovalTasks.add(task.task_id);
     if (entering) this.pendingApprovalNotifications.add(task.task_id);
     return entering;
@@ -177,7 +184,7 @@ export class NotifierNotifications {
 
   /** One approval edge notification carries the complete pending queue. */
   async notifyPendingApprovals(state: StateResponse, entering: ReadonlySet<string>): Promise<void> {
-    const pending = state.tasks.filter(task => task.status === "pending_approval");
+    const pending = state.tasks.filter(task => task.state_properties?.human_gate === true);
     const first = pending[0]!;
     const title = pending.length === 1
       ? (state.flow_mode === "auto" ? `TUT ${first.task_id}: human decision needed` : `TUT ${first.task_id}: waiting for human`)
@@ -187,7 +194,7 @@ export class NotifierNotifications {
       const duration = Number.isFinite(since) ? `${Math.floor(Math.max(0, this.deps.now() - since) / 1000)}s` : "unknown";
       const marker = entering.has(task.task_id) ? "[\u65b0] " : "";
       const gate = state.flow_mode === "auto" ? "; auto launch withheld (pending human decision)" : "";
-      return `${marker}${task.task_id}: ${truncatePendingApprovalTitle(task.title)} - status: pending_approval; waiting for: ${task.waiting_for}; waiting for approval; pending: ${duration}${gate}; run \`tut decide ${task.task_id} --decision approve --by <your-name>\` (replace \`<your-name>\` with your identity; use \`--decision reject\` to request revisions)`;
+      return `${marker}${task.task_id}: ${truncatePendingApprovalTitle(task.title)} - status: ${task.status}; waiting for: ${task.waiting_for}; waiting for approval; pending: ${duration}${gate}; run \`tut decide ${task.task_id} --decision approve --by <your-name>\` (replace \`<your-name>\` with your identity; use \`--decision reject\` to request revisions)`;
     }).join("\n");
     await this.sendAll({
       title, body, task_id: pending.find(task => entering.has(task.task_id))!.task_id,

@@ -7,7 +7,7 @@
  * without adding a new content type or state transition.
  */
 
-import { hubPublish, hubRead, type HubPublishResult } from "../../hub/hub-client.js";
+import { hubPublish, hubRead, type HubPublishResult } from "../hub-client.js";
 import { latestStatusFlipVersion } from "../../hub/state-machine.js";
 import { commandHead, commandArgs } from "../../protocol/agent-command.js";
 import { resolveAgentRouteWithSource } from "../common/workspace.js";
@@ -20,8 +20,6 @@ export interface LaunchDecision {
   blocked: boolean;
   /** Version of the launch note that blocks the requested role, when blocked. */
   noteVersion?: number;
-  /** Completed notes-only attempt to replace, verified by the detached owner. */
-  recoveryVersion?: number;
 }
 
 /** Internal auto-only context. The caller establishes that this is a new edge;
@@ -77,12 +75,9 @@ function launchMarkerOf(record: ContextRecord): LaunchMarker | undefined {
  * clear a valid same-round marker. Sorting by version keeps this pure helper
  * deterministic even if a caller supplies the records out of order, matching
  * state-machine derivation semantics.
- * Detached consumers may additionally supply verified completed notes-only
- * markers. Evidence is scoped to the exact marker version; it never exempts
- * a newer marker or changes log-only consumers such as Herdr.
  */
-export function launchBlocked(records: readonly ContextRecord[], role: string, noteWake?: NoteWake, flow?: Flow, completedWithoutDelivery?: ReadonlySet<number>): LaunchDecision {
-  const boundary = latestStatusFlipVersion(records, flow);
+export function launchBlocked(records: readonly ContextRecord[], role: string, noteWake?: NoteWake, flow?: Flow, snapshot?: import("../../protocol/workflow.js").WorkflowSnapshot): LaunchDecision {
+  const boundary = latestStatusFlipVersion(records, flow, snapshot);
   let lastContentVersion = 0;
   let latestMarkerVersion: number | undefined;
 
@@ -100,8 +95,6 @@ export function launchBlocked(records: readonly ContextRecord[], role: string, n
   }
 
   if (latestMarkerVersion !== undefined && latestMarkerVersion > lastContentVersion) {
-    // Callers without detached run evidence retain the log-only semantics.
-    if (completedWithoutDelivery?.has(latestMarkerVersion)) return { blocked: false, recoveryVersion: latestMarkerVersion };
     return { blocked: true, noteVersion: latestMarkerVersion };
   }
   return { blocked: false };
@@ -113,8 +106,8 @@ export function launchBlocked(records: readonly ContextRecord[], role: string, n
  *  stop interrupted: a flip strictly after an observed stop starts a
  *  genuinely new round, and its candidates are not the cancelled ones. Pure
  *  function; the same flow discipline as launchBlocked. */
-export function currentRoundStartedAt(records: readonly ContextRecord[], flow?: Flow): number | undefined {
-  const flipVersion = latestStatusFlipVersion(records, flow);
+export function currentRoundStartedAt(records: readonly ContextRecord[], flow?: Flow, snapshot?: import("../../protocol/workflow.js").WorkflowSnapshot): number | undefined {
+  const flipVersion = latestStatusFlipVersion(records, flow, snapshot);
   if (flipVersion <= 0) return undefined;
   const record = records.find(candidate => candidate.version === flipVersion);
   if (record === undefined) return undefined;
@@ -173,11 +166,14 @@ export async function resolveLaunchTargetWithSource(
     signal: AbortSignal.timeout(10_000),
   });
   if (!res.ok) throw new Error(`GET ${url}/state → HTTP ${res.status}`);
-  const state = (await res.json()) as { tasks?: Array<{ task_id: string; cast?: Cast; checkout?: CheckoutRoute }> };
+  const state = (await res.json()) as { tasks?: Array<{ task_id: string; cast?: Cast; checkout?: CheckoutRoute; workflow_snapshot?: import("../../protocol/workflow.js").WorkflowSnapshot }> };
   const entry = state.tasks?.find((t) => t.task_id === taskId);
   if (entry === undefined) throw new Error(`task ${taskId} not in /state`);
+  const read = await hubRead(url, taskId);
+  if (read.workflow_digest !== (entry as {workflow_digest?: string}).workflow_digest) throw new Error("workflow state/read digest mismatch");
+  entry.workflow_snapshot = read.workflow_snapshot!;
   const cast = entry.cast;
-  const resolved = await resolveAgentRouteWithSource(role, cast, resolveOptions);
+  const resolved = await resolveAgentRouteWithSource(role, cast, { ...resolveOptions, ...(entry.workflow_snapshot ? { workflowSnapshot: entry.workflow_snapshot } : {}) });
   const route: AgentRoute = resolved.route;
   const normalizedAgent = commandHead(route);
   const args = commandArgs(route);
